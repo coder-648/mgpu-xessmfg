@@ -1,5 +1,12 @@
 # dynamic_frame 设计文档（自由渲染 + 固定倍率 + 输出封顶）
 
+> **已被 [`DYNAMIC_FRAME_V2.md`](DYNAMIC_FRAME_V2.md) 取代（2026-11-27）。**
+> 本文的“基线选 consumer v22 / 颜色入槽 / WGC 必须删除”结论已废弃：
+> 当前 lock_frame 的 WGC 颜色 + producer MV/depth + marker 配对新实测为
+> **99.8% 配对、渲染卡额外开销约 5%**。V2 改为以 **lock_frame 1.3.3** 为基线，
+> 只新增控制/调度层（ready 队列 + presenter + epoch `(m,k)`）。
+> 本文仍保留其“槽数量保证输出上限、相位浮动、空槽不推进”的思想，供对照。
+
 > 定位：**新版本**，与 `lock_frame`（`LOCK_FRAME_IMPROVEMENTS.md`）并列。
 > 代码基线选 `src/xess_mfg_consumer`（v22 颜色入槽），**不是** `lock_frame`——
 > 原因见 §2。producer / fakerFG 完全不改。

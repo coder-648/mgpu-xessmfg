@@ -55,7 +55,7 @@
 | [`design/FG_CLAIM.md`](design/FG_CLAIM.md) | **FG 契约优先**：claim（让游戏以为在出帧）+ 在 FG evaluate 处抓全套输入 + 通用校验器 + 输出所有权（取代逐游戏探 SR） |
 | [`design/FAKER_FG.md`](design/FAKER_FG.md) | **生产端新架构（定案）**：`fakerFG.dll` 拥有 FG 管线（provider + XeFG 输出 + 记录 API）；`game_capture` 已删除，传输改由 `xess_mfg_producer.dll` 承担。注入链、进程内接口、P0–P7 阶段与验收 |
 | [`design/SYSTEM_MAP.md`](design/SYSTEM_MAP.md) | **三个组件的系统地图（2026-11-15）**：进程/适配器拓扑、职责边界、共享内存协议字段、一帧完整时序、不变式、版本演进 |
-| [`design/COLOUR_TRANSPORT_V22.md`](design/COLOUR_TRANSPORT_V22.md) | **颜色入槽（当前）**：为什么删除 WGC、协议 v22（colour + MV + depth 同一发布）、producer/consumer 改动清单、动态逐帧适配分析、成本、验收矩阵与回滚 |
+| [`design/COLOUR_TRANSPORT_V22.md`](design/COLOUR_TRANSPORT_V22.md) | **历史方案（WGC 结论已被 `DYNAMIC_FRAME_V2.md` 推翻）**：颜色入槽、协议 v22、producer/consumer 改动清单、动态逐帧适配分析、成本、验收矩阵与回滚；当前 WGC 路径实测 99.8% 配对、约 5% 渲染卡开销，不再要求删除 WGC |
 | [`design/TOTAL_ARCHITECTURE_AND_DATAFLOW.md`](design/TOTAL_ARCHITECTURE_AND_DATAFLOW.md) | **顶层视野（2026-11-15，代码核对版）**：全景架构图、三条数据流、逐环节算法（marker/配对/队列/fence/cadence/pacer/vblank）、状态机与不变式、字段→算法索引、分层定位表、15 处"文档 ≠ 代码" |
 | [`design/PAIRING_100.md`](design/PAIRING_100.md) | **100% 配对（已落地）**：当前帧 marker、id+ms 精确匹配、验证失败走 1X、ACK 精确化、8 槽/v18、`pair:` 指标、实测步骤与 `scripts/pair_report.py` |
 | [`design/COMPONENT_FAKERFG.md`](design/COMPONENT_FAKERFG.md) | **fakerFG 内部**：5 种模式、13 个模块文件、`MgpuFgFrame` ABI、marker/scar、已知语义陷阱、ini 关键键 |
@@ -80,7 +80,8 @@
 | [`design/PACING_VS_OPTISCALER.md`](design/PACING_VS_OPTISCALER.md) | **本仓节奏栈 vs OptiScaler/Reflex/XeLL**：把"节奏"拆成输入节拍/输出节拍/延迟三层；我们六段代码（发布驱动循环、`gpu_throttle`、`fg_input_pace(_ms)`、cadence core、legacy `--pace`、XeLL 只买延迟）与 9 种执行者逐项对比；同一目标 25 ms 的数字对照、四个本质区别（等待位置/`minimumIntervalUs` 语义/时间基准/能否发明帧）、缺陷清单与场景决策表 |
 | [`design/PACING_ADOPTION_PLAN.md`](design/PACING_ADOPTION_PLAN.md) | **三方合流的采纳清单（P0/P1/P2）**：双卡硬约束（限帧必须在游戏进程、地板不可压、QPC 系统级共享）、P0 观测与守卫（XeLL 契约补全、单一 target/owner、超前重锚、失活状态机、分位数报告）、P1 控制律（相位锚换 `frame_qpc_ms`、切换验证/撤销/退避、Λ 自适应）、P2 结构与成本准入、明确不采纳项、目标架构与 7 组可回退实验矩阵；§10 自由渲染+固定倍率（均匀抽帧、MV 语义、m 按 p1 选）、§11 输入率两侧摆动（控制/重采样分离、相位浮动、单侧偏置、`in_step`/`out_step`）、§12 输出硬上限（槽驱动、INV-1/2/3、C=R/n、路线 A/B） |
 | [`design/LOCK_FRAME_IMPROVEMENTS.md`](design/LOCK_FRAME_IMPROVEMENTS.md) | **lock_frame 改进规划与 v29 落地（固定倍率 + 游戏侧锁帧）**：不变式 L-INV-1..5、缺陷 D1–D9（`--lock` 用 `GetTickCount64`+整数 ms、测速被合成器量化看不到 41/35、`--lock-auto` 拒绝非整除、超供不丢/欠供只能 `--pace` 重复帧、XeLL 顺序、标记去重、3x/4x MV 复用）、P0/P1/P2 与逐项风险收益、默认设置基线、分阶段对比（S1/S2/S3）、实验 L1–L6；**§12 已落地**：游戏时钟测速、`--fg-rt-mode auto`（供得上 quant / 供不上 raw）、漏桶时隙抽帧门（`--no-slot-gate`）、`game clock:`/`in(vb):` 观测、V1–V5 验收与离线仿真表 |
-| [`design/DYNAMIC_FRAME_DESIGN.md`](design/DYNAMIC_FRAME_DESIGN.md) | **dynamic_frame 设计（自由渲染 + 固定倍率 + 输出封顶）**：基线选 consumer v22 颜色入槽（丢帧可省跨卡拷贝）、槽驱动主循环（`slot_ms = m·1000/C`、同槽只留最新、相位浮动、空槽不推进）、`frameRenderTime = slot_ms`、MV 三方案（game/OF/producer 合并）与 auto 门限、D-INV-1..5、CLI、M0–M4 里程碑、F1–F7 实验、与 lock_frame 的分工 |
+| [`design/DYNAMIC_FRAME_V2.md`](design/DYNAMIC_FRAME_V2.md) | **dynamic_frame v2（2026-11-27，当前设计）**：**独立 `dynamic_frame/` 工作空间**（不共享 lock_frame 代码/二进制/协议）；基线为 lock_frame 1.3.3 的已验证基建（WGC 颜色 + producer MV/depth + marker 配对 + UI mode 4；99.8% 配对、渲染卡额外开销约 5%）；新增 ready-frame 队列 + vblank presenter + **C-target（`k=ceil(C/f)`）+ v1 必做的 producer Present 队列信用回压**；30–50 输出 120（30–40 用 4x/压到 30，40–60 用 3x/压到 40）；D-INV-1..8、M0–M5、E1–E8、代码落点 |
+| [`design/DYNAMIC_FRAME_DESIGN.md`](design/DYNAMIC_FRAME_DESIGN.md) | **旧 dynamic_frame 设计（已被 V2 取代）**：自由渲染 + 固定倍率 + 输出封顶；旧基线是 consumer v22 颜色入槽，**WGC 相关结论已废弃**；保留其“槽数量/相位浮动/空槽不推进”的思想 |
 | [`design/UPSAMPLE_QUALITY.md`](design/UPSAMPLE_QUALITY.md) | **降采样后的升采样质量**：为什么双线性降采样是信息瓶颈、medoid/中位数、深度引导 JBU、非对称流（MV 全分辨率）与验证方法 |
 | [`design/LOSSLESS_TRANSPORT.md`](design/LOSSLESS_TRANSPORT.md) | **用无损压缩替代降采样传输？（2026-11-21）**：两条不等式（字节/时间）、各流盈亏平衡压缩率、nvComp/hipComp 的五个落地障碍、"colour 换 R10 而不是压缩"、固定码率块变换设计草案与 gate 0–3；含 3080 Ti 实测（编码 0.13 ms/66 MB、降采样 0.30 ms）与 `scripts/lossless_ratio.py` |
 | [`design/UI_UNBLEND_MODE4.md`](design/UI_UNBLEND_MODE4.md) | **B 方案定案（UI 流 + 消费端 unblend + XeFG mode 4）**：UI 流作为 composition 唯一门控、生产端只降采样 UI、消费端用 `UiUnblend` 重建 HUDless、tag 互斥与回退矩阵、成本与验收 |
@@ -131,7 +132,30 @@
 | [`findings/TOOLING_NOTES.md`](findings/TOOLING_NOTES.md) | 工具链与命令行的注意事项 |
 | [`findings/ENV_REPORT.md`](findings/ENV_REPORT.md) | 实测环境记录 |
 
-## 4. 历史
+## 5. dynamic_frame（独立工作空间）
+
+| 文档 | 内容 |
+|---|---|
+| [`../dynamic_frame/README.md`](../dynamic_frame/README.md) | **独立工作空间**：v1 范围、规则、目录 |
+| [`../dynamic_frame/docs/HANDOFF_2026-11-28.md`](../dynamic_frame/docs/HANDOFF_2026-11-28.md) | **当前交接（最新）**：量化数据总表、9 个开放问题、实验清单、新对话开场 prompt |
+| [`../dynamic_frame/docs/DATA_REREAD_2026-11-28.md`](../dynamic_frame/docs/DATA_REREAD_2026-11-28.md) | **已有数据的再分析**：`T` 只能从 `win_s/批次数` 反推、Q4 结案（coast 是结构性欠账）、30 档 ±1vb 是相位滑动、M19 判据已改为比 hold 分布 |
+| [`../dynamic_frame/docs/RUN_PLAN_2026-11-28.md`](../dynamic_frame/docs/RUN_PLAN_2026-11-28.md) | **第三轮跑测计划**：7 组 / 约 25 min、每组判据、无效数据判据、`df_12`–`df_17` 用途 |
+| [`../dynamic_frame/docs/ROUND3_RESULTS_2026-11-28.md`](../dynamic_frame/docs/ROUND3_RESULTS_2026-11-28.md) | **第三轮结果**：8 组总表、渲染自由速率 41.5/60.6 fps、k 震荡 15 次/180 s 的根因与 3 行修法 |
+| [`../dynamic_frame/docs/DESIGN_QUEUE_PAIRING_2026-11-28.md`](../dynamic_frame/docs/DESIGN_QUEUE_PAIRING_2026-11-28.md) | **算法层复盘**：管线没有租约（长跑崩溃根因 = ACK 过期逃生口）、credit 用队列深度当控制量（迟滞 49%）、速率真值不唯一（震荡） |
+| [`../dynamic_frame/docs/DESIGN_RENDER_SIDE_2026-11-28.md`](../dynamic_frame/docs/DESIGN_RENDER_SIDE_2026-11-28.md) | **渲染卡侧数据（设计）**：`f_cap = f_t / L`（利用率反推容量）、要采的 R 组字段、CPU 受限/线性/PDH 语义三个限制、四步落地 |
+| [`../dynamic_frame/docs/DESIGN_CLEAN_SLATE_2026-11-28.md`](../dynamic_frame/docs/DESIGN_CLEAN_SLATE_2026-11-28.md) | **决策层清装设计**：旧包袱逐条处置（probe/中位数分支/常数余量可删）、`(C,k,T_tick)` 格点整数规划、真机验算（`df_13` 那段应降到 96 Hz） |
+| [`../dynamic_frame/docs/IMPLEMENTATION_V1.md`](../dynamic_frame/docs/IMPLEMENTATION_V1.md) | **v1 落地文档**：独立构建/协议、producer Present 回压、consumer 控制器/presenter、算法审计、文件级改动、测试与验收 |
+| [`../dynamic_frame/docs/HANDOFF_2026-11-27.md`](../dynamic_frame/docs/HANDOFF_2026-11-27.md) | 上一版交接（C0–C4 落地过程） |
+| [`../dynamic_frame/scripts/analyze_windows.py`](../dynamic_frame/scripts/analyze_windows.py) | **离线分析器**：`windows.jsonl` → 按 `k` 分组的 hold 分布 + `T/V` 预测对照 + 换档窗单列（Q1/Q5/Q7） |
+| [`design/DYNAMIC_FRAME_V2.md`](design/DYNAMIC_FRAME_V2.md) | 设计背景与取舍（单卡 FG 控制律、30–50 的 Pareto 点） |
+| [`design/FG_OUTPUT_METRICS.md`](design/FG_OUTPUT_METRICS.md) | **输出质量度量**：M1–M22 指标定义、可观测性边界、决策映射 |
+| [`design/SYSTEM_METRICS_INVENTORY.md`](design/SYSTEM_METRICS_INVENTORY.md) | **全系统指标清单**：E/I/C/T/P/F/X/Q 九组信号与 `run/windows/events/frames` schema |
+| [`design/DF_CONTROLLER_FIXES_2026-11-28.md`](design/DF_CONTROLLER_FIXES_2026-11-28.md) | **控制器/指标修正**（8 项）：探针守卫量纲、换档驻留、探针窗口、HITCH 阈值、C2/C4 口径 |
+| [`design/ANR_FG_REFERENCE.md`](design/ANR_FG_REFERENCE.md) | **外部参考审阅**（ANR 的 DLSS-G 契约/时序/降级/测速）与 §16 的 11 项采纳清单 |
+
+> dynamic_frame 与 lock_frame **代码/二进制/协议/配置完全独立**；同一游戏目录只能安装一套。
+
+## 6. 历史
 
 | 路径 | 内容 |
 |---|---|
