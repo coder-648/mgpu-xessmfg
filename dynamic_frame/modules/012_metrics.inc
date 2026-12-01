@@ -18,6 +18,12 @@ static bool     g_dm_frames = false;         // --metrics-frames
 static char     g_dm_dir[MAX_PATH] = {};
 static FILE*    g_dm_windows = nullptr;
 static FILE*    g_dm_frames_f = nullptr;
+// v0.1.15：逐发布 trace（--df-trace）→ trace.jsonl。
+// 为什么需要它：frames.jsonl 是"每批"一行（40 Hz），而"游戏的帧时间 vs 我们加的等待"
+// 只能从**每次发布**（40–90 Hz）里分开；没有它，模型只能拿 I_game_ms 的 1 Hz 均值冒充，
+// 也永远分不清 render 与 wait（pframe 高估 2× 就是这么来的）。
+static FILE*    g_dm_trace_f = nullptr;
+static bool     g_dm_trace_on = false;
 static FILE*    g_dm_events = nullptr;
 static mgpu_stats::OutputCadence g_dm_cad;
 static double   g_dm_inv_freq = 0.0;         // 1 / QPC frequency
@@ -64,6 +70,9 @@ static uint32_t g_dm_bp_wait_us = 0;
 static double g_dm_f_cap_hz = 0.0;
 static int    g_dm_f_cap_src = 0;
 static int    g_dm_fg_off = 0;
+// v0.1.13：最近一次 SetNumInterpolatedFrames 的耗时（µs）。切档的可见代价里，这一段
+// 过去完全没测过；厂商说它"may be expensive"（可能换模型 + 触发 shader 编译）。
+static uint32_t g_df_interp_call_us = 0;
 static uint32_t g_dm_kernel_depth = 0;
 // V3：我们的 DIRECT 列表的 GPU 时间（013 的 timestamp query，140 每窗快照）
 static double g_dm_gpu_ours_ms = 0.0;
@@ -199,6 +208,17 @@ static void dm_open()
         _snprintf_s(path, sizeof(path), _TRUNCATE, "%s\\frames.jsonl", g_dm_dir);
         g_dm_frames_f = fopen(path, "a");
     }
+    if (wcsstr(GetCommandLineW(), L"--df-trace")) {
+        _snprintf_s(path, sizeof(path), _TRUNCATE, "%s\\trace.jsonl", g_dm_dir);
+        g_dm_trace_f = fopen(path, "a");
+        g_dm_trace_on = (g_dm_trace_f != nullptr);
+        // trace 的落盘点在"每批次 trace"块里（140_frame.inc），那里被 --metrics-frames 门控。
+        // 单独开 --df-trace 会静默无输出 —— 不静默失败，直接告诉用户。
+        if (g_dm_trace_on && !g_dm_frames) {
+            logf_("[lock] df trace: file opened but rows are written with --metrics-frames;"
+                  " add it or trace.jsonl stays empty\n");
+        }
+    }
     g_dm_on = (g_dm_windows != nullptr);
     g_dm_t0_ms = dm_qpc_ms();
     if (g_dm_on) {
@@ -215,6 +235,7 @@ static void dm_flush()
 {
     if (g_dm_windows) { fflush(g_dm_windows); }
     if (g_dm_frames_f) { fflush(g_dm_frames_f); }
+    if (g_dm_trace_f) { fflush(g_dm_trace_f); }
     if (g_dm_events) { fflush(g_dm_events); }
 }
 
@@ -223,6 +244,7 @@ static void dm_close()
     dm_flush();
     if (g_dm_windows) { fclose(g_dm_windows); g_dm_windows = nullptr; }
     if (g_dm_frames_f) { fclose(g_dm_frames_f); g_dm_frames_f = nullptr; }
+    if (g_dm_trace_f) { fclose(g_dm_trace_f); g_dm_trace_f = nullptr; }
     if (g_dm_events) { fclose(g_dm_events); g_dm_events = nullptr; }
 }
 
@@ -380,6 +402,26 @@ static void dm_note_present_count(uint32_t present_delta, uint32_t refresh_delta
 
 // 决策轨迹（events.jsonl，每秒一条）。以前只有换档时才留下痕迹，"稳定的一场"
 // 离线看不出控制器在算什么；这条把 f_cap/来源/k/pending/waitShare 全部落盘。
+// v0.1.17：探针窗口事件。以前只有文本日志（"window closed, free=… (N pubs)"），
+// 无法把"探针的代价"与 alt 尖峰逐窗对齐（DATA_PLAN 的缺口 ③）。
+static void dm_event_probe(const char* what, double f_meas, unsigned dpub, unsigned dt_us,
+                           bool accepted, unsigned period_ms)
+{
+    if (g_dm_events == nullptr) { return; }
+    DmJson j{g_dm_events};
+    j.Begin();
+    j.Num("t_ms", dm_qpc_ms() - g_dm_t0_ms, 3);
+    j.Str("kind", "probe");
+    j.Str("sev", accepted ? "info" : "warn");
+    j.Str("why", what);
+    j.Num("f_meas", f_meas, 2);
+    j.UInt("dpub", dpub);
+    j.UInt("dt_us", dt_us);
+    j.Int("accepted", accepted ? 1 : 0);
+    j.UInt("period_ms", period_ms);
+    j.End();
+}
+
 static void dm_event_decision(double f_cap, const char* src, int k, double pending,
                               double wait_share, int kernel_depth, int fg_off)
 {
@@ -396,6 +438,69 @@ static void dm_event_decision(double f_cap, const char* src, int k, double pendi
     j.Num("wait_share", wait_share, 3);
     j.Int("kernel_depth", kernel_depth);
     j.Int("fg_off", fg_off);
+    j.End();
+}
+
+// v0.1.19（R16/P1）：换档事件的完整归因。以前只有 `2->3`，离线看不出是谁让它变的
+// （能力估计 / 画质阶梯 / beat / 成本闸门 / 裁决回滚 / dev 强切）。
+static void dm_event_k_switch(int from_k, int to_k, double f_cap, const char* src,
+                              int state, double f_est, double wait_share,
+                              const char* bound_by)
+{
+    if (g_dm_events == nullptr) { return; }
+    DmJson j{g_dm_events};
+    j.Begin();
+    j.Num("t_ms", dm_qpc_ms() - g_dm_t0_ms, 3);
+    j.Str("kind", "k_switch");
+    j.Str("sev", "info");
+    char why[32]{};
+    _snprintf_s(why, sizeof(why), _TRUNCATE, "%d->%d", from_k, to_k);
+    j.Str("why", why);
+    j.Int("from", from_k);
+    j.Int("to", to_k);
+    j.Num("v", static_cast<double>(to_k), 3);
+    j.Num("f_cap", f_cap, 2);
+    j.Str("src", src);
+    j.Int("state", state);
+    j.Num("f_est", f_est, 2);
+    j.Num("wait", wait_share, 3);
+    j.Str("bound_by", bound_by);
+    j.End();
+}
+
+// v0.1.19（R16/P3）：升档试验的结论。失败（欠供）时 f_avail = out/to_k 就是一次
+// **能力测量**——它比任何自由速率估计都更贴近"在候选 k 下真实达到的输入率"。
+static void dm_event_trial(int from_k, int to_k, int result, double out_after,
+                           double f_avail)
+{
+    if (g_dm_events == nullptr) { return; }
+    DmJson j{g_dm_events};
+    j.Begin();
+    j.Num("t_ms", dm_qpc_ms() - g_dm_t0_ms, 3);
+    j.Str("kind", "trial");
+    j.Str("sev", (result == 1) ? "info" : "warn");
+    j.Int("from", from_k);
+    j.Int("to", to_k);
+    j.Int("result", result);              // 1 兑现 / 2 欠供 / 3 超调(中止)
+    j.Num("out_after", out_after, 2);
+    j.Num("f_avail", f_avail, 2);
+    j.End();
+}
+
+// v0.1.19（R16/P4）：能力区间。只在"区间的想法 != 实际决策"时写，避免每秒一条。
+static void dm_event_cap_band(double f_lo, double f_hi, int would, int applied)
+{
+    if (g_dm_events == nullptr) { return; }
+    DmJson j{g_dm_events};
+    j.Begin();
+    j.Num("t_ms", dm_qpc_ms() - g_dm_t0_ms, 3);
+    j.Str("kind", "cap_band");
+    j.Str("sev", "info");
+    j.Str("why", "would_differs");
+    j.Int("would", would);                // 0 hold / 1 k-1 / 2 k+1
+    j.Int("applied", applied);
+    j.Num("f_lo", f_lo, 2);
+    j.Num("f_hi", f_hi, 2);
     j.End();
 }
 
@@ -514,10 +619,13 @@ static void dm_emit_derived(DmJson& j, double window_vblanks, double target_vb)
     // 控制面镜像：这样离线可以直接把"决策"和"实测的 hold/延迟"画在同一时间轴上，
     // 不用再从日志里猜（以前 f_cap 只出现在 df state 行里）。
     j.Num("K_f_cap_hz", g_dm_f_cap_hz, 2);
-    j.Int("K_f_cap_src", g_dm_f_cap_src);          // 0 none / 1 probe / 2 median / 3 gpu_p95
+    j.Int("K_f_cap_src", g_dm_f_cap_src);          // 0 none/1 probe/2 median/3 gpu_p95/4 pframe/5 capped
     j.Int("K_fg_off", g_dm_fg_off);                // 1 = k=1（关帧生成）
+    j.UInt("K_interp_call_us", g_df_interp_call_us);  // v0.1.13 最近一次换倍率的调用耗时
     j.UInt("K_kernel_depth", g_dm_kernel_depth);   // 阶段 A：0 = 关
     j.UInt("K_bp_wait_us", g_dm_bp_wait_us);        // 生产者让游戏等的时间（140 采样）
+    // 注意：R16/R17/R20 的 K_ 字段在 140_frame.inc 里发（040 的全局在这里还不可见——
+    // 012 在 040 之前被 include，这也是 0.1.22 第一次构建失败的原因）。
 
     // --- F6 / M10（2026-11-28）-------------------------------------------------
     for (int i = 0; i < 8; ++i) {
@@ -566,6 +674,21 @@ static void dm_emit_derived(DmJson& j, double window_vblanks, double target_vb)
     }
     for (int i = 0; i < kDmLedCount; ++i) { g_dm_ledger[i] = 0; }
     for (int i = 0; i < 8; ++i) { g_dm_qdepth[i] = 0; }
+}
+
+// v0.1.15：一次发布一行。`t_ms` 是写入时刻，`pub_ms` 是那次发布的时刻（都与 windows/events
+// 同源，相对 g_dm_t0_ms）—— 这样"游戏帧时间 vs 我们的等待"第一次能按帧分开。
+static void dm_trace_row(double t_ms, double pub_ms, uint32_t wait_us, int k, double pending)
+{
+    if (g_dm_trace_f == nullptr) { return; }
+    DmJson j{g_dm_trace_f};
+    j.Begin();
+    j.Num("t_ms", t_ms, 3);
+    j.Num("pub_ms", pub_ms, 3);
+    j.UInt("wait_us", wait_us);
+    j.Int("k", k);
+    j.Num("pending", pending, 2);
+    j.End();
 }
 
 // 每批次一行（--metrics-frames）。gap/reset 取当帧标志（见上面的 g_dm_f_*）。

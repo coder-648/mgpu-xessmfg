@@ -246,6 +246,12 @@ UINT chain_current_index()
 
 bool xefg_ready() { return g_chain_ready; }
 
+// v0.1.95（R92）：capture lane（FgOutput=Capture）= 纯观察者。所有 XeFG 的"执行"入口都以
+// 这个判据短路：不 tag、不 SetPresentId、不 pause、不 feedback、不改呈现。
+// 依据：目标是"DLSSG 输入 + capture 输出"，插值发生在消费卡上；游戏侧多做的每一件事
+// 都只是在别人的链上加风险（实测：SetPresentId/tag 必然失败，还刷了 720 次/秒的盘）。
+static bool xefg_local() { return cfg().fg_output == static_cast<int>(FgOutputSink::XeFG); }
+
 unsigned xefg_max_interp() { return g_max_interp; }
 
 // StartNewFrame (IFGFeature::StartNewFrame): one id per frame whose inputs arrive, the
@@ -345,7 +351,10 @@ bool xefg_tags_complete();
 // for 10 frames after an event that invalidates its history. XeFG_Dx12::Dispatch() returns
 // false while paused, and NewFrame() re-activates afterwards.
 bool xefg_paused();
-void xefg_pause(uint32_t frames);
+// `why`：谁请求的暂停。v0.1.92 起日志按 1/600 抽样 + 前 20 次全记 —— 之前它是
+// **每次失败都 fprintf+fflush**，实测 capture lane 下 82702 行 / 2 分钟（≈720 次/秒的
+// 落盘，全在游戏的 Present/Evaluate 线程上），这本身就是掉帧/闪烁的来源。
+void xefg_pause(uint32_t frames, const char* why = "resize");
 
 // Called by the swap-chain facade after ResizeBuffers/ResizeBuffers1 went through:
 // wrapped_swapchain.cpp:1099-1104 sets fgChanged and the feature then pauses, because the
@@ -377,8 +386,9 @@ bool xefg_paused()
     return g_pause_until_frame != 0 && g_present_counter < g_pause_until_frame;
 }
 
-void xefg_pause(uint32_t frames)
+void xefg_pause(uint32_t frames, const char* why)
 {
+    if (!xefg_local()) { return; }
     if (frames == 0) { frames = 10; }
     g_pause_until_frame = g_present_counter + frames;
     // A tag recorded before the pause belongs to a frame the pause just invalidated; the
@@ -387,13 +397,21 @@ void xefg_pause(uint32_t frames)
     g_eval_tag_fresh = false;
     g_submit_frame_id = 0;                 // same for the evaluate-tagged lanes
     if (g_generate) { xefg_enable(false); }        // Deactivate()
-    logf("xefg: paused for %u frames (UpdateTarget + Deactivate)\n", frames);
+    static unsigned calls = 0;
+    ++calls;
+    if (calls <= 20 || (calls % 600) == 0) {
+        logf("xefg: paused for %u frames (%s, %u so far)\n", frames,
+             (why != nullptr) ? why : "?", calls);
+    }
 }
 
 void xefg_resize_notify()
 {
     // A resize invalidates the proxy chain's buffers and everything captured from them.
     // The DLSS-G backbuffer the title declared belongs to that same generation.
+    // capture lane：没有本地生成，也没有我们自己的链 —— 只需要让下一条记录重新取
+    // backbuffer（provider 每帧都取），所以这里什么都不做。
+    if (!xefg_local()) { return; }
     xefg_pause(10);
 }
 
@@ -406,7 +424,11 @@ void xefg_resize_notify()
 // "FG is on but nothing happens".
 void present_dispatch()
 {
-    if (g_ctx == nullptr) { return; }
+    if (!xefg_local() || g_ctx == nullptr) { return; }
+    // v0.1.92：本地 XeFG 只在 FgOutput=XeFG 时参与呈现。capture lane 里我们只是观察者，
+    // SetPresentId 一定会失败（没有我们的链），而每个失败都要 UpdateTarget()+Deactivate()
+    // 并写一行日志 —— 实测 82702 行 / 2 分钟（≈720 次/秒的 fflush 落盘）全在 Present 线程上。
+    if (cfg().fg_output != static_cast<int>(FgOutputSink::XeFG)) { return; }
 
     MgpuFgFrame f{};
     uint32_t id = 0;
@@ -448,7 +470,7 @@ void present_dispatch()
                  id, result_name(r), static_cast<int>(r));
         }
         // XeFG_Dx12.cpp:931-940: `SetPresentId error` -> UpdateTarget(); Deactivate();
-        if (r != XEFG_SWAPCHAIN_RESULT_SUCCESS) { xefg_pause(10); }
+        if (r != XEFG_SWAPCHAIN_RESULT_SUCCESS) { xefg_pause(10, "present_id_eval"); }
         return;
     }
 
@@ -477,7 +499,7 @@ void present_dispatch()
                  " lane=%d]\n", id, result_name(r), static_cast<int>(r), cfg().fg_input);
         }
         // XeFG_Dx12.cpp:931-940: `SetPresentId error` -> UpdateTarget(); Deactivate();
-        if (r != XEFG_SWAPCHAIN_RESULT_SUCCESS) { xefg_pause(10); }
+        if (r != XEFG_SWAPCHAIN_RESULT_SUCCESS) { xefg_pause(10, "present_id_lane"); }
         return;
     }
 
@@ -518,7 +540,7 @@ void present_dispatch()
              static_cast<int>(r));
     }
     // XeFG_Dx12.cpp:931-940: `SetPresentId error` -> UpdateTarget(); Deactivate();
-    if (r != XEFG_SWAPCHAIN_RESULT_SUCCESS) { xefg_pause(10); }
+    if (r != XEFG_SWAPCHAIN_RESULT_SUCCESS) { xefg_pause(10, "present_id_upscaler"); }
 }
 
 // Set by the DLSS-G provider: the buffer the title declared as its own backbuffer for this
@@ -570,9 +592,27 @@ ID3D12Device* xefg_device()
     return g_xdev;
 }
 
+// v0.1.86（R84）：consumer 是否在跑。用同一个事件判断（consumer 启动时 create，
+// 随进程消失），与 marker 的门控一致。
+static bool consumer_present_event(void);
+
 void xefg_before_present(bool real_present)
 {
     if (!real_present) { return; }
+    // v0.1.86（R84）：**没有 consumer 时，Present 钩子必须是纯透传**。
+    // 实测：只跑游戏（不起 consumer）+ 任意窗口盖在游戏上 → 疯狂黑闪；把我们的 DLL 全关
+    // （并恢复真 nvngx_dlssg）→ 不闪。这条链路上我们唯一还在做的事就是 publish + GTS
+    // 时间戳（会在游戏队列里 submit）—— 没有 consumer 时它们没有任何意义，只会给
+    // Present 增加一次队列提交。这里直接跳过，让这条路径等价于原生 DXGI，便于 A/B 归因。
+    if (!consumer_present_event()) {
+        static bool told = false;
+        if (!told) {
+            told = true;
+            logf("xefg: no consumer attached - Present hook is a pure pass-through"
+                 " (no publish, no GTS timestamp, no markers)\n");
+        }
+        return;
+    }
     // PBZ stages Streamline tags but may not call slEvaluateFeature(DLSS_G). The
     // PCL marker hook (hg_pcl_marker) publishes those staged resources at PresentStart;
     // do not publish again here.
@@ -805,6 +845,11 @@ static void marker_probe_present()
 // for the frame that is being presented, then the title's present.
 void before_present(void*)
 {
+    // v0.1.98（R93）：capture lane 也必须走到这里 —— 每帧的四角 marker 是**配对协议**的
+    // 一部分（消费端靠它把 WGC 抓到的颜色和 producer 发布的 MV/depth 对齐），不是 XeFG 的
+    // 执行。0.1.95 在函数入口把整个 before_present 短路，结果 marker 不再绘制 ->
+    // "colour/motion pairing unverified -> 1X"（df_95 出了叠加层但没有 FG）。
+    // 所以只在 marker 之后跳过 XeFG 部分（见下方 xefg_local() 判据）。
     ++g_present_counter;                 // _frameCount: the clock IsPaused() compares against
     // FGDrawUIOverFG -> RUI_Dx12 (XeFG_Dx12.cpp:1265-1300): draw the UI the title declared
     // over the chain buffer it is about to present, on our own list, before Present.
@@ -841,7 +886,9 @@ void before_present(void*)
     // && !_waitingNewFrameData) { Deactivate(); ... }` and Dispatch() itself refuses while
     // paused. Nothing is submitted to the library in that state - the title's frame goes
     // straight through, which is what keeps a loading screen or a resize visible.
-    if (g_ctx == nullptr || xefg_paused()) { return; }
+    // capture lane（FgOutput != XeFG）：marker 已经画完，后面全是 XeFG 的 present/dispatch，
+    // 与双卡链路无关，直接返回。
+    if (!xefg_local() || g_ctx == nullptr || xefg_paused()) { return; }
 
     // The interval between two presents is the frame time XeFG paces against.
     LARGE_INTEGER now{};
@@ -1202,6 +1249,40 @@ bool xefg_wants_generation()
            cfg().fg_input != 0;
 }
 
+// v0.1.82（R80）：capture lane 的挂接。**不**创建/替换 swap chain —— 把我们的
+// Present/ResizeBuffers 钩子装到标题自己的链上，然后原样交还给它。
+//
+// 为什么：0.1.80 及以前在 capture lane 里也把游戏链换成了 libxess 建的链
+// （OwnSwapchain=1）。那条链的 buffer 数/flag/HDR 处理和标题原来的不同，等于我们
+// 改写了它的 DWM/flip/VRR 语义（黑屏闪烁的候选之一）；而且标题一旦重建链
+// （关光追、改画质），我们就留在旧链上，Present 钩子不再触发 -> producer 停止发布
+// -> “FG 通路不再启动”。挂在标题自己的链上还顺带把这些都变成自然行为。
+void xefg_capture_attach(IDXGISwapChain* chain, ID3D12CommandQueue* queue, HWND owner,
+                         ID3D12Device* device)
+{
+    if (chain == nullptr) { return; }
+    if (g_chain_api != nullptr && g_chain_api != chain) {
+        // A new title chain: the old detours stay installed but their identity check
+        // makes them pass through, so move the hook to the new object.
+        fg_reset_swapchain_hook();
+    }
+    g_chain_api   = chain;
+    g_chain_ready = true;
+    if (queue != nullptr)  { g_queue = queue; }
+    if (owner != nullptr)  { g_owner_hwnd = owner; }
+    if (device != nullptr) { g_xdev = device; }
+    // v0.1.95：只装观察者钩子（Present / ResizeBuffers*）。不改 flags、不模拟 waitable、
+    // 不挂 SetFullscreenState/ResizeTarget/帧延迟 —— 那些只服务主动接管呈现的形态。
+    if (!fg_hook_swapchain_observer(chain)) {
+        logf("xefg: capture lane - observer hook FAILED on %p (no publications will"
+             " be produced)\n", static_cast<void*>(chain));
+        return;
+    }
+    logf("xefg: capture lane - the title keeps its own swap chain %p (observer hooks only,"
+         " not replaced, no XeFG context)\n", static_cast<void*>(chain));
+}
+
+
 // Capture owns the presentation chain: one published native record is the only frame
 // allowed through the real DXGI Present. The title's DLSSG plugin may still call
 // Present for generated frames; those calls are acknowledged but not forwarded.
@@ -1254,6 +1335,9 @@ void xefg_capture_disable()
     g_native_seen.store(false, std::memory_order_release);
     g_native_pending.store(0, std::memory_order_release);
     g_native_last_tick.store(0, std::memory_order_release);
+    // v0.1.77：游戏侧 DLSS-G 已经关掉 -> 显式广播给 producer（它写 DfSync::fg_enabled），
+    // 消费者据此**立刻**切 1X，不必等“停发 200 ms”。菜单/加载都在这里。
+    producer_game_fg(false);
 }
 
 // Capture output: a native publication is the only frame that may reach the display.
@@ -1821,7 +1905,7 @@ void tag_color(ID3D12CommandList* tag_list, uint32_t frame_id, const MgpuFgFrame
 void xefg_tag(ID3D12GraphicsCommandList* list, uint32_t frame_id, const MgpuFgFrame& f,
               bool upscaler_lane)
 {
-    if (g_ctx == nullptr) { return; }
+    if (!xefg_local() || g_ctx == nullptr) { return; }
     // Mutable copy: the DLSSG lane may resample MV onto the depth grid on the open list
     // (XeFG requires the same resourceSize for the pair). tag_begin() below copies the
     // pre-resample frame, so store the updated one back for the present path.
@@ -1829,7 +1913,7 @@ void xefg_tag(ID3D12GraphicsCommandList* list, uint32_t frame_id, const MgpuFgFr
     tag_begin(frame_id, frame);
     if (!tag_inputs(static_cast<ID3D12CommandList*>(list), frame_id, frame, upscaler_lane)) {
         // XeFG_Dx12.cpp:1639-1647: a rejected tag -> UpdateTarget(); Deactivate();
-        xefg_pause(10);
+        xefg_pause(10, "tag");
         return;
     }
     tag_color(static_cast<ID3D12CommandList*>(list), frame_id, frame, upscaler_lane);
@@ -1851,6 +1935,7 @@ void xefg_tag(ID3D12GraphicsCommandList* list, uint32_t frame_id, const MgpuFgFr
 // hand XeFG two ids for one present.
 bool xefg_tag_at_evaluate(void* cmd_list, int stage)
 {
+    if (!xefg_local()) { return false; }
     if (cfg().tag_at_evaluate == 0 ||
         cfg().fg_input != static_cast<int>(FgInputSource::Upscaler)) { return false; }
     if (g_ctx == nullptr || cmd_list == nullptr || !xefg_wants_generation()) { return false; }
@@ -1884,7 +1969,7 @@ bool xefg_tag_at_evaluate(void* cmd_list, int stage)
     tag_begin(id, f);                      // the >3 bookkeeping belongs to the tag
     if (!tag_inputs(static_cast<ID3D12CommandList*>(cmd_list), id, f, true)) {
         // XeFG_Dx12.cpp:1639-1647: a tag the library rejected -> UpdateTarget(); Deactivate();
-        xefg_pause(10);
+        xefg_pause(10, "tag_eval");
         return false;
     }
 
@@ -1924,6 +2009,7 @@ bool xefg_last_eval_frame(MgpuFgFrame* out)
 //                 timer of its own.
 void xefg_frame_feedback(bool tags_complete)
 {
+    if (!xefg_local()) { return; }
     if (g_ctx == nullptr) { return; }
 
     // FgOutput=Capture never drives the XeFG generator. Input routing and output

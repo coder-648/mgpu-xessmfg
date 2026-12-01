@@ -841,6 +841,7 @@ sl::Result dummy_set_options(const sl::ViewportHandle&, const sl::DLSSGOptions& 
         g_stage.game_enabled = enabled;
         g_stage.game_frames  = frames;
         if (!enabled) { xefg_capture_disable(); }
+        else          { producer_game_fg(true); }   // v0.1.77：显式门控 ON（发布时也会置 1）
     }
     return sl::Result::eOk;
 }

@@ -625,6 +625,7 @@ static bool ensure_local_copy(ComPtr<ID3D12Resource>& dst, ID3D12Resource* src,
         logf_("[lock] local input copy FAILED hr=0x%08lX (format=%u %ux%u)\n",
               static_cast<unsigned long>(hr), static_cast<unsigned>(d.Format),
               static_cast<unsigned>(d.Width), d.Height);
+        df_note_device_lost(hr, "local input copy");
         return false;
     }
     return true;

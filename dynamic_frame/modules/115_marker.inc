@@ -655,7 +655,11 @@ static bool lock_file_exists(const wchar_t* name)
 
 // 画面四角的 marker 必须在本帧的 convert pass 里用内侧邻居补掉。
 // marker_repair_off.on 保留为 A/B（标记留在画面上）。
-static bool lock_marker_should_repair()
+// v0.1.77：**1X（OFF/ARMED/FAULT）里盲填**。0.1.76 起 1X 不再解码 marker，
+// 而 fakerFG 仍然把四角时空码画进被采集的画面 —— 只按“最近解出过 marker”判断会让
+// 真实颜色上屏时四角出现白点。回填的位置/尺寸是固定的（w/32, 8x8），没有 marker 时
+// 也只是把 8x8 的邻块抄过去，肉眼不可见。
+static bool lock_marker_repair_allowed()
 {
     static int off = -1;
     if (off < 0) {
@@ -664,7 +668,13 @@ static bool lock_marker_should_repair()
             logf_("[lock] marker repair OFF by marker_repair_off.on (markers stay visible)\n");
         }
     }
-    if (off != 0) { return false; }
+    return off == 0;
+}
+
+static bool lock_marker_should_repair()
+{
+    if (!lock_marker_repair_allowed()) { return false; }
+    if (g_df_1x_mode) { return true; }
     if (g_lock_last_marker_ms < 0.0) { return false; }
     const bool on = (qpc_ms() - g_lock_last_marker_ms) < 250.0;
     static int told = -1;

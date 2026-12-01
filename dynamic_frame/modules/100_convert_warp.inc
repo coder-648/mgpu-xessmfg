@@ -198,7 +198,7 @@ static void run_frame_warp(ID3D11Texture2D* colour11)
         // QPC here: g_present_ms is reported and used by the "display paces the loop"
         // warning, and GetTickCount64's 15.6 ms granularity made it read 0 or 16.
         const double t_p = qpc_ms();
-        g_swapchain->Present(0, g_present_flags());
+        g_swapchain->Present(g_df_present_sync(), g_present_flags());
         const double pres_ms = qpc_ms() - t_p;
         g_present_ms = static_cast<DWORD>(pres_ms + 0.5);
         g_ms_present = g_ms_present * 0.9 + pres_ms * 0.1;
@@ -238,7 +238,7 @@ static void run_frame_warp(ID3D11Texture2D* colour11)
     }
     if (have_bb2) {
         const double t_p = qpc_ms();
-        g_swapchain->Present(0, g_present_flags());
+        g_swapchain->Present(g_df_present_sync(), g_present_flags());
         const double pres_ms = qpc_ms() - t_p;
         g_present_ms = static_cast<DWORD>(pres_ms + 0.5);
         g_ms_present = g_ms_present * 0.9 + pres_ms * 0.1;

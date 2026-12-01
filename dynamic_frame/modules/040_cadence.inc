@@ -148,6 +148,7 @@ static UINT   g_burst_count = 0;
 // instead of flipping mode: spacing stays <= 1 output per vblank the whole time, and the
 // residual is a constant, bounded motion-speed error instead of per-batch jitter.
 static double game_median_ms();   // defined in 140_frame.inc, declared before its first use
+static double game_rate_span_hz();  // v0.1.10: 时间戳跨度估计（比 1 ms 中位数细 8 倍）
 static double rt_quant_value();   // defined below, before fg_render_time_ms()
 
 static double rt_auto_feed_ms()
@@ -526,6 +527,7 @@ static double input_interval_ms()
 static double game_raw_ms();
 static double game_ema_ms();
 static double game_median_ms();
+static double game_rate_span_hz();
 static int    game_rate_moving();   // 1 = rate moving, 0 = steady, -1 = no data yet
 
 static double rt_raw_value()
@@ -753,6 +755,7 @@ static double dyn_target_fps()
 // count = interpolated frames (1 = 2x ... 5 = 6x); 0 = 1X, generation off.
 static void fg_dyn_mfg_apply(int count)
 {
+    if (g_df_1x_mode) { return; }   // v0.1.71：1X 门控优先于 dyn-mfg
     if (count <= 0) {
         if (!g_dyn_fg_off) {
             const xefg_swapchain_result_t r = g_api.SetEnabled(g_fg, 0);
@@ -1364,6 +1367,10 @@ static bool init_fg()
         const BOOL ok = SetLayeredWindowAttributes(overlay_wnd(), 0, 255, LWA_ALPHA);
         logf_("[lock] --overlay-layered: WS_EX_LAYERED + alpha 255 (ok=%d)\n",
               static_cast<int>(ok));
+        // v0.1.82（R80）：分层窗口只能走 DWM 合成 —— 和 VRR/independent flip 互斥。
+        logf_("[lock] WARNING: --overlay-layered: a layered window can never be an"
+              " independent-flip surface, so the panel follows DWM instead of our presents"
+              " (this is the black-flash mechanism). Drop the flag.\n");
     }
 
     if (g_no_fg) {
@@ -1398,9 +1405,14 @@ static bool init_fg()
               g_fg_fail_black ? 1 : 0, static_cast<int>(c));
     }
 
-    r = g_api.SetEnabled(g_fg, 1);
-    logf_("[lock] SetEnabled: %s (%d)\n", xefg_str(r), (int)r);
-    if (r != XEFG_SWAPCHAIN_RESULT_SUCCESS) { return false; }
+    // v0.1.74（R71）：init 先 SetEnabled(0)，**首次 publication 后再启用**。
+    // 之前 init 直接 SetEnabled(1)，加载/启动时 XeFG 会在没有 producer 数据的情况下
+    // 先尝试分配 BACKBUFFER/DEPTH，失败后 Present 卡 ~1 s（03:13 日志）。
+    r = g_api.SetEnabled(g_fg, 0);
+    logf_("[lock] SetEnabled(0) at init (deferred; enabled on first publication): %s (%d)\n",
+          xefg_str(r), (int)r);
+    if (r == XEFG_SWAPCHAIN_RESULT_SUCCESS) { g_df_fg_enabled = false; }
+    else { return false; }
 
     // UI composition gate: the UI stream existence is the only switch for XeFG composition.
     // unblend success tags HUDless (mode 4); failure tags UI (mode 2). If the producer has
@@ -1616,9 +1628,44 @@ static double g_df_quality_min = 0.0;
 static bool   g_df_probe_invalidate = false;
 // v3.9/A17d/A18：tick 的迟到量（t_present − next_tick，ms）与"消费卡每输出帧的 GPU 时间"
 static double g_df_tick_late_ms = 0.0;
+// v0.1.42（R40）：**自己的 vblank 契约**。presenter 每拍的目标是 `last_present + k*vblank`，
+// 它是我们拥有的节拍（不依赖 XeFG 的内部 pacer）。这里把它的两个违约量显式化：
+//   late > 1.5 x vblank  -> 这一拍**漏了一个 vblank**（画面会顿一下）
+//   late 的均值/最大值    -> 节拍精度
+static uint32_t g_df_vb_miss = 0;        // 本窗口漏 vblank 的拍数
+static double   g_df_vb_late_sum = 0.0;  // 本窗口 late 之和（ms）
+static uint32_t g_df_vb_ticks = 0;       // 本窗口的拍数
+static double   g_df_vb_late_max = 0.0;
+// v0.1.17：控制器的**运动能量快照**。`g_dm_mv_hist` 是 012 的指标缓冲，它会在
+// dm_emit_derived() 末尾清零（1440 写、012 清），于是画质阶梯 L2 永远读不到运动
+// （ROUND10 §3.1：`fast_motion` 恒 false，`--df-quality-min` 等于空操作）。
+// 这里另存一份只给控制器用，012 的指标行为不受影响。
+static uint32_t g_df_mv_hist[8] = {};
+// v0.1.17：**实测**的游戏限帧（Hz）。`I_intent_hz` 是游戏自己声明的 TargetFrameRate，
+// 我们所有历史数据里它都是 0（游戏没报）。S3（游戏自己是瓶颈）时观测到的输入速率
+// 就等于它的限帧，可以当实测值；S2（我们在限流）时不可测，置 0。
+static uint32_t g_df_intent_est_hz = 0;
+static bool     g_df_intent_told = false;
 static double g_df_cons_ms_per_out = 0.0;
 // 实际发布给生产端的深度（预算算出或手动给的）
 static UINT   g_df_kernel_depth_eff = 0;
+// v0.1.10：输入速率估计器。true = 时间戳跨度（默认），false = 旧的 16 点中位数（A/B 用）。
+// 依据：`frame_qpc_ms` 只有 1 ms 分辨率，55 fps 上中位数在 18/19 ms 之间跳（±2.7%），
+// 而 2↔3 的死区只有 1%。跨度估计把量化误差摊到整个窗口（±0.34%），见 140_frame.inc。
+static bool   g_df_rate_est_span = true;
+// v0.1.11：逐帧自由速率（pframe）的开关。
+// **默认关**：真机第一轮（collect_20261129_052645）证明它能系统性高估约 2×——
+// src=4 的窗口 84–100% 都 >1.2×探针（p50 95–104 vs 探针 50），每次都把 k 推到 2，
+// 换档从 0 次涨到 6–22 次。原因：credit/深度门的等待与游戏的渲染时间在这条管线里
+// **不是可加的**（Present 之后才等；游戏可能已经预渲染下一帧）。保留开关供实验。
+static bool   g_df_pframe = false;
+// v0.1.14（dev-only）：--df-force-k-cycle a,b,ms —— 按固定周期在 a/b 之间强制切 k。
+// 唯一用途是**测切档代价**：正常策略下 k 只在速率变化时动，于是"切档 ±2 s"里永远混着
+// 场景变化（见 replay_gate 的 G2a N/A）。这个开关让速率保持不变、k 自己来回切，
+// 切档代价（alt/hold 的打散）才能被单独量出来。生产不使用。
+static UINT   g_df_kcycle_ms = 0;
+static UINT   g_df_kcycle_a = 0;
+static UINT   g_df_kcycle_b = 0;
 // v3 §4：四态（0 无测 / 1 free / 2 capped-us / 3 capped-outside）与 S0 的起始时刻
 static int      g_df_state = 0;
 static ULONGLONG g_df_s0_ms = 0;
@@ -1629,9 +1676,573 @@ static bool   g_df_force_1x = false;   // 调试：强制走 1x（验证 SetEnab
 static bool   g_df_fg_off = false;
 // 2026-11-28：控制面镜像给指标（windows.jsonl 的 K_f_cap_hz / K_f_cap_src），
 // 这样离线能把"决策"和"实测 hold/延迟"画在同一时间轴上。
-// src: 0 none / 1 probe / 2 median / 3 gpu_p95
+// src: 0 none / 1 probe / 2 median / 3 gpu_p95 / 4 pframe / 5 capped（v0.1.19）
 static double g_df_f_cap_hz = 0.0;
 static int    g_df_f_cap_src = 0;
+// ---------------------------------------------------------------------------
+// v0.1.19（R16）：把「能力」改成「可达速率」。四处状态都在这里，因为 epoch 重置
+// （producer 重启）要能把它们一起清掉。
+//   P0  g_df_cap_hold    可达速率钳制（默认开；--df-cap-hold=0 关）
+//   P0  g_df_capped_ticks 连续"可达证据"的拍数（waitShare 低 + 输入低于目标）
+//   P2  g_df_epoch        producer 重启/重连的纪元（每次变化 +1）
+//   P3  g_df_f_avail_hz   失败试验得到的可达速率（out/to_k），120 s 过期
+//   P4  g_df_f_lo/hi      能力区间；g_df_band_would 是影子模式下"区间想做什么"
+static bool      g_df_cap_hold = true;
+static uint32_t  g_df_epoch = 0;
+static uint32_t  g_df_capped_ticks = 0;
+static double    g_df_f_avail_hz = 0.0;
+static ULONGLONG g_df_f_avail_ms = 0;
+static int       g_df_trial_result = 0;   // 0 无 / 1 兑现 / 2 欠供 / 3 超调(中止)
+static double    g_df_f_lo = 0.0;
+static double    g_df_f_hi = 0.0;
+static uint32_t  g_df_band_would = 0;     // 0 hold / 1 k-1 / 2 k+1
+static int       g_df_cap_band = 0;       // 0 off / 1 shadow / 2 on
+// v0.1.20（R17）：稳态欠供监测。裁决只在换档后 1.5 s 看一次输出；之后能力掉下去，
+// k 会停在"每 vblank 差一点"的状态（真机上约 4 fps 的 beat）而无人发现。
+// 连续 3 拍 out < 0.98R 且我们没在限流 -> 把实测输入率记为可达证据（P0 的钳制会用它）。
+static bool      g_df_underfill_guard = true;   // --df-underfill-guard=0 关
+static uint32_t  g_df_underfill_ticks = 0;
+// v0.1.27（R25）：k=2 的"边界塌陷"封印。
+// 目标 60 fps 正好等于面板刷新率，也就是游戏自己的 vsync 锁：任何扰动（换档后的排空、
+// 探针放开 350 ms）都可能让它错过一个 vblank，而 vsync 半速一旦站住就自稳
+// （30 整除 60，实测 I_game = 33.2-33.4 ms = 严格 2×16.7）。
+// 这不是"能力只有 30"，而是"60 这个点站不住"，所以不能把 30 当能力去算 k=4
+// （30×4=120 会把游戏永久钉在 30 fps 内容上）。封印期间 k 不允许回到 2。
+static ULONGLONG g_df_seal2_until_ms = 0;
+static bool      g_df_halfrate_told = false;
+static uint32_t  g_df_halfrate_n = 0;      // 第几次犯（封印 180 s × n，600 s 封顶）
+// =========================================================================
+// v0.1.31（R29）：AIMD 监督者。取代"能力 f_cap -> k"的换算（probe/median/band）。
+//
+// 理由（影子模式在 3 份真机上验证过，见 PLAN_R16 §13）：
+//   · `own`（扣掉我们自己的等待之后，游戏自己的节奏）中位数是 95-99 fps，
+//     而面板只要 40-60 —— **档位几乎从不是瓶颈**；
+//   · 真正的失效是"pacer 锁"（frameRenderTime 被喂了被污染的间隔）。用 k 去补它
+//     只能算止痛药，但作为兜底是有效的（81.9 -> 118.4 内容率）。
+// 所以决策只数两个自己能精确数的量：
+//   content = f_est * cur        每秒多少张**不同**画面
+//   own     = f_est/(1-wait)     游戏自己的节奏
+// =========================================================================
+struct DfAimdOut { UINT k; int action; };   // action: 0 hold / 1 up / 2 down
+
+static inline DfAimdOut df_aimd_pick(UINT k, double content_hz, double own_hz,
+                                     double c_eff, double panel_hz, UINT kmax,
+                                     bool up_blocked, bool down_blocked,
+                                     double low_up = 0.90, double low_down = 0.97)
+{
+    // v0.1.41（R39）：**用交付内容做迟滞**，不再从 own/ceil 推 need。
+    //
+    // 0.1.40 的残余问题：k=2 时 own = 58.9（wait≈0，是诚实值），而 need 的门槛是
+    // 0.97×C_eff/2 = 59.35 —— **只差 0.45 fps**，于是 2<->3 每 10-20 s 翻一次：
+    //   up  : content < 0.90 × C_eff（深缺口才算，k=2 的 113-120 抖动不再触发）
+    //   down: content >= 0.97 × 面板 且 own 能给 C_eff/(k-1)×1.05（有余量才减档）
+    // 两个门都用**精确计数**（content）与"够不够"（own），没有一个跨边界的小余量。
+    if (k < 2) { k = 2; }
+    if (k > kmax) { k = kmax; }
+    DfAimdOut r{k, 0};
+    if (!(content_hz > 0.5)) { return r; }
+    if (content_hz < low_up * c_eff) {
+        if (k < kmax && !up_blocked) { r.k = k + 1; r.action = 1; }
+        return r;
+    }
+    if (k > 2 && !down_blocked && content_hz >= low_down * panel_hz && own_hz > 1.0) {
+        // 能不能降到 k-1：看它在 k-1 上还能不能填满 0.97 面板（而不是要求比 credit 目标
+        // 高 5% —— 那会要求 own >= 64.3，把 58.9 fps 的真实上限挡在门外）。
+        // v0.1.48（R46）：降档要多 3% 余量。真机 81 里 cap=59.0 vs 门槛 58.2（1.4%）
+        // 就降了档，然后 content 掉到 80、再升回来 —— 又是一次"刀锋上的决定"。
+        // PDH 的窗口噪声就有 ±2-3 fps，3% 是最低的可用裕度。
+        const double need_own = (1.03 * low_down * panel_hz) / static_cast<double>(k - 1);
+        if (own_hz >= need_own) { r.k = k - 1; r.action = 2; }
+    }
+    return r;
+}
+
+static int       g_df_supervisor = 1;      // 0 = legacy（f_cap→band），1 = aimd（默认）
+static double    g_df_aimd_low = 0.97;      // 升档门槛（--df-aimd-low=0.90 可放宽）
+// v0.1.36（R35）：**节拍余量**。目标输入率 = C_eff/k，其中 C_eff = R * headroom。
+// 为什么必须有它：游戏自己的限帧常常正好等于面板/k（60 限帧 + k=2）。零余量时
+// 任何抖动都会让它错过 vblank，而 vsync/限帧器一旦掉到半速就自稳（实测 30.0 fps，
+// 且此时 GPU 只忙 23%——能力完全够）。留 3% 余量后 target=58.2，游戏有余量，
+// 不再掉半速；代价是每秒 ~4 个重复帧（116/120）。
+static double    g_df_headroom = 1.02;
+// =========================================================================
+// v0.1.43（R41）：**自有呈现时钟**。
+//
+// 目标：把"每拍什么时候 present"从 XeFG 的内部 pacer 手里拿回来，由这里算出
+// 一个**周期**（ms），presenter 只做两件事：等到周期到、出一张（没有新帧就 repeat）。
+//
+// 两种面板：
+//   vrr（**0.1.66 起的基线默认**）：周期 = 1000/(k × 输入率)，夹到面板的 VRR 窗口
+//                  [vmin, vmax]；面板跟着我们刷新，所以不需要（也不应该）贴着固定网格。
+//   fixed         ：周期 = k × vblank —— k 张输出正好铺满 k 个 vblank。
+//                  `--df-pace=fixed` 显式退回（同时把 k 交回 AIMD/legacy，见 160）。
+// idle（菜单/加载/存档：超过 idle_ms 没有新输入）：周期 ×2 —— 静止画面不需要 120，
+// 省 GPU 也让"FG 门控"有确定的节拍，而不是靠 repeat 硬撑。
+//
+// v0.1.66（R63）：**实测达标的形态必须是默认**。之前默认 fixed 只是历史遗留：
+// 真机 88 的 0 重复帧 / 0 冻结 / 117 张不同画面，全部要求 vrr + k-pin + arrival-driven。
+// 非 VRR 面板请显式 `--df-pace=fixed`（启动日志会提示硬件前提）。
+//
+// vmin / vmax 的默认值是**哨兵**：0 = auto。vmin 取当前面板刷新率（120 Hz 屏 -> 120，
+// 240 Hz 屏 -> 240），所以不再需要 `--df-vrr-min=120`；vmax 取 48 Hz（面板 VRR 下沿）。
+// =========================================================================
+static int    g_df_pace_mode    = 1;      // 0 fixed / 1 vrr（v0.1.66：默认 vrr）
+static double g_df_vrr_min_ms   = 0.0;              // 0 = auto（= 当前面板刷新率）
+static double g_df_vrr_max_ms   = 1000.0 / 48.0;    // 面板 VRR 上限（=48 Hz）
+static double g_df_pace_idle_ms = 200.0;            // 多久没新输入算 idle
+static double g_df_pace_period_ms = 0.0;            // 本拍实际用的周期（诊断）
+
+// v0.1.62（R59）：VRR 下 Present 必须交给扫描输出（SyncInterval 1），让 FreeSync
+// 把刷新率拉长/缩短；非 VRR 保持 0（不阻塞、我们自己定时）。
+// 注意 DXGI 规定 ALLOW_TEARING 只能配 SyncInterval 0，所以 tearing 打开时永远是 0。
+static UINT g_df_present_sync()
+{
+    return (g_df_pace_mode == 1 && !g_tearing) ? 1u : 0u;
+}
+// =========================================================================
+// v0.1.58（R55）：**--df-beat** —— 非 VRR（固定刷新）面板的分数平均。
+//
+// 问题（真机 81 @0.1.57 实测）：k=3、面板 120 Hz、输入 39.2 fps（25.5 ms）。
+// 一次 Present 出 k 张，所以每批必须占**整数**个 vblank：3 个 = 25.0 ms < 25.5 ms
+// -> 每约 50 批就有一次找不到新输入，而那次要整批静止 25 ms（run_frame(nullptr)
+// 用同一输入重跑插值 = k 张完全相同的帧）。账面 119/122，但每秒 1 次 25 ms 冻结。
+//
+// 做法：让**每批的张数**跟着输入的 vblank 数走（Bresenham）：
+//     平均张数 = T_in / vblank = 3.06  ->  3,3,3,3,4,3,3,3,3,4,...
+//     Σ张数 = Σ输入间隔，平均输出 = 面板刷新率，且**零重复帧**。
+// 代价：4 张的批相位是 1/4 间距（其余 1/3）—— 1/12 的速度抖动，
+// 而不是"整批冻结 k 个 vblank"（k=3 是 25 ms、k=4 是 33 ms）。
+//
+// 上限：XeFG 的 MFG 最多 4x（3 个插值帧）-> n ≤ 4。所以
+//     x3 @ 35-40 可行（n∈{3,4}）；x2 @ 50-60 可行（n∈{2,3}）；
+//     x4 @ 25-30 **不行**（25 fps 需要 n=4.8 -> 5x，库不支持）：
+//     那一档的物理天花板是 4x -> 100 fps，想要 120 只能重复帧（VRR 才能解）。
+// =========================================================================
+static bool      g_df_beat = false;            // --df-beat
+// v0.1.59（R56）：**--df-k-pin** —— "输入优先"的 k 策略。
+// k = round(C/f_cap)：让 credit 目标贴着游戏的自然速率，既不掐它（渲染卡跑满）
+// 也不逼它。与 --df-beat 共用这段逻辑，但不需要逐批改张数（不会踩 17.7 ms 的切换代价）。
+//
+// v0.1.66（R63）：**默认 ON**（基线 = VRR + k-pin）。它关掉的是 AIMD/legacy 两个 k
+// 控制器，所以任何想研究控制器的实验必须显式 `--df-k-pin=0`（或 `--df-pace=fixed`，
+// 后者会自动回到控制器）。
+static bool      g_df_k_pin = true;            // 默认开；--df-k-pin=0 / --df-pace=fixed 关
+// v0.1.66（R63）：**k 的硬上限**（0 = 提供方上限，通常是 4）。
+// 用途：低输入（<30 fps）时 round(C/f_cap) 会把 k 推回 4（= 30x4 塌陷）。
+// `--df-k-max=3` 就是"任何情况下都保 x3、把渲染卡留给游戏"的开关。
+static UINT      g_df_k_max = 0;               // --df-k-max=N（2..8）
+static UINT      g_df_beat_n = 0;              // 本批张数（诊断）
+static UINT      g_df_beat_kmin = 0;           // 基准档（控制器给的是"最少张数"）
+static uint32_t  g_df_beat_switches = 0;       // 累计切换次数
+static uint32_t  g_df_vrr_skips = 0;           // v0.1.63：VRR 下"没有新批次就不 Present"的次数
+static double    g_df_beat_acc = 0.0;          // Bresenham 累加器
+static double    g_df_interp_switch_us_max = 0.0;   // SetNumInterpolatedFrames 最坏耗时
+static bool      g_df_beat_warmed = false;     // 预热（把每个档都切一遍，暴露一次性编译代价）
+// v0.1.59（R56）：**实测每批张数**。--df-beat 下 n 是 3/4 交替，所以"交付了多少帧"
+// 必须用 Σn/批数，不能用 k —— 真机 86 的 content 就是拿错了基准。
+static uint64_t  g_df_beat_frames = 0;   // Σ n（每批张数）
+static uint64_t  g_df_beat_batches = 0;  // 批数
+static double    g_df_beat_n_avg = 0.0;  // 上一拍的平均张数
+
+// 纯函数（离线可验）：返回本批应该出几张。
+//   acc       : 跨批保留的小数余额（调用方持有）
+//   t_in_ms   : 当前输入间隔的估计（ms）
+//   vblank_ms : 一个 vblank（ms）
+//   kmin/kmax : 张数上下限（kmin = 控制器选的档，kmax = 提供方上限）
+static inline UINT df_beat_pick(double* acc, double t_in_ms, double vblank_ms,
+                                UINT kmin, UINT kmax)
+{
+    if (acc == nullptr) { return kmin; }
+    if (!(vblank_ms > 0.1) || !(t_in_ms > 0.1) || t_in_ms > 1000.0) {
+        *acc = 0.0;
+        return kmin;
+    }
+    if (kmax < kmin) { kmax = kmin; }
+    const double v = (t_in_ms / vblank_ms) + *acc;    // 本批"应付"的 vblank 数
+    UINT n = static_cast<UINT>(v);                    // floor
+    if (n < kmin) { n = kmin; *acc = 0.0; }           // 输入比 kmin 还快：不欠账
+    else if (n > kmax) { n = kmax; *acc = 0.0; }      // 触到提供方上限：欠账不累积
+    else { *acc = v - static_cast<double>(n); }       // 余额留给后面的批
+    if (*acc < 0.0) { *acc = 0.0; }
+    if (*acc >= 1.0) { *acc = 0.999; }
+    return n;
+}
+
+// =========================================================================
+// v0.1.76（R73）：**双卡 FG 链路的显式状态机**（OFF / ARMED / RUN / FAULT）。
+//
+// 设计目标只有一条：**producer 侧受 fakerFG 门控中止 FG 时，后续链路整体切到 1X 通道** ——
+// 必要的环节（WGC 捕获、真实颜色上屏、Present、credit/ACK、地板节拍）继续；
+// 不必要的环节（XeFG SetEnabled、tag/present id、interp 变更、跨卡预取/拷贝、
+// upsample/UI unblend、XeLL、marker 配对）关闭。
+//
+// 为什么必须是状态机而不是几个 bool：
+//   · 0.1.75 的 `1x = gate_off || !pair_ready` 是**每拍重算的表达式**，没有
+//     “进入/退出”这个边沿，于是 flush / 重置 / SetEnabled / 恢复 interp 只能散落在调用点，
+//     漏一处就出现“先启用再发现没有输入”的窗口（03:19 的 8 条分配失败正是这个窗口）。
+//   · 每个下游环节都必须知道“现在处于哪个通道”，而不是各自拼 1x/gate。
+//
+// 状态与真源：
+//   OFF      producer 没有 publication（游戏 DLSS-G off / 菜单 / 启动），或强制 1X。
+//   ARMED    有新 publication，但还没有 N 个连续 verified pair；保持 1X，只做配对检测。
+//   RUN      verified pair 达成，XeFG enabled，正常 FG。
+//   FAULT    XeFG 启用/Present 失败：强制 1X，默认不再重试（重启或 --df-fault-retry）。
+//
+// 转移优先级：FAULT > force_off > 门控 off(OFF) > pair(RUN/ARMED)。
+//
+// v0.1.78（R75）：**没有 SUSPEND（CPU 高压）这个状态了**。判定“渲染卡还能不能生成”
+// 的地方只有渲染卡的 FG 门控一处；加载/菜单由 fakerFG 自己反应（DLSS-G off -> producer
+// 停发 -> 显式 fg_enabled -> OFF）。消费卡用系统 CPU 去“反控”渲染卡的 FG 门控，
+// 本质上是用一个不相关的信号去猜另一个进程的状态 —— 之前需要它，是因为 1X 链路还不完整。
+//
+// 纯函数（离线可验）：tests/df_beat 把这段原文抽出来编译，与 Python 复述逐例对照。
+// =========================================================================
+enum DfFgState {
+    kDfFgOff = 0,
+    kDfFgArmed = 1,
+    kDfFgRun = 2,
+    kDfFgFault = 3,
+};
+
+struct DfFgIn {
+    bool pub_alive;        // 本会话收到过 publication
+    bool pub_fresh;        // 门控认为 FG 正在跑（显式 fg_enabled 或老 producer 的停发推断）
+    bool fault;            // XeFG 启用/Present 失败（粘性）
+    bool force_off;        // --df-force-1x / 控制器 k=1
+    bool retry;            // FAULT 允许重试（--df-fault-retry=ms）
+    bool rearm_ok;         // 重试冷却已过（调用方负责清 fault）
+    int  pair_run;         // 连续 verified pair 数
+    int  miss_run;         // 连续 miss 数
+    int  pair_run_need;    // 进入 RUN 所需连续 verified pair
+    int  miss_drop;        // RUN -> ARMED 的连续 miss 阈值
+};
+
+struct DfFgOut {
+    int  state;            // 下一状态
+    bool onex;             // 下游是否走 1X 通道
+    bool pair_work;        // 是否做 marker 配对检测
+    bool xefg_on;          // 期望的 XeFG SetEnabled 状态
+    bool tag;              // 是否打 tag / present id
+    bool prefetch;         // 是否允许跨卡预取/拷贝
+    bool changed;          // 状态发生了变化（调用方做一次性 flush/log/SetEnabled）
+};
+
+static inline DfFgOut df_fg_fsm(int state, const DfFgIn& in)
+{
+    const int need = (in.pair_run_need >= 1) ? in.pair_run_need : 1;
+    const int drop = (in.miss_drop >= 1) ? in.miss_drop : 1;
+    const bool pub_ok = in.pub_alive && in.pub_fresh;
+
+    int next = state;
+    if (state == kDfFgFault) {
+        // 默认 sticky：只有显式开重试、冷却结束、且又拿到 verified pair 才回 ARMED。
+        next = (in.retry && in.rearm_ok && pub_ok && in.pair_run >= need)
+                   ? kDfFgArmed : kDfFgFault;
+    } else if (in.fault) {
+        next = kDfFgFault;
+    } else if (in.force_off) {
+        next = kDfFgOff;
+    } else if (!pub_ok) {
+        next = kDfFgOff;
+    } else if (state == kDfFgRun) {
+        next = (in.miss_run >= drop) ? kDfFgArmed : kDfFgRun;
+    } else {
+        next = (in.pair_run >= need) ? kDfFgRun : kDfFgArmed;
+    }
+
+    DfFgOut o{};
+    o.state = next;
+    o.changed = (next != state);
+    o.onex = (next != kDfFgRun);
+    o.xefg_on = (next == kDfFgRun);
+    o.pair_work = (next == kDfFgRun) || (next == kDfFgArmed) ||
+                  (next == kDfFgFault && in.retry);
+    o.tag = (next == kDfFgRun);
+    o.prefetch = (next == kDfFgRun);
+    return o;
+}
+
+static const char* df_fg_state_name(int st)
+{
+    switch (st) {
+        case kDfFgOff:     return "OFF";
+        case kDfFgArmed:   return "ARMED";
+        case kDfFgRun:     return "RUN";
+        case kDfFgFault:   return "FAULT";
+        default:           return "?";
+    }
+}
+
+static int       g_df_fg_state = kDfFgOff;     // 当前状态（初始 OFF = 启动即 1X）
+static bool      g_df_pair_work = false;       // 本拍是否做 marker 配对（OFF/FAULT 关掉）
+// v0.1.77：游戏侧 FG 门控的显式真源（producer 转发 fakerFG 的 DLSS-G 开关）。
+// fg_flag_valid=0 表示对端是老 producer -> 退回“停发 > gate_ms”的推断。
+static bool      g_df_fg_flag_valid = false;
+static bool      g_df_fg_flag_on = false;
+static uint32_t  g_df_fg_flag_epoch = 0;
+static bool      g_df_fault = false;           // 粘性故障：XeFG 启用/Present 失败
+static ULONGLONG g_df_fault_ms = 0;            // 进入 FAULT 的时刻（重试冷却用）
+static uint32_t  g_df_fault_enters = 0;        // 累计进入 FAULT 次数
+static uint32_t  g_df_fault_retry_ms = 0;      // --df-fault-retry=ms（0 = 不重试，sticky）
+static double    g_df_fault_present_ms = 250.0;// --df-fault-present-ms=：Present 超时即故障
+static uint32_t  g_df_pair_verified_run = 0;   // 连续 verified pair 数
+static uint32_t  g_df_pair_miss_run = 0;       // 连续 miss 数
+static uint32_t  g_df_pair_run_need = 2;       // --df-pair-run=N：进入 RUN 的连续 pair 数
+static uint32_t  g_df_pair_drop = 30;          // --df-pair-drop=N：RUN -> ARMED 的 miss 阈值
+// v0.1.81（R79）：**消费卡设备被移除**（DXGI_ERROR_DEVICE_REMOVED/RESET/DRIVER_INTERNAL）。
+// 0.1.80 的 120 s 实测：4K upsample + 4x 的第一帧就把 AMD 卡打进移除状态，随后每次
+// Present 卡 ~1 s、却仍然跑满 --run-sec —— 那 2 分钟的数据全是垃圾，而且看起来像
+// “黑屏闪烁”。这里把它变成一个**立刻终止**的失败态（配合 140 的 hard_exit）。
+static bool      g_df_device_lost = false;
+static uint32_t  g_df_device_lost_hr = 0;
+static bool df_note_device_lost(HRESULT hr, const char* where)
+{
+    if (hr != static_cast<HRESULT>(DXGI_ERROR_DEVICE_REMOVED) &&
+        hr != static_cast<HRESULT>(DXGI_ERROR_DEVICE_RESET) &&
+        hr != static_cast<HRESULT>(DXGI_ERROR_DRIVER_INTERNAL_ERROR)) {
+        return false;
+    }
+    if (g_df_device_lost) { return true; }
+    g_df_device_lost = true;
+    g_df_device_lost_hr = static_cast<uint32_t>(hr);
+    const HRESULT rr = (g_device != nullptr) ? g_device->GetDeviceRemovedReason() : E_FAIL;
+    logf_("[lock] consumer DEVICE LOST at %s: hr=0x%08lX reason=0x%08lX - stopping this run\n",
+          where, static_cast<unsigned long>(hr), static_cast<unsigned long>(rr));
+    logf_("[lock]   the AMD render target is gone; restart game+consumer. If it repeats on the\n"
+          "[lock]   first tagged frame, rerun with --no-upsample (and/or --df-k-max=3): the\n"
+          "[lock]   4K MV/depth rebuild is what pushes this 12 GB card over.\n");
+    return true;
+}
+
+
+static uint32_t g_df_pace_idle = 0;                 // 本拍是否 idle（诊断）
+// v0.1.68（R65）：**consumer 侧 FG 门控**。
+// fakerFG 的语义：游戏把 DLSS-G 关掉（菜单/设置/加载）时，`slDLSSGSetOptions(mode=eOff)`
+// -> `xefg_capture_disable()` -> producer **停止发布**。consumer 不需要知道“菜单”这个
+// 场景，只需要知道“没有新发布”：这时必须走已有的一帧 1X 路径（未配对，但真实颜色照常
+// 上屏），而不是把重复帧全部丢掉、让 overlay 冻在上一帧。
+//   g_df_gate_off     : 当前是否处于 FG gate off（无新发布 > idle_ms）
+//   g_df_gate_enters  : 进入 gate off 的次数（每窗增量上报）
+//   g_df_gate_frames  : gate off 期间实际上屏的 1X 帧数
+static bool      g_df_gate_off = false;
+static uint32_t  g_df_gate_enters = 0;
+static uint32_t  g_df_gate_frames = 0;
+// v0.1.68：producer 的 generation 变化次数（render/MV/depth 尺寸变化，黑闪排查用）
+static uint32_t  g_df_layout_changes = 0;
+// v0.1.69（R66）：gate off 时的 VRR 刷新率地板（LFC 风格）。
+// 1X 透传的真实帧率会低于面板 VRR 下限（48 Hz）并波动，OLED 会出现明显的亮度闪烁。
+// 没有新帧时按 >=60 Hz 重复上一帧，让面板稳定在 60 Hz。
+static double    g_df_vrr_floor_hz = 60.0;   // --df-vrr-floor=（0 = 关）
+static double    g_df_vrr_floor_ms = 1000.0 / 60.0;
+static uint32_t  g_df_floor_frames = 0;     // gate off 期间的地板上屏次数
+// v0.1.78（R75）：**v0.1.70 的“加载安全模式（CPU>90% -> 1X + 60 Hz）”已删除**。
+// 它在 1X 链路还不完整时是兜底；现在加载/菜单由渲染卡的 FG 门控自己反应
+// （DLSS-G off -> producer 停发 -> fg_enabled=0 -> OFF），不需要消费卡用系统 CPU
+// 去猜、更不应该从消费卡反控渲染卡的 FG 门控。--df-loading-60 / --df-loading-cpu
+// 仍被识别（只打一行“已停用”），历史脚本不需要改。
+// g_df_1x_mode 在 020 声明（030 的 fg_set_interp 需要它）
+
+
+// v0.1.67（R64）：k-pin 的**可选迟滞**。
+// 真机 88/89 的 f_cap 中位 39.1、探针中位 40，k=3 很稳。迟滞只是给边界场景准备的
+// **实验开关**：band=0.15 时 k=3 要 want>3.65（f_cap<32.9）才升 4；但这也意味着
+// f_cap 33–34.3 时仍停在 3（输出 99 而非 120），所以**默认必须是 0**（纯 round），
+// 不能为了防抖牺牲输出。`--df-k-pin-band=0.15` 只用于边界 A/B。
+static uint32_t  g_df_probe_starts = 0;       // 累计探针窗口数（140 报本窗增量）
+static uint32_t  g_df_k_pin_holds = 0;        // 累计"迟滞保住了 k"的次数（诊断）
+static uint32_t  g_df_probe_interval_ms = 0;  // 当前自适应探针间隔（诊断）
+static double    g_df_k_pin_band = 0.0;       // --df-k-pin-band=（默认 0 = 纯 round）
+
+static inline UINT df_k_pin_pick(double want, UINT k_prev, UINT kmin, UINT kmax,
+                                 double band)
+{
+    if (!(want > 0.5)) { return (k_prev >= kmin) ? k_prev : kmin; }
+    UINT nearest = static_cast<UINT>(want + 0.5);
+    if (nearest < kmin) { nearest = kmin; }
+    if (nearest > kmax) { nearest = kmax; }
+    if (k_prev < kmin || k_prev > kmax) { return nearest; }
+    if (nearest == k_prev) { return k_prev; }
+    if (band < 0.0) { band = 0.0; }
+    if (nearest > k_prev) {
+        // 升档：want 必须越过 (k_prev + 0.5 + band) 才换
+        if (want < static_cast<double>(k_prev) + 0.5 + band) { return k_prev; }
+    } else {
+        // 降档：want 必须低于 (k_prev - 0.5 - band) 才换
+        if (want > static_cast<double>(k_prev) - 0.5 - band) { return k_prev; }
+    }
+    return nearest;
+}
+
+
+static inline double df_pace_period(int mode, double k, double f_in_hz,
+                                    double refresh_ms_, double vmin, double vmax,
+                                    bool idle)
+{
+    // v0.1.66（R63）：窗口哨兵。0 = auto —— vmin 跟随当前面板刷新率（120 Hz 屏就是
+    // 120，240 Hz 屏就是 240），vmax 固定 48 Hz。这样"默认值"在任何面板上都成立，
+    // 不需要每组脚本手写 --df-vrr-min=120。
+    if (vmin <= 0.0) { vmin = refresh_ms_; }
+    if (vmax <= 0.0) { vmax = 1000.0 / 48.0; }
+    double p;
+    if (mode == 1) {
+        // v0.1.62（R59）：**一个 tick = 一个批次（k 张）**，所以周期必须是
+        // **输入间隔** 1000/f_in，不是 1000/(k*f_in) —— 后者只有 8.9 ms，会 3 倍超供
+        // （真机观察：tick 8.9 ms x 每批 3 张 = 336 张/s，队列立刻打爆）。
+        // VRR 窗口是按**单帧**刷新周期定义的，所以夹取时要乘 k：
+        //     p/k ∈ [vmin, vmax]   ->   p ∈ [k*vmin, k*vmax]
+        // k=3、面板 120 Hz、f=37.5：p = 26.7 ms，p/k = 8.9 ms = 112 Hz ✓ 落在窗口内。
+        if (k >= 2.0 && f_in_hz > 1.0) { p = 1000.0 / f_in_hz; }
+        else { p = refresh_ms_; }
+        if (idle) { p *= 2.0; }
+        if (k >= 2.0) {
+            if (p < k * vmin) { p = k * vmin; }
+            if (p > k * vmax) { p = k * vmax; }
+        } else {
+            if (p < vmin) { p = vmin; }
+            if (p > vmax) { p = vmax; }
+        }
+        return p;
+    }
+    p = (k >= 2.0) ? (k * refresh_ms_) : refresh_ms_;
+    if (idle) { p *= 2.0; }
+    return p;
+}
+
+// v0.1.38（R36）：游戏**自己**的上限（限帧器/vsync 能给出的最高输入率）。
+// 这是唯一一个"卡之外"的约束：真机 df_36 里 GPU 只忙 28-42%（gpu_cap 130-155），
+// 但游戏在 60 上抖（偶尔 3 vblank），k=2 时 content 只有 105-119 且 AIMD 会误判
+// 成锁。规则：**不要贴着游戏自己的上限**——目标输入 ≤ 0.90 × ceiling。
+// 学习方式：取观测到的最高输入率（探针的自由速率也算）；锁逃逸时用当拍实测覆盖。
+static double    g_df_in_ceiling = 0.0;
+static ULONGLONG g_df_in_ceil_ms = 0;  // v0.1.37：credit **高于**目标 2%（不是低于！）
+static ULONGLONG g_df_aimd_dwell_until = 0;
+static ULONGLONG g_df_aimd_seal[8] = {0};
+static uint32_t  g_df_aimd_lock_ticks = 0;
+static uint32_t  g_df_aimd_short_ticks = 0;   // v0.1.41：连续深缺口（<0.90 C_eff）拍数
+static uint32_t  g_df_aimd_full_ticks = 0;    // v0.1.49：连续"喂饱"（>=0.97 面板）拍数
+static UINT      g_df_aimd_revert_k = 0;      // v0.1.54：升档试错失败要回退到的档（0 = 无）
+static int       g_df_aimd_pending_dir = 0;    // 0 / 1 up / 2 down
+static UINT      g_df_aimd_pending_k = 0;
+static ULONGLONG g_df_aimd_pending_ms = 0;
+
+// v0.1.30（R28）：生产者"被我们扣住"的比例（bp_wait / 发布间隔），每拍更新。
+// frameRenderTime 与"欠供归因"都靠它区分"游戏慢"和"我们在扣着它"。
+static double    g_df_wait_share = -1.0;
+// v0.1.53（R50）：**实际交付**的比例。`content = k x 发布帧数` 假设每帧都被消费；
+// 真机 81 里 presenter 每窗重复 17/40 批（42%）-> 声称 120、实际只有 ~69。
+// AIMD 用 content_eff = content x (1 - rep_frac) 才不会"看不见欠供"。
+static double    g_df_rep_frac = 0.0;
+
+// ============================================================================
+// v0.1.56（R53）：**整数计数**取代 EMA 估计。
+//
+// `g_df_rep_frac` 是 0.98 衰减的 EMA，且"一拍"在 paced / beat / 1x 三种模式下
+// 时长不同 —— 它的时间常数不是秒，而是拍数。在 p≈0.42 时 1σ ≈ ±7%，而 AIMD 的
+// 判据门槛是 3%（0.97）和 10%（0.90）：**判据比测量噪声还细**。
+//
+// 这里改成两个单调计数器，在 presenter 的每条出帧分支里各 +1（只在真的
+// Present 成功时），决策拍取差：
+//     rep_frac   = dr / (dn + dr)          <- 精确比例
+//     distinct_hz = dn × k_meas / dt       <- 实测的"每秒多少张**不同**画面"
+// 其中 k_meas = Δpresents / (dn+dr) 是**实测**的每批张数（不用 `cur` 推导），
+// 所以 XeFG 自降级时也不会算错。
+// ============================================================================
+static uint64_t  g_df_pres_new = 0;      // 本拍内"消费了新批次"的 Present 次数
+static uint64_t  g_df_pres_rep = 0;      // 本拍内"复用上一批"的 Present 次数
+static double    g_df_rep_exact = -1.0;  // <0 = 样本不足（调用方回退 EMA）
+static double    g_df_distinct_hz = 0.0; // 实测 distinct 输出速率（0 = 未知）
+static double    g_df_k_meas = 0.0;      // 实测的每批张数 Δpresents/(dn+dr)
+
+// v0.1.56（R53）：探针窗口的 GPU/CPU 绑定判定（只上报）。
+// v0.1.57（R54）："机会式能力采样"被实测证伪并删除（见 160 里的说明）——
+// 只要 credit 在节流，就不存在"没在限流"的时刻，也就没有零扰动的无删失样本。
+static int       g_df_probe_bind   = 0;    // 0 未知 / 1 GPU 绑定 / 2 CPU 绑定
+static double    g_df_tick_gap_ms  = 0.0;  // 相邻两次控制拍的实际间隔（假定 1 s）
+static double    g_df_probe_age_s  = -1.0; // 探针样本的年龄（秒，<0 = 还没有样本）
+
+// =========================================================================
+// v0.1.19（R16/P0/P4）：f_cap 的选择与能力区间被抽成**纯函数**。
+// 目的不是好看，而是可离线验证：`tests/df_cap/check_compile.py` 会把这几段原文
+// 抽出来用 g++ 编译并跑场景表（照 tests/df_ladder 的做法），所以这里不引用任何
+// 全局变量，输入全部由调用方喂进来。
+// =========================================================================
+struct DfCapPick { double f; int src; };   // src: 0 none/1 probe/2 median/3 gpu_p95/4 pframe/5 capped
+
+static inline const char* df_cap_src_name(int src)
+{
+    switch (src) {
+        case 1: return "probe";
+        case 2: return "median";
+        case 3: return "gpu_p95";
+        case 4: return "pframe";
+        case 5: return "capped";
+        default: return "none";
+    }
+}
+
+static inline DfCapPick df_pick_f_cap(int state, double pframe_f, bool probe_fresh,
+                                      double probe_f, bool have_median, bool we_limit,
+                                      double f_est, uint32_t capped_ticks, bool cap_hold,
+                                      double f_avail, double gpu_cap)
+{
+    double f = 0.0;
+    int    src = 0;
+    if (state == 0) {
+        return DfCapPick{0.0, 0};             // S0：不造数，保持 k
+    } else if (pframe_f > 1.0) {
+        f = pframe_f; src = 4;
+    } else if (probe_fresh && probe_f > 1.0 && state != 3) {
+        f = probe_f; src = 1;
+    } else if (have_median && !we_limit) {
+        f = f_est; src = 2;
+    }
+    // v0.1.19/P0：可达速率的**持续证据**。两个来源，任一生效即钳制：
+    //   ① f_avail：之前某次"游戏没在等我们却仍低于目标"时记下的实测率（120 s）；
+    //   ② capped_ticks：当前已连续 3 拍满足该条件（调用方据此更新 f_avail）。
+    // 用 f_avail 而不是只看当拍，是因为钳制生效后 k 会变、游戏又开始等我们，
+    // 当拍条件立刻消失 —— 只靠当拍就会每 3 s 把 k 推回去一次。
+    // 注意**不用 state==3**：状态机的 S3 要求 `!have_probe`，而"新鲜 probe +
+    // 外部限帧"恰好会被判成 S1，正是要修的那种情况。
+    if (cap_hold && f_avail > 1.0 && f > f_avail * 1.02) {
+        f = f_avail; src = 5;
+    }
+    if (cap_hold && capped_ticks >= 3 && f_est > 1.0 && f > f_est * 1.02) {
+        f = f_est; src = 5;
+    }
+    // 渲染卡容量只能**夹**一个已有的 f_cap（A15），不能凭空造。
+    if (f > 0.0 && gpu_cap > 1.0 && gpu_cap < f) {
+        f = gpu_cap; src = 3;
+    }
+    return DfCapPick{f, src};
+}
+
+// 区间决策：加 k 用乐观值（f_hi，连乐观值都填不满才加），减 k 用悲观值（f_lo，
+// 悲观值也支持才减）。跨界 -> 0（保持）。返回值：0 hold / 1 k-1 / 2 k+1。
+static inline int df_band_pick(UINT kb, double f_lo, double f_hi, double c_hz)
+{
+    // v0.1.26（R24）：整条带下移 0.95/0.97（k=2 的带 = [57.0, 58.2]）。
+    // T4 df_71（0.1.25）：60 限帧实测 58.6–58.9，偶尔 57.3；旧带 [57.6,58.8]
+    // 正好卡在均值上 —— 一次 57.3 踢出 k=2，58.6 又进不来。0.95/0.97 让
+    // 58.6 进得来、57.3 不会被踢出；真 55 仍然 <57（k=3）。
+    // 代价：k=2 最低可到 57.0（3×57=114，5% 欠供），由稳态欠供监测兜底。
+    // v0.1.28（R26）：0.90 / 0.93（8%~10%）。用户的现场结论：**任何限帧器都给不出
+    // 稳定的 60**，58.5-59.5 是常态，探针也有 ±1 Hz 噪声；0.95/0.97 的带（±2%）
+    // 把"正常抖动"判成"换了档"。8-10% 的代价是 k=2 可以停在 ~55（输出 110/120，
+    // 8% 重复帧），由稳态欠供监测在 0.92R 处兜底。
+    if (kb * f_hi < c_hz * 0.90) { return 2; }
+    if (kb > 2 && (kb - 1) * f_lo >= c_hz * 0.93) { return 1; }
+    return 0;
+}
+
+static inline UINT df_band_apply(UINT kb, int what, UINT kmax)
+{
+    if (what == 2 && kb + 1 <= kmax) { return kb + 1; }
+    if (what == 1 && kb > 2) { return kb - 1; }
+    return kb;
+}
+
+// v0.1.11：逐帧自由速率（1/(Δt_pub − wait)），以及它这一拍是否被采用。
+static double g_df_f_free_frame_hz = 0.0;
 static UINT   g_df_queue = 2;
 static UINT   g_df_quality_cap = 0;      // 0 = no cap
 // Diagnostics shared with the report in 140_frame.inc (the ready queue itself is local
@@ -1653,7 +2264,7 @@ static uint64_t df_qpc_now_ticks()
 }
 
 // Microseconds since a timestamp taken on the same machine (QPC is system wide).
-static uint32_t df_qpc_us_since(uint64_t then_qpc)
+static uint64_t df_qpc_freq()
 {
     static uint64_t freq = 0;
     if (freq == 0) {
@@ -1661,9 +2272,22 @@ static uint32_t df_qpc_us_since(uint64_t then_qpc)
         QueryPerformanceFrequency(&f);
         freq = static_cast<uint64_t>(f.QuadPart);
     }
+    return freq;
+}
+
+// v0.1.10：两个 QPC 戳之间的微秒数。探针的端点估计要用它 —— 窗口两端的发布时刻都是
+// 生产者写的 QPC（µs 精度），所以 f = dpub / (t_last − t_first) 不再被"整数个发布"量化。
+static uint64_t df_qpc_us_between(uint64_t a, uint64_t b)
+{
+    const uint64_t freq = df_qpc_freq();
+    if (freq == 0 || a == 0 || b <= a) { return 0; }
+    return ((b - a) * 1000000ull) / freq;
+}
+
+static uint32_t df_qpc_us_since(uint64_t then_qpc)
+{
     const uint64_t now = df_qpc_now_ticks();
-    if (freq == 0 || then_qpc == 0 || now <= then_qpc) { return 0; }
-    const uint64_t us = ((now - then_qpc) * 1000000ull) / freq;
+    const uint64_t us = df_qpc_us_between(then_qpc, now);
     return static_cast<uint32_t>(us > 0xFFFFFFFFull ? 0xFFFFFFFFull : us);
 }
 
@@ -1673,6 +2297,127 @@ static bool df_sync_ok()
            g_df_sync->magic   == mgpu::kDfSyncMagic &&
            g_df_sync->version == mgpu::kDfSyncVersion &&
            g_df_sync->flavor  == mgpu::kFlavorId;
+}
+
+// =========================================================================
+// v0.1.28（R26）：探针的**中位间隔**速率（用生产者的 per-pub 环形缓冲）。
+//
+// 为什么：端点法 f = dpub / span 会被窗口边缘那**一个**"释放延迟"间隔污染。
+// 真机实测（60 限帧，I_game 稳定 16.68 ms = 59.9 fps）：
+//     df probe: window closed, free=58.89 fps over 374964 us (22 pubs)   ← 端点法
+// 22 个间隔在 59.9 fps 上应是 367 ms，实测跨度 375 ms —— 多出的 8 ms 就是释放到
+// 第一次发布之间的空档（正好一个 vblank）。1.7% 的系统性低估，直接导致 2↔3 在
+// 58.2 的门槛上反复。
+//
+// 做法：环形缓冲里保存了每一帧的发布 QPC（kDfPubRingSlots=8，即最近 ~133 ms @60），
+// 取窗口内的**(间隔中位数)**：对单个异常间隔免疫、不需要窗口对齐、不增加任何扰动。
+// 返回 0 表示样本不足（调用方回退端点法）。
+// =========================================================================
+static inline double df_pub_ring_median_hz(uint64_t seq_from, uint64_t seq_to,
+                                           double* out_span_hz, uint32_t* out_n,
+                                           double* out_jit_ms)
+{
+    if (out_span_hz != nullptr) { *out_span_hz = 0.0; }
+    if (out_n != nullptr) { *out_n = 0; }
+    if (out_jit_ms != nullptr) { *out_jit_ms = 0.0; }
+    if (!df_sync_ok()) { return 0.0; }
+    if ((g_df_sync->pub_ring_caps & mgpu::kDfSyncCapPubRing) == 0) { return 0.0; }
+    uint32_t slots = g_df_sync->pub_ring_slots;
+    if (slots == 0 || slots > mgpu::kDfPubRingSlots) { slots = mgpu::kDfPubRingSlots; }
+
+    uint64_t qpc[mgpu::kDfPubRingSlots]{};
+    uint32_t n = 0;
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        n = 0;
+        const uint32_t head = g_df_sync->pub_ring_head;      // 生产者最后写它
+        for (uint32_t i = 0; i < slots; ++i) {
+            const uint32_t idx = (head + slots - 1u - i) % slots;
+            const uint32_t lo  = g_df_sync->pub_ring_seq_lo[idx];
+            // 只取本窗口内的发布；32 位回绕安全（差值判符号）
+            if (static_cast<int32_t>(lo - static_cast<uint32_t>(seq_from)) <= 0) { break; }
+            const uint64_t q = g_df_sync->pub_ring_qpc[idx];
+            if (q == 0) { continue; }
+            qpc[n++] = q;                                    // 倒序
+        }
+        if (g_df_sync->pub_ring_head == head) { break; }     // 稳定
+    }
+    if (out_n != nullptr) { *out_n = n; }
+    if (n < 6) { return 0.0; }
+
+    for (uint32_t i = 0; i < n / 2; ++i) {                   // 翻成升序
+        const uint64_t t = qpc[i]; qpc[i] = qpc[n - 1 - i]; qpc[n - 1 - i] = t;
+    }
+    const uint64_t freq = df_qpc_freq();
+    if (freq == 0) { return 0.0; }
+    double gap_us[mgpu::kDfPubRingSlots]{};
+    uint32_t m = 0;
+    for (uint32_t i = 0; i + 1 < n; ++i) {
+        if (qpc[i + 1] <= qpc[i]) { continue; }
+        gap_us[m++] = static_cast<double>(qpc[i + 1] - qpc[i]) * 1e6 /
+                      static_cast<double>(freq);
+    }
+    if (m < 3) { return 0.0; }
+    // 跨度参考（诊断用）：(n-1)/span
+    if (out_span_hz != nullptr && qpc[n - 1] > qpc[0]) {
+        const double span_us = static_cast<double>(qpc[n - 1] - qpc[0]) * 1e6 /
+                               static_cast<double>(freq);
+        if (span_us > 0.0) {
+            *out_span_hz = static_cast<double>(m) * 1e6 / span_us;
+        }
+    }
+    // 间隔中位数（插入排序，m<=8）
+    for (uint32_t i = 1; i < m; ++i) {
+        const double v = gap_us[i];
+        uint32_t j = i;
+        while (j > 0 && gap_us[j - 1] > v) { gap_us[j] = gap_us[j - 1]; --j; }
+        gap_us[j] = v;
+    }
+    if (out_jit_ms != nullptr) { *out_jit_ms = (gap_us[m - 1] - gap_us[0]) / 1000.0; }
+    const double med_us = gap_us[m / 2];
+    if (med_us <= 0.0) { return 0.0; }
+    (void)seq_to;
+    return 1e6 / med_us;
+}
+
+// v0.1.11：逐帧自由速率 f_free ≈ 1/(Δt_pub − wait)。
+//
+// 生产者每发布一帧就往共享环写 (pub_qpc, 本帧被我们拖了多久)。等待发生在 publish
+// **之后**，所以它被挂到下一帧的条目上（producer.cpp）。于是：
+//     Δt_pub = 被拖延量 + 游戏本来要用的帧时间   ->   f_free = 1/(Δt − wait)
+// 只有"游戏真的被我们挡住"（深度门/延迟预算生效）时才成立；kd=0 时 credit 只是排队，
+// 减 wait 会高估，所以调用方按 g_df_kernel_depth / latency_budget 门控。
+//
+// capability 门控：老生产者不写 pub_ring_caps -> 返回 0，调用方退回 probe/median。
+static double df_free_rate_frame_hz()
+{
+    if (!df_sync_ok()) { return 0.0; }
+    if ((g_df_sync->pub_ring_caps & mgpu::kDfSyncCapPubRing) == 0) { return 0.0; }
+    const uint32_t h = g_df_sync->pub_ring_head;
+    if (h < 5) { return 0.0; }                 // 至少 4 个间隔
+
+    double est[4];
+    int n = 0;
+    const uint32_t mask = mgpu::kDfPubRingSlots - 1u;
+    for (uint32_t back = 1; back <= 4; ++back) {
+        const uint32_t i = (h - back) & mask;
+        const uint32_t j = (h - back - 1u) & mask;
+        const uint64_t dt_us = df_qpc_us_between(g_df_sync->pub_ring_qpc[j],
+                                                 g_df_sync->pub_ring_qpc[i]);
+        const uint32_t w_us = g_df_sync->pub_ring_wait_us[i];
+        if (dt_us < 2000ull || dt_us <= static_cast<uint64_t>(w_us) + 500ull) { continue; }
+        const double f = 1e6 / (static_cast<double>(dt_us) - static_cast<double>(w_us));
+        if (f < 5.0 || f > 260.0) { continue; }     // 停摆/重复样本不算
+        est[n++] = f;
+    }
+    if (g_df_sync->pub_ring_head != h) { return 0.0; }   // 读期间被写：这一拍不算
+    if (n == 0) { return 0.0; }
+    for (int a = 1; a < n; ++a) {                        // 插入排序（n<=4）
+        const double v = est[a];
+        int b = a - 1;
+        while (b >= 0 && est[b] > v) { est[b + 1] = est[b]; --b; }
+        est[b + 1] = v;
+    }
+    return est[n / 2];
 }
 
 static bool df_sync_attach()
@@ -1803,13 +2548,15 @@ static bool open_shared()
             g_map = nullptr;
         }
         if (i == 100) {
-            // 10 seconds in: the game window exists, so the missing piece is the add-on.
-            logf_("[lock] still waiting after 10 s. The mapping is created by the add-on on"
-                  " its first captured frame, so if it never appears the add-on is not running:"
-                  " check (1) ReShade loaded into the game, (2) at least one enabled technique"
-                  " (ReShadePreset.ini), (3) DLSS on in-game, (4) %ls is the process you expect."
-                  " See docs/findings/FINAL_CONFIG.md 2.1.1.\n",
-                  g_game_exe_set ? g_game_exe.c_str() : L"(foreground window)");
+            // 10 s in: the game window exists, so the missing piece is the in-game FG.
+            logf_("[lock] still waiting after 10 s. The producer only publishes when the game"
+                  " requests DLSS Frame Generation. Check: (1) in-game Frame Generation ="
+                  " DLSS-G (NOT FSR FG - the FSR-FG stub swallows it), (2) DLSS Super"
+                  " Resolution = ON, (3) a save is loaded (the main menu does not request"
+                  " DLSS-G), (4) the game-side Cyberpunk2077_mfg_producer.log grows"
+                  " 'producer: t=... publish=...' lines.\n");
+            logf_("[lock] the shared mapping is created on the first captured DLSS-G frame,"
+                  " so if it never appears the game never asked us for frame generation.\n");
         }
         Sleep(100);
     }

@@ -257,7 +257,7 @@ cl /nologo /std:c++17 /EHsc /O2 /MD /W3 /utf-8 /permissive- ^
   /I"%REPO%\dynamic_frame\third_party" ^
   unity.cpp "%REPO%\third_party\minhook\src\buffer.c" "%REPO%\third_party\minhook\src\hook.c" ^
   "%REPO%\third_party\minhook\src\trampoline.c" "%REPO%\third_party\minhook\src\hde\hde64.c" ^
-  /Fe:fakerFG.dll /Fo:obj\ /link /DLL /DEF:fakerFG.def /MAP:fakerFG.map d3d12.lib dxgi.lib user32.lib psapi.lib ole32.lib
+  /Fe:fakerFG.dll /Fo:obj\ /link /DLL /DEF:fakerFG.def /MAP:fakerFG.map d3d12.lib dxgi.lib user32.lib gdi32.lib psapi.lib ole32.lib
 if errorlevel 1 exit /b 1
 exit /b 0
 BAT

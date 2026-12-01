@@ -445,12 +445,33 @@ static bool g_fg_interp_force = false;
 // different model and trigger shader compilation)" and recommends it only as a
 // response to a settings change. --interp-auto therefore changes it at most once
 // per two report windows (~2.7 s) and only when the target really moved.
+// v0.1.71（R68）：1X/停发时彻底关掉 XeFG。
+// 之前 1X 只是不打 tag，但库仍 enabled，Present 时仍会尝试分配 BACKBUFFER/DEPTH
+// 的拷贝；在 VRAM 紧张/窗口最小化时会报 "Failed to allocate memory for a copy of
+// BACKBUFFER" 并让 Present 卡 ~1 s。SetEnabled(0) 让 Present 直接走真实颜色。
+static bool g_df_fg_enabled = true;
+// v0.1.76（R73）：返回“期望状态是否已经生效”，让状态机把启用失败升级成 FAULT。
+// 库不可用（没有 g_fg / 没有 SetEnabled）不算故障：那是测量模式，不是 XeFG 失败。
+static bool fg_set_enabled(bool on, const char* why)
+{
+    if (g_fg == nullptr || g_api.SetEnabled == nullptr) { return true; }
+    if (on == g_df_fg_enabled) { return true; }
+    const xefg_swapchain_result_t r = g_api.SetEnabled(g_fg, on ? 1 : 0);
+    logf_("[lock] XeFG %s (%s): %s (%d)\n", on ? "enabled" : "disabled", why,
+          xefg_str(r), static_cast<int>(r));
+    if (r == XEFG_SWAPCHAIN_RESULT_SUCCESS) { g_df_fg_enabled = on; return true; }
+    return false;
+}
+
 static void fg_set_interp(UINT want, const char* when, bool quiet = false)
 {
+    // v0.1.71（R68）：1X 门控期间不允许改 interp（会重新初始化/分配 XeFG 资源）。
+    if (g_df_1x_mode) { return; }
     if (want < 1) { want = 1; }
     if (want > g_fg_interp_max) { want = g_fg_interp_max; }
     if (want == g_fg_interp_actual && !g_fg_interp_force) { return; }
     g_fg_interp_force = false;
+    const double t0_call = dm_qpc_ms();      // v0.1.13：只量这次调用本身
 
     if (!g_api.has_mfg()) {
         logf_("[lock] cannot apply interp=%u %s: this DLL has no"
@@ -459,10 +480,19 @@ static void fg_set_interp(UINT want, const char* when, bool quiet = false)
     }
 
     const xefg_swapchain_result_t r = g_api.SetNumInterpolatedFrames(g_fg, want);
+    // v0.1.13：量它的耗时。厂商注释说这次调用"may be expensive"（可能换模型 + 触发
+    // shader 编译），但我们一直只记"调用了"、不记"花了多久" —— 切档的可见代价里，
+    // 这一段可能比相位误差大一个量级（见 SWITCH_TRANSITION §6 的 switch journal）。
+    const double dt_us = (dm_qpc_ms() - t0_call) * 1000.0;
     if (!quiet) {
-        logf_("[lock] SetNumInterpolatedFrames(%u) %s: %s (%d)\n",
-              want, when, xefg_str(r), static_cast<int>(r));
+        logf_("[lock] SetNumInterpolatedFrames(%u) %s: %s (%d) took %.0f us\n",
+              want, when, xefg_str(r), static_cast<int>(r), dt_us);
+    } else if (dt_us > 500.0) {
+        // quiet 调用（每档只打一次）也要在慢的时候留痕，否则"切档贵"永远看不见。
+        logf_("[lock] SetNumInterpolatedFrames(%u) %s took %.0f us (>500 us)\n",
+              want, when, dt_us);
     }
+    g_df_interp_call_us = static_cast<uint32_t>(dt_us > 0 ? dt_us : 0);
     if (r == XEFG_SWAPCHAIN_RESULT_SUCCESS) { g_fg_interp_actual = want; }
 }
 

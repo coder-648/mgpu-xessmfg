@@ -63,6 +63,8 @@ static float g_rs_lprobesum[kRsMax] = {};
 static int   g_rs_nprobesum = 0;
 static float g_rs_lcopy[kRsMax] = {};
 static int   g_rs_ncopy = 0;
+static uint32_t      g_rs_nsamp = 0;        // v0.1.56：PDH 3D 采样数
+static uint32_t      g_rs_nover = 0;        // v0.1.56：其中 sum(3D+HP3D) > 100% 的次数
 static ULONGLONG g_rs_last_pdh = 0;
 static ULONGLONG g_rs_last_slow = 0;
 
@@ -82,12 +84,31 @@ static uint32_t g_rs_user = 0;
 // 2026-11-28（第 2 步）：控制器的渲染卡容量约束要读这个 ——
 // f_cap = min(f_cpu, 1000/c_in_p95)。0 = 没有可用样本（控制器就当它不存在）。
 static double g_rs_c_in_p95_ms = 0.0;
+static double   g_rs_game_busy = -1.0;      // v0.1.34：渲染卡 3D 忙时占比（0..1，EMA）
+static double   g_rs_game_gpu_ms = 0.0;     // 每帧 GPU 忙时（ms）
+static double   g_rs_gpu_cap_hz = 0.0;      // 1000 / gpu_ms = 卡能撑的上限帧率
+static void df_gpu_cap_update(double busy01, double input_hz);
 
 static ComPtr<IDXGIAdapter3> g_rs_adapter3;
 static bool g_rs_adapter_tried = false;
 
 // 静态缓冲：实测 574 个 GPU Engine 实例 = 90 KB；256 KB 足够（超出就跳过本次采样）。
 static BYTE g_rs_buf[256 * 1024];
+
+// v0.1.34（R33）：把"渲染卡 3D 忙时"换成每帧 GPU 毫秒与上限帧率。
+// 这是**外部真值**：PDH 的实例按 pid+luid 过滤，量的是硬件为这个进程忙了多久，
+// 与我们的 credit/深度门无关（被扣住时 GPU 是空闲的，忙时不会跟着变）。
+static void df_gpu_cap_update(double busy01, double input_hz)
+{
+    if (!(busy01 >= 0.0) || busy01 > 1.0) { return; }
+    g_rs_game_busy = (g_rs_game_busy >= 0.0) ? (g_rs_game_busy * 0.7 + busy01 * 0.3)
+                                             : busy01;
+    if (input_hz < 5.0) { return; }
+    const double ms = g_rs_game_busy * 1000.0 / input_hz;
+    if (ms < 0.05) { return; }
+    g_rs_game_gpu_ms = ms;
+    g_rs_gpu_cap_hz = 1000.0 / ms;
+}
 
 // ---------------------------------------------------------------- PDH
 static bool rs_pdh_init()
@@ -226,6 +247,36 @@ static void rs_cons_tokens()
 }
 
 // 同一份 `GPU Engine` 数组，按给定 pid/luid 过滤，取 3D 的最大值与 Copy 的最大值。
+//
+// v0.1.56（R53）：**拆成两步** —— `rs_pdh_sample` 已经把整张数组格式化好了（574 个
+// 实例、约 250 µs），消费卡那一路以前又格式化一遍。现在复用同一份 items。
+static void rs_engine_from_items(const PDH_FMT_COUNTERVALUE_ITEM_W* items, DWORD n,
+                                 const wchar_t* pid_tok, const wchar_t* luid_tok,
+                                 double* out_3d, double* out_copy,
+                                 double* out_3d_sum, double* out_copy_sum)
+{
+    *out_3d = -1.0;
+    *out_copy = -1.0;
+    if (out_3d_sum) { *out_3d_sum = 0.0; }
+    if (out_copy_sum) { *out_copy_sum = 0.0; }
+    if (items == nullptr || pid_tok == nullptr || pid_tok[0] == L'\0') { return; }
+    for (DWORD i = 0; i < n; ++i) {
+        const wchar_t* name = items[i].szName;
+        if (name == nullptr || wcsstr(name, pid_tok) == nullptr) { continue; }
+        if (luid_tok != nullptr && luid_tok[0] != L'\0' &&
+            wcsstr(name, luid_tok) == nullptr) { continue; }
+        if (items[i].FmtValue.CStatus != ERROR_SUCCESS) { continue; }
+        const double v = items[i].FmtValue.doubleValue;
+        if (rs_is_3d(name)) {
+            if (v > *out_3d) { *out_3d = v; }
+            if (out_3d_sum) { *out_3d_sum += v; }     // v3.9/A18：3D + HP3D 之和 = 忙时
+        } else if (wcsstr(name, L"engtype_Copy") != nullptr) {
+            if (v > *out_copy) { *out_copy = v; }
+            if (out_copy_sum) { *out_copy_sum += v; }
+        }
+    }
+}
+
 static void rs_engine_for(const wchar_t* pid_tok, const wchar_t* luid_tok,
                           double* out_3d, double* out_copy,
                           double* out_3d_sum = nullptr, double* out_copy_sum = nullptr)
@@ -245,21 +296,8 @@ static void rs_engine_for(const wchar_t* pid_tok, const wchar_t* luid_tok,
             != ERROR_SUCCESS) {
         return;
     }
-    for (DWORD i = 0; i < n; ++i) {
-        const wchar_t* name = items[i].szName;
-        if (name == nullptr || wcsstr(name, pid_tok) == nullptr) { continue; }
-        if (luid_tok != nullptr && luid_tok[0] != L'\0' &&
-            wcsstr(name, luid_tok) == nullptr) { continue; }
-        if (items[i].FmtValue.CStatus != ERROR_SUCCESS) { continue; }
-        const double v = items[i].FmtValue.doubleValue;
-        if (rs_is_3d(name)) {
-            if (v > *out_3d) { *out_3d = v; }
-            if (out_3d_sum) { *out_3d_sum += v; }     // v3.9/A18：3D + HP3D 之和 = 忙时
-        } else if (wcsstr(name, L"engtype_Copy") != nullptr) {
-            if (v > *out_copy) { *out_copy = v; }
-            if (out_copy_sum) { *out_copy_sum += v; }
-        }
-    }
+    rs_engine_from_items(items, n, pid_tok, luid_tok, out_3d, out_copy,
+                         out_3d_sum, out_copy_sum);
 }
 
 static double rs_vram_for(PDH_HCOUNTER h, const wchar_t* pid_tok, const wchar_t* luid_tok)
@@ -287,12 +325,10 @@ static double rs_vram_for(PDH_HCOUNTER h, const wchar_t* pid_tok, const wchar_t*
     return best;
 }
 
-static void rs_cons_sample()
+// v0.1.56（R53）：把"消费卡的 3D/Copy 数组结果"与"怎么拿到数组"分开 ——
+// `rs_pdh_sample` 复用同一份已格式化的 items（省掉一次 574 实例的格式化）。
+static void rs_cons_apply(double c3d, double ccopy, double c3d_sum, double ccopy_sum)
 {
-    rs_cons_tokens();
-    if (g_rs_cpid_tok[0] == L'\0') { return; }
-    double c3d = -1.0, ccopy = -1.0, c3d_sum = 0.0, ccopy_sum = 0.0;
-    rs_engine_for(g_rs_cpid_tok, g_rs_cluid_tok, &c3d, &ccopy, &c3d_sum, &ccopy_sum);
     if (c3d >= 0.0) {
         double busy = (c3d_sum + ccopy_sum) / 100.0;
         if (busy > 1.0) { busy = 1.0; }
@@ -305,6 +341,22 @@ static void rs_cons_sample()
     if (ccopy >= 0.0 && g_rs_nccopy < kRsMax) {
         g_rs_ccopy[g_rs_nccopy++] = static_cast<float>(ccopy / 100.0);
     }
+}
+
+static void rs_cons_sample()
+{
+    rs_cons_tokens();
+    if (g_rs_cpid_tok[0] == L'\0') { return; }
+    double c3d = -1.0, ccopy = -1.0, c3d_sum = 0.0, ccopy_sum = 0.0;
+    rs_engine_for(g_rs_cpid_tok, g_rs_cluid_tok, &c3d, &ccopy, &c3d_sum, &ccopy_sum);
+    rs_cons_apply(c3d, ccopy, c3d_sum, ccopy_sum);
+}
+
+// v0.1.56（R53）：显存从 250 ms 路径挪到 1 s 慢路径（它不需要 4 Hz）。
+static void rs_vram_tick()
+{
+    rs_cons_tokens();
+    if (g_rs_cpid_tok[0] == L'\0') { return; }
     const double vl = rs_vram_for(g_rs_vram, g_rs_cpid_tok, g_rs_cluid_tok);
     if (vl > 0.0) { g_rs_cvram_used_mb = static_cast<uint64_t>(vl / (1024.0 * 1024.0)); }
     const double vn = rs_vram_for(g_rs_vram_nl, g_rs_cpid_tok, g_rs_cluid_tok);
@@ -315,6 +367,7 @@ static void rs_pdh_sample()
 {
     if (!rs_pdh_init()) { return; }
     if (PdhCollectQueryData(g_rs_query) != ERROR_SUCCESS) { return; }
+    bool cons_done = false;      // v0.1.56：消费卡是否已经用同一份数组算过
 
     if (g_rs_gpu != nullptr) {
         DWORD sz = 0, n = 0;
@@ -341,6 +394,20 @@ static void rs_pdh_sample()
                         if (v > cpmx) { cpmx = v; }
                     }
                 }
+                // v0.1.56（R53）：**复用这份 items** 给消费卡（省一次 574 实例格式化）。
+                // 这一路以前在 rs_cons_sample() 里又格式化一遍整张数组。
+                {
+                    double cc3d = -1.0, cccopy = -1.0, cs3d = 0.0, csc = 0.0;
+                    rs_cons_tokens();
+                    rs_engine_from_items(items, n, g_rs_cpid_tok, g_rs_cluid_tok,
+                                         &cc3d, &cccopy, &cs3d, &csc);
+                    rs_cons_apply(cc3d, cccopy, cs3d, csc);
+                    cons_done = true;
+                }
+                // v0.1.56（R53）：超饱和诊断 —— `sum3d` 会被 min(1.0,…) 截断，
+                // 这里先记下"两个 3D 队列之和 > 100%"的采样占比。
+                ++g_rs_nsamp;
+                if (sum3d > 100.0) { ++g_rs_nover; }
                 const ULONGLONG now = GetTickCount64();
                 const bool in_probe = (g_df_probe_until_ms != 0 &&
                                        now < g_df_probe_until_ms + 150);
@@ -349,6 +416,32 @@ static void rs_pdh_sample()
                 }
                 if (any3d && g_rs_n3dsum < kRsMax) {
                     g_rs_l3dsum[g_rs_n3dsum++] = static_cast<float>(sum3d / 100.0);
+                }
+                if (any3d) {
+                    // v0.1.50（R48）：**窗口对齐**。以前用 `g_game_in_ema`（发布间隔的 EMA，
+                    // 另一个窗口）去折算 PDH 的 1 s 忙时 —— 两个窗口不对齐是这个数最大
+                    // 的误差源（真机 81 里足以把 59.0 判成 58.2）。
+                    // 现在用**同一段**的发布计数：本次采样与上次采样之间的 pub_seq 差 / 经过的 ms。
+                    static uint64_t  s_seq_at_sample = 0;
+                    static ULONGLONG s_ms_at_sample  = 0;
+                    // 013 在 040 之前 include，看不到 g_df_sync；用 SharedControl 里的
+                    // frame_published（生产者每发布一帧 +1，语义相同）。
+                    const uint64_t seq = (g_ctl != nullptr) ? g_ctl->frame_published : 0;
+                    const ULONGLONG tnow = GetTickCount64();
+                    double in_hz = 0.0;
+                    if (s_ms_at_sample != 0 && seq > s_seq_at_sample &&
+                        tnow > s_ms_at_sample) {
+                        const double elapsed = static_cast<double>(tnow - s_ms_at_sample);
+                        const uint64_t df = seq - s_seq_at_sample;
+                        if (elapsed > 200.0) {
+                            in_hz = static_cast<double>(df) * 1000.0 / elapsed;
+                        }
+                    }
+                    s_seq_at_sample = seq;
+                    s_ms_at_sample  = tnow;
+                    if (in_hz > 1.0) {
+                        df_gpu_cap_update(std::min(1.0, sum3d / 100.0), in_hz);
+                    }
                 }
                 if (in_probe && any3d) {
                     if (g_rs_nprobe < kRsMax) {
@@ -377,8 +470,9 @@ static void rs_pdh_sample()
     const double vnl = rs_max_instance(g_rs_vram_nl, nullptr);
     if (vnl >= 0.0) { g_rs_vram_nonlocal_mb = static_cast<uint64_t>(vnl / (1024.0 * 1024.0)); }
 
-    // 消费卡（我们的进程）：故障发生的那一侧，见上面 rs_cons_sample 的注释。
-    rs_cons_sample();
+    // 消费卡（我们的进程）：故障发生的那一侧。v0.1.56 起正常情况下已在上面用同一份
+    // 数组算过（cons_done），这里只在格式化失败时退回"自己再取一次"。
+    if (!cons_done) { rs_cons_sample(); }
 }
 
 
@@ -484,6 +578,8 @@ static void rs_slow_sample()
             g_rs_power_w = v / 1000u;      // mW -> W
         }
     }
+    // v0.1.56（R53）：显存只需要 1 Hz（以前挂在 250 ms 的 PDH 路径上，白格式化两次）。
+    rs_vram_tick();
 }
 
 // 每批次调用一次；内部按 250 ms / 1 s 限频。
@@ -548,9 +644,25 @@ static void dm_emit_render_side(DmJson& j, int k, uint64_t pending)
             // 求解器问的是"最坏 5% 的帧会不会压爆渲染卡"，所以约束 ② 用这个而不是 p25：
             //   L_r = c_in_p95 · f_render / 1000 ≤ 1
             // 与 R6/R7（p25 口径，估容量）成对存在，两者都留，方便对照 p95/p50。
-            g_rs_c_in_p95_ms = 1000.0 * l95 / ft;
-            j.Num("R6_c_in_p95_ms", g_rs_c_in_p95_ms, 3);
-            j.Num("R7_f_cap_p05_hz", ft / l95, 2);
+            //
+            // v0.1.56（R53）：**聚合方式改用 sum(3D + HP3D)**，与运行时的 `K_game_gpu_ms`
+            // 对齐。旧代码用 `mx`（单实例最大）—— 2026-11-28 实测 max 给 L=0.345
+            // （f_cap=116 Hz），而 probe 真跑只有 58.3 fps，比值精确 1.99×。
+            // R1_* 保留 max 作为"单实例占用"的诊断值，但**不要**再拿它算容量。
+            const bool have_sum = (g_rs_n3dsum > 0);
+            const double l95c = have_sum ? rs_pct(g_rs_l3dsum, g_rs_n3dsum, 0.95f) : l95;
+            if (l95c > 0.02) {
+                g_rs_c_in_p95_ms = 1000.0 * l95c / ft;
+                j.Num("R6_c_in_p95_ms", g_rs_c_in_p95_ms, 3);
+                j.Num("R6_c_in_sum_p95_ms", g_rs_c_in_p95_ms, 3);
+                j.Num("R7_f_cap_p05_hz", ft / l95c, 2);
+            } else {
+                // v0.1.56（R53）：没有证据就**不要夹** f_cap（以前会留着上一窗的旧值）。
+                g_rs_c_in_p95_ms = 0.0;
+            }
+        } else {
+            // GPU 几乎不忙（l95 太小）或 1x 模式：同样没有容量证据。
+            g_rs_c_in_p95_ms = 0.0;
         }
         // max 是否少算：sum(3D + High Priority 3D) 与 max 一起报，由 probe 裁决
         if (g_rs_n3dsum > 0) {
@@ -607,6 +719,9 @@ static void dm_emit_render_side(DmJson& j, int k, uint64_t pending)
     g_rs_nprobesum = 0;
     g_rs_nc3d = 0;
     g_rs_nccopy = 0;
+    // v0.1.56（R53）：超饱和诊断按**窗**统计（和上面那些数组同一个生命周期）。
+    g_rs_nsamp = 0;
+    g_rs_nover = 0;
 }
 
 // ============================================================================

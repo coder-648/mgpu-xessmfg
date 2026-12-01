@@ -94,6 +94,19 @@ struct Config
     // there is none (Nvngx_FG.cpp:312-344), so the title turns its own FG off and renders its
     // own frame. 0 = the same behaviour here.
     int     fake_dlssg_feature = 1;
+    // v0.1.90（R87）：0 = 只做转发，FG 的回答/捕获全交给真 DLSS-G。已有的 A/B 开关
+    // （README/HANDOFF 里的 `FgBackendOurs=0`），现在真的接上了。
+    int     fg_backend_ours = 1;
+    // v0.1.90（R87）加了"没有桥接就不回答 FG 可用"的开关；v0.1.91 起默认**改回 1**：
+    //   用户的正常顺序是"先开游戏、后开桥接"，把 FG 可用性挂在桥接上不符合直觉。
+    //   正确的做法是让伪装更深：游戏相信 FG 时，它的呈现仍然和没开 FG 一样（见 FgTrace）。
+    //   0 = 只在桥接在跑时才回答可用（诊断/对比用）。
+    int     fg_available_always = 1;
+    // v0.1.91（R88）：呈现链路 trace。黑闪在"我们的钩子全部缺席"时也会出现（用户实测
+    // 0.1.90 前的 D 组），所以 FG 开/关的差别一定落在链路的这几个调用上：链的 desc、
+    // Present 的 (sync, flags) 分布、每秒帧数、帧间隔抖动、ResizeTarget/SetFullscreenState。
+    // 两个状态各跑一遍就能 diff。开销：只在变化/每 2 s 汇总时写日志。
+    int     fg_trace = 1;
     // 1 = on every DLSS-G Evaluate, copy the frame the title declared (DLSSG.Backbuffer) into
     // the contract's OutputReal, on the title's own command list. That is the provider's job
     // for a title that consumes the NGX contract, and it is what lets the title present its
@@ -174,6 +187,9 @@ struct Config
     // otherwise answers "Interpolation is not supported in fullscreen mode" and disables
     // generation (measured on Wuchang, docs/design/FAKER_FG_PORT.md 12).
     int     force_borderless = 0;
+    // v0.1.80：ini 里**真的写了** ForceBorderless（区别于 profile 默认）。只有显式写下它，
+    // capture lane（fakerFG 在本进程不生成帧）才会继续做无边框模拟；默认不再做。
+    int     force_borderless_explicit = 0;
     // OptiScaler Config.h:514 `SkipFirstFrames` (NVNGX_DLSS_Dx12.cpp:933): the first N
     // upscaler evaluations are not forwarded at all. Wuchang's GameConfigs entry is 10
     // ("Skip 1 frame use of upscaler which cause crash").
@@ -181,6 +197,21 @@ struct Config
     // OptiScaler SimulateWaitableObject: hand out our own frame-latency semaphore instead of
     // the proxy chain's (that chain has none). Off by default, exactly like theirs.
     int     simulate_waitable = 0;
+    // v0.1.88（R86）：**把撕裂式 Present 规整成“合成安全”的 Present**（默认开）。
+    // 实测 CP2077（FG 开）：`Present(sync=0, flags=0x200)` = ALLOW_TEARING + 不等待 vblank。
+    // 撕裂只在真全屏/独立 flip 下成立；只要 DWM 必须合成（任何窗口压在游戏上），这种提交
+    // 就会被丢弃/撕裂 —— 就是“疯狂黑闪”。真 nvngx_dlssg 会接管 Present 并把它规整掉，
+    // 我们的假插件不接管，所以必须自己做：撕掉 ALLOW_TEARING、sync 改成 1。
+    // `ForceVsync=0` 恢复旧行为（A/B）。与 OverrideVsync 冲突时以 ForceVsync 为准。
+    // v0.1.93（R90）：默认**关**。理由（真机 A/B 日志，2026-12-01）：
+    //   * 原版 CP2077（我们的 DLL 全 .off）也是 `Present(sync=0, flags=0x200)`、120/s，
+    //     而它**不闪**；
+    //   * 我们的链带 `FRAME_LATENCY_WAITABLE_OBJECT`（flags=0x840），游戏用它做自由提交
+    //     节拍；强行 sync=1 会让 Present 阻塞在 vblank 上，与游戏的 waitable 握手打架
+    //     （DWM 合成时更明显）。
+    //   目标模型是"x1 伪装"：游戏相信自己开着 FG，但**呈现要和没开 FG 一模一样** ——
+    //   所以默认不碰 Present 参数。1 = 打开旧规整（诊断用）。
+    int     force_vsync = 0;
     // OptiScaler FGPreserveSwapChain = false (Wuthering Waves / NINJA GAIDEN 4 / DoA6 /
     // Talos 2 / RDR2): a second swap chain for the same window must destroy the old XeFG
     // context and create a new one instead of ResizeBuffers-ing the old chain.
@@ -267,6 +298,10 @@ void producer_present(void* queue);
 // still valid; returns true when the next record can reuse it (no snapshot copy).
 bool producer_ui_tag(void* cmd, void* backbuffer, uint32_t backbuffer_state,
                      void* hudless, uint32_t hudless_state);
+// v5: 游戏侧 FG 门控广播。DLSS-G 关掉（菜单/加载/设置）时立刻告诉 producer，消费者
+// 就能马上切 1X，而不是等“停发 200 ms”的推断。老 producer（v2-v4）没有这个入口，
+// 直接跳过 —— 那时行为与 0.1.76 完全一致。
+void producer_game_fg(bool enabled);
 
 // ---------------------------------------------------------------- lifecycle
 // Loader work starts on our own thread: DllMain must not LoadLibrary anything
@@ -385,6 +420,14 @@ void     ffx_scan_loaded_modules();
 // False when no upscaler tag happened since the last present.
 bool     xefg_last_eval_frame(MgpuFgFrame* out);
 bool     xefg_wants_generation();
+// v0.1.80：fakerFG 在**本进程**里是否真的生成帧（只看配置：FgOutput=XeFG 且有输入源）。
+// Capture lane 只是“发布”（生成在消费卡上），所以它是 false。
+bool     xefg_generates_in_process();
+// v0.1.82（R80）：capture lane 的挂接入口 —— 把 Present/Resize 钩子装到**标题自己的**
+// swap chain 上（不替换它）。这样 DWM/flip/HDR/VRR 的语义完全由游戏决定，而且窗口
+// 重建（关光追、改画质）后可以重新挂上，FG 不会永久失效。
+void     xefg_capture_attach(IDXGISwapChain* chain, ID3D12CommandQueue* queue, HWND owner,
+                             ID3D12Device* device);
 // The sl::Constants camera frame (right/up/forward/position), used to build the view matrix.
 void     xefg_camera(const float right[3], const float up[3], const float forward[3],
                      const float position[3]);
@@ -398,6 +441,10 @@ void     backend_shutdown();
 // answering without a presenter is the one failure mode that shows a black
 // screen, so it is not allowed).
 bool provider_answers();          // capability / requirements
+// v0.1.90: is the bridge (dynamic_frame.exe consumer) running? Its named event
+// (mgpu_shared.h:675) is the session-liveness signal: present, it exists from the
+// consumer's first millisecond to its last.
+bool bridge_live();
 bool provider_owns_output();      // take over CreateFeature/Evaluate
 bool provider_capture_dlssg();    // DLSSG input + Capture: block native FG even without XeFG chain
 // Once the title's own inputs show XeFG cannot run (Activate()'s gate), the DLSS-G contract
@@ -415,6 +462,13 @@ void mv_resample_set_device(ID3D12Device* device);
 void pass_set_device(ID3D12Device* device);
 // Swap chain vtable hooks (fg_swapchain_hooks.cpp), OptiScaler's shape.
 bool fg_hook_swapchain(IDXGISwapChain* chain);
+// v0.1.95（R92）：capture lane 的只读安装（Present/Present1 + ResizeBuffers*），
+// 只记录不改变任何呈现语义。DLSSG 输入 + capture 输出的形态用这个。
+bool fg_hook_swapchain_observer(IDXGISwapChain* chain);
+// v0.1.80：是否需要“无边框模拟”（拦截 SetFullscreenState / 改写 FSE 链 / 去掉
+// ALLOW_MODE_SWITCH）。capture lane（fakerFG 不生成帧）默认 false；ini 里显式
+// ForceBorderless=1 仍然生效。定义在 faker_fg.cpp（fg_swapchain.h 也声明了它）。
+bool force_borderless();
 // FGPreserveSwapChain=false: forget the old chain identity before the next
 // fg_hook_swapchain() call. The old vtable hooks stay installed but pass through because
 // their identity check no longer matches.

@@ -75,6 +75,16 @@ void producer_present(void* queue)
     fg_present_done();
 }
 
+void producer_game_fg(bool enabled)
+{
+    // v0.1.77：只有 api v5 才有这个入口。老 producer（v2-v4）直接跳过，消费者继续用
+    // “停发 > gate_ms”的推断 —— 混装组合的行为就是 0.1.76，不会更差。
+    if (g_producer_api != nullptr && g_producer_api->version >= 5 &&
+        g_producer_api->set_game_fg != nullptr) {
+        g_producer_api->set_game_fg(enabled ? 1 : 0);
+    }
+}
+
 bool producer_ui_tag(void* cmd, void* backbuffer, uint32_t backbuffer_state,
                      void* hudless, uint32_t hudless_state)
 {

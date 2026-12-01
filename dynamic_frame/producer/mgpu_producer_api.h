@@ -15,7 +15,7 @@
 
 #include <stdint.h>
 
-#define MGPU_PRODUCER_VERSION      4u
+#define MGPU_PRODUCER_VERSION      5u
 #define MGPU_PRODUCER_DLL_NAME     L"xess_mfg_producer.dll"
 #define MGPU_PRODUCER_API_EXPORT   "MgpuProducerGetApi"
 
@@ -66,6 +66,13 @@ typedef struct MgpuProducerApi
     // next record. `backbuffer`/`hudless` are borrowed ID3D12Resource pointers.
     int  (*ui_tag)(void* cmd_list, void* backbuffer, uint32_t backbuffer_state,
                    void* hudless, uint32_t hudless_state);
+
+    // v5: 游戏侧 FG 门控。fakerFG 在 slDLSSGSetOptions(mode=eOff) 时调用
+    // set_game_fg(0)，producer 把它写进 DfSync::fg_enabled（消费者据此立刻切 1X，
+    // 不必等 200 ms 的“停发”判定）；producer 每次发布时自己置 1。
+    // 这是**追加**字段：老 producer 没有它（fakerFG 检查 version >= 5），消费者
+    // 也不会相信一个没人写过的 fg_valid，行为退回 0.1.76。
+    void (*set_game_fg)(int enabled);
 } MgpuProducerApi;
 
 typedef MgpuProducerApi* (MGPU_PRODUCER_CALL* MgpuProducerGetApiFn)(uint32_t min_version,

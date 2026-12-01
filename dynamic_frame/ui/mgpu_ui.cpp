@@ -396,12 +396,14 @@ struct State
     // df-v2/v3: dynamic_frame 的 presenter / 信用开关。UI 里没有单独的控件，改 ini 即可
     // （dynamic_frame_ui.ini 的 [cfg] 段）：
     //   df_presenter=1     发 --df-presenter（固定 vblank tick + Present 信用 + C-target）
+    //   df_pace_fixed=1    发 --df-pace=fixed（0.1.66 起 presenter 默认 VRR；非 VRR 屏用它退回）
     //   df_queue=1         发 --df-queue 1（低延迟档；默认 2）
     //   df_quality_cap=3   发 --df-quality-cap 3（最多 3x，配合容量 4x）
     //   df_probe=1         发 --df-probe（周期性放开回压测自由帧率）
     //   df_vblank=1        发 --df-vblank（tick 锚到 DWM 合成）
     //   df_gpu_wait=1      发 --df-gpu-wait（拷贝前等 producer 的 fence）
     int  df_presenter = 0;
+    int  df_pace_fixed = 0;
     int  df_queue = 2;
     int  df_quality_cap = 0;
     int  df_probe = 0;
@@ -2008,6 +2010,7 @@ static void save_state(const std::wstring& sec, const State& s, const wchar_t* f
     ini_w(sec, L"depth_pct", s.depth_pct);
     ini_w(sec, L"ui_compose", s.ui_compose ? 1 : 0);
     ini_w(sec, L"df_presenter", s.df_presenter);
+    ini_w(sec, L"df_pace_fixed", s.df_pace_fixed);
     ini_w(sec, L"df_queue", s.df_queue);
     ini_w(sec, L"df_quality_cap", s.df_quality_cap);
     ini_w(sec, L"df_probe", s.df_probe);
@@ -2080,6 +2083,7 @@ static void load_state(const std::wstring& sec, State& s, const wchar_t* file = 
     s.ui_compose  = ini_r(sec, L"ui_compose", s.ui_compose ? 1 : 0) != 0;
     // df-v2/v3 (ini only, no UI control yet): dynamic_frame presenter / credit switches.
     s.df_presenter = ini_r(sec, L"df_presenter", s.df_presenter);
+    s.df_pace_fixed = ini_r(sec, L"df_pace_fixed", s.df_pace_fixed);
     s.df_queue     = ini_r(sec, L"df_queue", s.df_queue);
     s.df_quality_cap = ini_r(sec, L"df_quality_cap", s.df_quality_cap);
     s.df_probe     = ini_r(sec, L"df_probe", s.df_probe);
@@ -3379,6 +3383,8 @@ static std::wstring build_cmdline(HWND target, bool display)
     }
     // df-v2/v3: dynamic_frame presenter / credit switches (ini only, see State).
     if (S().df_presenter) { cmd += L" --df-presenter"; }
+    // 0.1.66：presenter 默认 VRR（arrival-driven）。非 VRR 屏幕显式退回固定刷新。
+    if (S().df_pace_fixed) { cmd += L" --df-pace=fixed"; }
     if (S().df_queue == 1) { cmd += L" --df-queue 1"; }
     if (S().df_quality_cap >= 2) {
         wchar_t c[32]{};

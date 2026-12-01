@@ -17,7 +17,8 @@
 // already flushed by logf_, so killing ourselves is both correct and instant.
 static void hard_exit(const char* why);
 // Every exit path goes through hard_exit(), so the z-order repair lives there too.
-static void restore_game_zorder(const char* why);
+static void restore_game_zorder(const char* why);   // 020_state_overlay.inc
+static void restore_game_foreground(const char* why);   // 020_state_overlay.inc
 
 // Line output. Every logf_ used to fflush(stdout), which is one write syscall per line and
 // shows up in CPU time as soon as a diagnostic mode prints per frame (--dump, --fg-probe,
@@ -60,6 +61,10 @@ static void hard_exit(const char* why)
 {
     logf_("[lock] %s - exiting now\n", why);
     restore_game_zorder(why);
+    // v0.1.84（R82）：把前台还给游戏。实测：consumer 退出后 cmd 窗口在前台，它盖在
+    // 游戏窗口上 -> DWM 必须合成 -> 面板离开 independent flip -> **VRR 黑闪继续存在**，
+    // 关掉终端就恢复。退出路径主动把游戏窗口抬回前台即可。
+    restore_game_foreground(why);
     // 关闭采集文件（定义在 012_metrics.inc，本文件先声明）。
     dm_close();
     fflush(stdout);
@@ -145,6 +150,9 @@ static BOOL CALLBACK enum_proc(HWND hwnd, LPARAM lp)
 // any game with a ReShade add-on + DLSS works - e.g. `--game PBZ.exe`.
 static std::wstring g_game_exe;               // --game <exe> (empty = use the foreground window)
 static bool         g_game_exe_set = false;   // --game was given explicitly
+// --wait-window=<sec>（v0.1.90）：先起桥接、再开游戏。faker_fg 默认只在桥接在跑时才
+// 回答"FG 可用"（FgAvailableAlways=0），所以推荐的启动顺序反过来了；这里等游戏窗口出现。
+static int          g_wait_window_sec = 0;
 // --pid N / --hwnd H: target a process or an exact window instead of a name. The GUI
 // front-end (src/mgpu_ui) uses these so "any window" works without knowing the exe.
 static DWORD  g_game_pid = 0;

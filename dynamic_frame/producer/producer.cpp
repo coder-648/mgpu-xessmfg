@@ -462,6 +462,26 @@ static bool df_sync_open()
          fresh ? "created" : "attached", sy->generation, mgpu::kDfSyncBytes);
     return true;
 }
+// v0.1.77：游戏侧 FG 门控（fakerFG -> producer -> consumer 的显式广播）。
+// 写 DfSync::fg_enabled，最后写 fg_valid(magic) —— 消费者看到 magic 才相信这个字段，
+// 所以老 producer（从不写它）与老 fakerFG 的组合仍然退回“停发推断”。
+// 只由两个地方调用：每次成功发布（置 1，发布本身就是 FG 在跑的证据）和 fakerFG 的
+// slDLSSGSetOptions(mode=eOff)（置 0）。
+static void df_set_game_fg(int enabled)
+{
+    if (g_df_sync == nullptr || g_df_sync->magic != mgpu::kDfSyncMagic) { return; }
+    const uint32_t want = enabled ? 1u : 0u;
+    if (g_df_sync->fg_enabled == want && g_df_sync->fg_valid == mgpu::kDfFgFlagValid) {
+        return;
+    }
+    g_df_sync->fg_enabled = want;
+    ++g_df_sync->fg_epoch;
+    MemoryBarrier();
+    g_df_sync->fg_valid = mgpu::kDfFgFlagValid;
+    logf("df-gate: game DLSS-G %s (epoch %u)\n", want ? "ON" : "OFF",
+         g_df_sync->fg_epoch);
+}
+
 ULONGLONG g_t0 = 0;   // first record timestamp, ms (diagnostics)
 
 // Async copy queue (second DIRECT queue). The copy used to be recorded on the game's own
@@ -5626,8 +5646,154 @@ extern "C" __declspec(dllexport) int __cdecl MgpuProducerStart(const void* fg_ap
     return 0;
 }
 
+// ============================================================================
+// v0.1.51（R49）：游戏自己队列上的**每帧 GPU 完成时间戳**。
+//
+// 为什么：PDH 的 1 s 忙时是窗口平均，`cap_only` 还要再折算一次（两个窗口混用），
+// 真机里误差足以把 59.0 判成 58.2。这里换一个**不用任何窗口**的量：
+//
+//   每次 Present 之后，在同一条 D3D12 队列上落一个 timestamp（EndQuery + Resolve）。
+//   GPU 执行到它时，**这一帧的 GPU 工作已经结束**。相邻两个时间戳之差 = GPU 侧的
+//   帧周期（硬件计数器，µs），与 QPC / PDH / 我们的 credit 全都无关。
+//
+// 探针窗口（不反压）里它就是"卡能喂多少输入帧"的无删失真值。
+// 失败时静默禁用（present 路径绝不能因此出错）。
+// ============================================================================
+namespace {
+struct DfGpuTs {
+    Microsoft::WRL::ComPtr<ID3D12QueryHeap>           heap;
+    Microsoft::WRL::ComPtr<ID3D12Resource>            buf;
+    Microsoft::WRL::ComPtr<ID3D12Fence>               fence;
+    Microsoft::WRL::ComPtr<ID3D12CommandAllocator>    alloc[8];
+    Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> list[8];
+    const UINT64* map = nullptr;
+    UINT64 freq = 0;
+    UINT64 n = 0;
+    UINT64 fv[8] = {};
+    UINT64 prev_ts = 0;
+    bool   tried = false;
+    // v0.1.56（R53）：相邻帧间隔的环形缓冲。单个间隔有 ±1 帧的量化噪声，
+    // 而控制/分析要的是"这张卡现在多久一帧" —— 取最近 8 个的中位数。
+    UINT64 sp[8] = {};
+    UINT   sp_n = 0;
+    UINT   sp_i = 0;
+};
+DfGpuTs g_gts;
+
+// v0.1.56：把一个合法的 span 推进环里，返回中位数（µs）。
+static UINT32 gts_span_median(UINT64 us)
+{
+    g_gts.sp[g_gts.sp_i] = us;
+    g_gts.sp_i = (g_gts.sp_i + 1u) & 7u;
+    if (g_gts.sp_n < 8u) { ++g_gts.sp_n; }
+    UINT64 v[8];
+    for (UINT i = 0; i < g_gts.sp_n; ++i) { v[i] = g_gts.sp[i]; }
+    for (UINT i = 1; i < g_gts.sp_n; ++i) {          // 插入排序，n ≤ 8
+        const UINT64 t = v[i];
+        UINT j = i;
+        while (j > 0 && v[j - 1] > t) { v[j] = v[j - 1]; --j; }
+        v[j] = t;
+    }
+    return static_cast<UINT32>(v[g_gts.sp_n / 2]);
+}
+
+bool df_gts_init(ID3D12CommandQueue* q)
+{
+    if (g_gts.tried) { return g_gts.heap != nullptr; }
+    g_gts.tried = true;
+    if (q == nullptr) { return false; }
+    Microsoft::WRL::ComPtr<ID3D12Device> dev;
+    if (FAILED(q->GetDevice(IID_PPV_ARGS(&dev))) || !dev) { return false; }
+    if (FAILED(q->GetTimestampFrequency(&g_gts.freq)) || g_gts.freq == 0) { return false; }
+
+    D3D12_QUERY_HEAP_DESC hd{};
+    hd.Type  = D3D12_QUERY_HEAP_TYPE_TIMESTAMP;
+    hd.Count = 8;
+    if (FAILED(dev->CreateQueryHeap(&hd, IID_PPV_ARGS(&g_gts.heap)))) { return false; }
+
+    D3D12_HEAP_PROPERTIES hp{};
+    hp.Type = D3D12_HEAP_TYPE_READBACK;
+    D3D12_RESOURCE_DESC rd{};
+    rd.Dimension        = D3D12_RESOURCE_DIMENSION_BUFFER;
+    rd.Width            = 8 * sizeof(UINT64);
+    rd.Height           = 1;
+    rd.DepthOrArraySize = 1;
+    rd.MipLevels        = 1;
+    rd.Format           = DXGI_FORMAT_UNKNOWN;
+    rd.SampleDesc.Count = 1;
+    rd.Layout           = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    if (FAILED(dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd,
+            D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&g_gts.buf)))) {
+        return false;
+    }
+    void* m = nullptr;
+    if (FAILED(g_gts.buf->Map(0, nullptr, &m)) || m == nullptr) { return false; }
+    g_gts.map = static_cast<const UINT64*>(m);
+    if (FAILED(dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&g_gts.fence)))) { return false; }
+    // v0.1.52：**每槽一个 allocator + 一个 list**。共用一套时 Reset 会在 list 还在
+    // 飞时失败 -> 大部分帧被跳过，于是相邻被采到的时间戳差 100-400 ms（真机 81 的
+    // K_gpu_frame_ms=277-479ms 就是这个），看起来像"帧周期几百毫秒"。
+    for (UINT32 i = 0; i < 8; ++i) {
+        if (FAILED(dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,
+                                               IID_PPV_ARGS(&g_gts.alloc[i])))) { return false; }
+        if (FAILED(dev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT,
+                                          g_gts.alloc[i].Get(), nullptr,
+                                          IID_PPV_ARGS(&g_gts.list[i])))) { return false; }
+        g_gts.list[i]->Close();
+    }
+    logf("df ts: per-frame GPU completion timestamps on the title queue (freq %llu, 8 slots)\n",
+         static_cast<unsigned long long>(g_gts.freq));
+    return true;
+}
+
+void df_gts_frame(ID3D12CommandQueue* q)
+{
+    if (!df_gts_init(q)) { return; }
+    const UINT64 done = g_gts.fence->GetCompletedValue();
+    // 收割已完成的槽
+    for (UINT32 i = 0; i < 8; ++i) {
+        if (g_gts.fv[i] == 0 || g_gts.fv[i] > done) { continue; }
+        const UINT64 ts = g_gts.map[i];
+        g_gts.fv[i] = 0;
+        if (ts == 0) { continue; }
+        if (g_gts.prev_ts != 0 && ts > g_gts.prev_ts && g_gts.freq != 0) {
+            const UINT64 span_us = (ts - g_gts.prev_ts) * 1000000ull / g_gts.freq;
+            // 合理区间：1-200 ms（1000 fps ~ 5 fps）。v0.1.56：下限从 3 ms 放宽到 1 ms ——
+            // 1080p / k=1 的轻场景会超过 333 fps，旧下限会把那些样本全部丢掉。
+            // 超出说明采样有缺口，丢弃。
+            if (span_us >= 1000ull && span_us <= 200000ull && g_df_sync != nullptr &&
+                g_df_sync->magic == mgpu::kDfSyncMagic) {
+                // v0.1.56：报**中位**（单个间隔有 ±1 帧噪声），而不是最后一个样本。
+                g_df_sync->gpu_frame_span_us = gts_span_median(span_us);
+                g_df_sync->gpu_frame_freq_khz = static_cast<uint32_t>(g_gts.freq / 1000ull);
+                g_df_sync->gpu_frame_valid = 1;
+                g_df_sync->gpu_frame_gen += 1;
+            }
+        }
+        g_gts.prev_ts = ts;
+    }
+    // 落这一帧的时间戳（槽被占用就跳过，绝不阻塞 Present）
+    const UINT32 slot = static_cast<UINT32>(g_gts.n & 7ull);
+    if (g_gts.fv[slot] != 0) { return; }
+    if (FAILED(g_gts.alloc[slot]->Reset())) { return; }
+    if (FAILED(g_gts.list[slot]->Reset(g_gts.alloc[slot].Get(), nullptr))) { return; }
+    g_gts.list[slot]->EndQuery(g_gts.heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, slot);
+    g_gts.list[slot]->ResolveQueryData(g_gts.heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP,
+                                       slot, 1, g_gts.buf.Get(), slot * sizeof(UINT64));
+    if (FAILED(g_gts.list[slot]->Close())) { return; }
+    ID3D12CommandList* lists[1] = { g_gts.list[slot].Get() };
+    q->ExecuteCommandLists(1, lists);
+    g_gts.n += 1;
+    g_gts.fv[slot] = g_gts.n;
+    q->Signal(g_gts.fence.Get(), g_gts.n);
+}
+} // namespace
+
 extern "C" __declspec(dllexport) void __cdecl MgpuProducerPresent(void* queue)
 {
+    // v0.1.11：上一帧之后那次 credit 等待的时长（µs）。等待发生在 publish **之后**，
+    // 拖慢的是**下一帧**的发布，所以挂起到下一帧的环条目上。
+    static uint32_t g_df_pending_wait_us = 0;
     // C4: 这次 Present 上我们（记录+拷贝提交+信用等待）花了多少 CPU。
     // 它在游戏的 Present 线程上，所以这个数直接进游戏帧时间。
     const uint64_t dm_t0 = df_qpc_ticks();
@@ -5636,6 +5802,8 @@ extern "C" __declspec(dllexport) void __cdecl MgpuProducerPresent(void* queue)
     const uint64_t before = (c != nullptr) ? c->frame_published : 0;
     publish_frame(queue);
     if (c != nullptr && c->frame_published != before) {
+        // v0.1.77：这一帧真的发布了 -> 游戏侧 DLSS-G 必然是开着的（显式门控置 1）。
+        df_set_game_fg(1);
         ++g_dm_waits;
         // 信用等待是**有意的回压**，不是我们的开销；单独计时，否则 C4 会被读成
         // "每帧 6 ms 成本"（首轮数据就是这样误导的）。
@@ -5644,10 +5812,31 @@ extern "C" __declspec(dllexport) void __cdecl MgpuProducerPresent(void* queue)
         // 深度门（阶段 A 的 --df-kernel-depth）在 df_present_credit_wait 里提前 return，
         // 以前的 bp_wait_us_ema 只在令牌分支计时，于是深度门生效时共享页读到 ~0，
         // 消费者据此判"我们在限流吗"就会答错（T2/T3 的 df mode: 会谎报 S1 free）。
+        // v0.1.11：把这一帧的发布样本写进共享环，head 最后写（release）。
+        // 消费者用 f_free ≈ 1/(Δt_pub − wait) 把"自由速率"做到**每帧** —— 每 8 s 一个
+        // 350 ms 探针太稀，而且 350 ms 数个数会被量化到 2.86 Hz（见 DATA_RATE 文档）。
+        if (g_df_sync != nullptr && g_df_sync->magic == mgpu::kDfSyncMagic) {
+            const uint32_t head = g_df_sync->pub_ring_head;
+            const uint32_t idx = head & (mgpu::kDfPubRingSlots - 1u);
+            g_df_sync->pub_ring_qpc[idx] = df_qpc_ticks();
+            g_df_sync->pub_ring_wait_us[idx] = g_df_pending_wait_us;
+            g_df_sync->pub_ring_seq_lo[idx] =
+                static_cast<uint32_t>(c->frame_published & 0xFFFFFFFFull);
+            g_df_pending_wait_us = 0;
+            if (g_df_sync->pub_ring_slots != mgpu::kDfPubRingSlots) {
+                g_df_sync->pub_ring_slots = mgpu::kDfPubRingSlots;
+            }
+            g_df_sync->pub_ring_head = head + 1;
+            g_df_sync->pub_ring_caps |= mgpu::kDfSyncCapPubRing;
+        }
         const uint64_t dm_w0 = df_qpc_ticks();
         df_present_credit_wait(c);
         const uint32_t wait_us = df_qpc_us(df_qpc_ticks(), dm_w0);
         g_dm_wait_us += wait_us;
+        // v0.1.11：这次等待发生在 **publish 之后**，它拖慢的是**下一次**发布。
+        // 所以把它挂起到下一帧的环条目上；消费者用 f = 1/(Δt_pub − wait) 时减的是
+        // "本帧被我们拖了多久"，与语义一致。
+        g_df_pending_wait_us += wait_us;
         // 只统计"我们本来就在限流"的帧：probe 窗口里消费者会清掉 backpressure 位，
         // 那 350 ms 的 0 等待会把 EMA 拉低，让状态机在每次校准后误判 1–2 s。
         if (g_df_sync != nullptr &&
@@ -5658,6 +5847,8 @@ extern "C" __declspec(dllexport) void __cdecl MgpuProducerPresent(void* queue)
             if (wait_us > g_df_sync->bp_wait_us_max) { g_df_sync->bp_wait_us_max = wait_us; }
         }
     }
+    // v0.1.51：在游戏的队列上落一个 timestamp（收上一帧的完成时间）
+    df_gts_frame(static_cast<ID3D12CommandQueue*>(queue));
     const uint32_t dm_us = df_qpc_us(df_qpc_ticks(), dm_t0);
     g_dm_present_us += dm_us;
     if (dm_us > g_dm_present_us_max) { g_dm_present_us_max = dm_us; }
@@ -5677,6 +5868,13 @@ extern "C" __declspec(dllexport) int __cdecl MgpuProducerRecordScar(
     void*, void*, uint32_t, uint32_t, uint32_t, uint32_t)
 {
     return 5;   // not supported: the marker carries only a 32-bit code
+}
+
+// v0.1.77（api v5）：fakerFG 的门控广播入口。`enabled` = 游戏的 DLSS-G 是否在生成；
+// 消费者读到 fg_valid 之后就用它（而不是“停发 200 ms”）决定 1X / FG。
+extern "C" __declspec(dllexport) void __cdecl MgpuProducerSetGameFg(int enabled)
+{
+    df_set_game_fg(enabled != 0);
 }
 
 extern "C" __declspec(dllexport) void __cdecl MgpuProducerShutdown(void)
@@ -5701,6 +5899,7 @@ extern "C" __declspec(dllexport) MgpuProducerApi* __cdecl MgpuProducerGetApi(
     api.record_scar = nullptr;           // retired with the scar tile transport
     api.shutdown = &MgpuProducerShutdown;
     api.ui_tag = &MgpuProducerUiTag;
+    api.set_game_fg = &MgpuProducerSetGameFg;   // v5：游戏侧 FG 门控
     return &api;
 }
 

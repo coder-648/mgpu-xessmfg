@@ -181,7 +181,11 @@ NVSDK_NGX_Result forward_upscaler_evaluate(pfn_evaluate real, ID3D12GraphicsComm
     sr_harvest(const_cast<NVSDK_NGX_Parameter*>(params));
     const bool harvested = (sr_harvest_count() != harvests);
 
-    const bool tagged = harvested && xefg_tag_at_evaluate(list, EvalTag_Inputs);
+    // v0.1.92：capture lane（FgOutput != XeFG）里我们不在本进程生成帧，XeFG 的 tag 必然
+    // 失败 —— 失败路径会 xefg_pause(10) 并落盘，实测在游戏的 Evaluate 线程上达到
+    // ≈720 次/秒。这里只在真的拥有输出（本地 XeFG）时才 tag；记录（publish）不受影响。
+    const bool tagged = harvested && provider_owns_output() &&
+                        xefg_tag_at_evaluate(list, EvalTag_Inputs);
 
     const NVSDK_NGX_Result r = (real != nullptr) ? real(list, handle, params, callback) : missing;
 

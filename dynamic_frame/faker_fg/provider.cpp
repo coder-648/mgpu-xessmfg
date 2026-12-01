@@ -274,16 +274,48 @@ void provider_block_fg(const char* why)
 bool provider_capture_dlssg()
 {
     const Config& c = cfg();
-    return c.fg_output == static_cast<int>(FgOutputSink::Capture) &&
+    return c.fg_backend_ours != 0 &&
+           c.fg_output == static_cast<int>(FgOutputSink::Capture) &&
            c.fg_input == static_cast<int>(FgInputSource::DLSSG);
+}
+
+// v0.1.90（R87）：桥接（consumer）是否在跑。它是 dynamic_frame.exe 在 main() 最开头
+// CreateEvent 的命名事件（mgpu_shared.h:675 `kConsumerPresentEvent`），所以进程一起来就
+// 存在；进程一退出内核对象就销毁。backend_xefg.cpp 的 marker 路径用的是同一个信号。
+// 每帧两次 syscall 太贵：缓存 1 s（正向/负向都缓存，因为可用性只在会话边界变化）。
+bool bridge_live()
+{
+    static ULONGLONG ms = 0;
+    static bool live = false;
+    const ULONGLONG now = GetTickCount64();
+    if (ms != 0 && now - ms < 1000) { return live; }
+    ms = now;
+    HANDLE ev = OpenEventW(SYNCHRONIZE, FALSE, L"Local\\mgpu_df_consumer_present_v1");
+    live = (ev != nullptr);
+    if (ev != nullptr) { CloseHandle(ev); }
+    return live;
 }
 
 bool provider_answers()
 {
     const Config& c = cfg();
-    if (c.passthrough != 0 ||
+    if (c.passthrough != 0 || c.fg_backend_ours == 0 ||
         c.fg_output == static_cast<int>(FgOutputSink::NoFG)) { return false; }
-    return !g_fg_blocked;
+    if (g_fg_blocked) { return false; }
+    // No bridge, no promise (FgAvailableAlways=0). The title builds its menu from this
+    // answer; while it says "available" the title runs its own frame-generation
+    // presentation mode, which turns V-Sync off (the menu item greys out) and, on a GPU
+    // without a real DLSS-G backend, flashes black under DWM composition.
+    if (c.fg_available_always == 0 && !bridge_live()) {
+        static bool told = false;
+        if (!told) {
+            told = true;
+            logf("nvngx: no bridge running - FrameGeneration.Available stays 0"
+                 " (FgAvailableAlways=1 restores the always-on cheat)\n");
+        }
+        return false;
+    }
+    return true;
 }
 
 bool provider_owns_output()

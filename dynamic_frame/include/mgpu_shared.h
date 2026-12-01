@@ -745,6 +745,12 @@ struct alignas(64) DfLinkHist
     }
 };
 
+inline constexpr uint32_t kDfSyncCapPubRing = 1u;   // v0.1.11: per-publication ring is live
+inline constexpr uint32_t kDfPubRingSlots   = 8u;
+// v0.1.77: `DfSync::fg_valid` 的 magic。producer 在第一次写游戏侧 FG 门控时才置它，
+// 消费者看到它才相信 fg_enabled（老 producer 不写 -> 退回停发推断）。
+inline constexpr uint32_t kDfFgFlagValid    = 0x4E474646u;   // 'FFGN'
+
 struct alignas(64) DfSync
 {
     // ---- cache line 0: header (written once per session) --------------------
@@ -792,6 +798,39 @@ struct alignas(64) DfSync
 
     // ---- cache lines 4..: telemetry ---------------------------------------
     DfLinkHist link[kDfLinkCount];
+
+    // ---- v0.1.11: per-publication samples (APPENDED; capability-gated) ------
+    // 消费者用它把"自由速率"做到每帧（40-90 Hz）：f_free ≈ 1/(Δt_pub − wait)。
+    // `wait_us` 是这一帧在 credit/深度门里等了多久 —— 把**我们加的等待**从发布间隔里
+    // 减掉，剩下的就是游戏本来会用的帧时间。老生产者不写 caps，消费者自动退回
+    // probe/median，所以这里不升 kDfSyncVersion（字段是追加的，偏移不变）。
+    uint32_t pub_ring_caps;       // kDfSyncCapPubRing once the producer fills the ring
+    uint32_t pub_ring_head;       // +1 per publication; producer writes it LAST (release)
+    uint32_t pub_ring_slots;      // kDfPubRingSlots (forward compat)
+    uint32_t _pad6;
+    uint64_t pub_ring_qpc[kDfPubRingSlots];       // publication QPC ticks
+    uint32_t pub_ring_wait_us[kDfPubRingSlots];   // this publication's credit/gate wait
+    uint32_t pub_ring_seq_lo[kDfPubRingSlots];    // low 32 bits of the published seq
+
+    // ---- v0.1.51: per-frame GPU completion span on the title's own queue -----
+    // 生产者每次 Present 之后在同一条 D3D12 队列上落一个 timestamp(EndQuery+Resolve)，
+    // GPU 执行到它时该帧的 GPU 工作已经结束。相邻两个 timestamp 之差 = **GPU 侧的帧周期**
+    // （微秒，硬件计数器，与 QPC/PDH 都无关，也不经过任何窗口平均）。
+    // 探针窗口（不反压）里它就是无删失的"卡能喂多少输入帧"。
+    uint32_t gpu_frame_span_us;   // 相邻两次完成之差（0 = 不可用）
+    uint32_t gpu_frame_gen;       // +1 per update（消费者据此判断是否是新的）
+    uint32_t gpu_frame_freq_khz;  // GPU 时间戳频率（诊断）
+    uint32_t gpu_frame_valid;     // 1 = 这一组字段有效
+
+    // ---- v0.1.77: 游戏侧 FG 门控的显式广播 ----------------------------------
+    // fakerFG 在 `slDLSSGSetOptions(mode=eOff)` 时调用 producer 的 set_game_fg(0)；
+    // producer 在**每次发布**时把它置 1（发布本身就是“FG 在跑”的证据）。
+    // `fg_valid` 是一个 magic：老 producer（v4 及以前）从不写它，消费者据此退回
+    // “停发 > gate_ms”的推断 —— 行为与 0.1.76 完全一致，不升 kDfSyncVersion。
+    uint32_t fg_enabled;          // 1 = 游戏 DLSS-G 打开；0 = 关闭（菜单/加载/设置）
+    uint32_t fg_epoch;            // +1 per change（consumer 可据此做边沿/诊断）
+    uint32_t fg_valid;            // kDfFgFlagValid once a producer actually writes it
+    uint32_t _pad7;
 };
 
 static_assert(sizeof(DfSync) <= kDfSyncBytes, "DfSync must fit in one 4 KiB page");

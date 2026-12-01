@@ -175,6 +175,7 @@ static bool service_shared_layout()
 
     if (g_ctl->generation != g_seen_generation) {
         g_seen_generation = g_ctl->generation;
+        ++g_df_layout_changes;   // v0.1.68：render/MV/depth 尺寸变化（黑闪排查）
         // Content size changed: the local copies are the only things to rebuild, and
         // ensure_local_copy() does that on demand.
         release_local_inputs();

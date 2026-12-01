@@ -56,6 +56,18 @@ static bool osd_ensure_window()
 static void osd_update()
 {
     if (g_no_osd || !g_game_wnd || !IsWindow(g_game_wnd)) { return; }
+    // v0.1.82（R80）：VRR 下默认不显示 OSD —— 它是 overlay 之上的第二个可见窗口，
+    // DWM 因此必须合成，overlay 拿不到 independent flip，面板刷新率就不跟着我们的
+    // Present 走（这正是黑屏闪烁的机制）。视觉验收时用 --osd 显式打开。
+    if (g_df_pace_mode == 1 && !g_osd_explicit) {
+        static bool told_osd_vrr = false;
+        if (!told_osd_vrr) {
+            told_osd_vrr = true;
+            logf_("[lock] OSD suppressed under VRR (a second topmost window would break the"
+                  " overlay's independent flip); pass --osd to force it\n");
+        }
+        return;
+    }
     if (!osd_ensure_window()) { return; }
 
     // One line, numbers only: "120 fps  x5  in 24.0  gpu 7.9 ms  game 41.2 ms  lock 24"
@@ -66,9 +78,21 @@ static void osd_update()
     // one alike - the two cases this version is about.
     const double in_ms = (g_game_in_ema > 0.5) ? g_game_in_ema : g_arrival_ms_ema;
     const double in_fps = (in_ms > 0.5) ? 1000.0 / in_ms : 0.0;
+    // v0.1.78：**1X 下 OSD 必须说 1X 的话**。
+    //   · 倍率是 x1 —— `g_fg_interp_actual` 在 1X 里是上一次 RUN 留下的值（3/4），
+    //     拿它显示 x3/x4 会让人以为 FG 还在生成；
+    //   · 状态直接写出来（1X OFF / 1X ARMED / 1X FAULT），与 `K_fg_state` 一一对应；
+    //   · 输出 fps 用 swap-chain 的实际 presents（每张真实帧 1 次），本来就是 1X 的真实值。
+    const unsigned osd_k = g_df_1x_mode
+                               ? 1u : static_cast<unsigned>(g_fg_interp_actual + 1);
+    const wchar_t* osd_state =
+        g_df_1x_mode
+            ? ((g_df_fg_state == kDfFgArmed) ? L"1X ARMED"
+               : (g_df_fg_state == kDfFgFault) ? L"1X FAULT" : L"1X OFF")
+            : (g_df_fg_enabled ? L"FG" : L"FG(off)");
     n = _snwprintf_s(line, 256, _TRUNCATE,
-                     L"%d fps   x%u   in %.1f fps   gpu %.1f ms   game %.1f ms",
-                     g_show_fps, static_cast<unsigned>(g_fg_interp_actual + 1),
+                     L"%d fps   x%u   %s   in %.1f fps   gpu %.1f ms   game %.1f ms",
+                     g_show_fps, osd_k, osd_state,
                      in_fps, g_ms_throttle, in_ms);
     if (n < 0) { n = 0; }
     if (n > 0 && n < 250 && g_lock_fps > 1.0) {
@@ -77,7 +101,9 @@ static void osd_update()
     // Cross-adapter budget: stream_bytes is what the producer reported writing, so this is
     // a measurement. `in_fps` is the REAL-frame cadence, which is the rate the copies happen
     // at - 3x/4x generate more frames without moving more bytes (TRANSFER_V2 section 13).
-    if (g_ctl && in_fps > 1.0 && n > 0 && n < 200) {
+    // v0.1.78：1X 里没有任何跨卡拷贝（request_mask=0），stream_bytes 停在最后一次发布上，
+    // 用它算出来的 MB/Gbps 是假数，所以整段跳过。
+    if (!g_df_1x_mode && g_ctl && in_fps > 1.0 && n > 0 && n < 200) {
         const double mb = (g_ctl->stream_bytes[0] + g_ctl->stream_bytes[1] +
                            g_ctl->stream_bytes[2]) / (1024.0 * 1024.0);
         const double gbps = mb * in_fps * 1048576.0 / 1e9;
@@ -86,10 +112,19 @@ static void osd_update()
         n += _snwprintf_s(line + n, 256 - n, _TRUNCATE, L"   in %.0fMB %.1fG %d%%", mb, gbps, pct);
         if (n < 0) { n = 0; }
     }
-    // Native-MV share: how often the frame that reached FG used the game's own
-    // motion vectors rather than optical flow / a fallback. This is the quickest
-    // health signal during a reset/degraded period.
-    {
+    if (g_df_1x_mode) {
+        // 1X：mvN / pair health 只在真的配对/打 tag 时更新（run_frame 的 pair 成功分支），
+        // 这里显示它会是一个冻结的旧百分比。改成显示“正在凑几个 verified pair”。
+        if (n > 0 && n < 220) {
+            n += _snwprintf_s(line + n, 256 - n, _TRUNCATE, L"   pair %u/%u",
+                              g_df_pair_verified_run ? g_df_pair_verified_run : 0u,
+                              g_df_pair_run_need ? g_df_pair_run_need : 1u);
+            if (n < 0) { n = 0; }
+        }
+    } else {
+        // Native-MV share: how often the frame that reached FG used the game's own
+        // motion vectors rather than optical flow / a fallback. This is the quickest
+        // health signal during a reset/degraded period.
         const uint32_t native_n = g_mv_native_frames;
         const uint32_t flow_n = g_mv_flow_frames;
         const uint32_t none_n = g_mv_none_frames;
@@ -143,6 +178,9 @@ static void osd_update()
 
     osd_panel_render(g_osd_wnd, line, n, px, py, sc);
 }
+
+// v0.1.85：定义在 dump_zorder 之前，assert_topmost 里要用。
+static void df_report_windows_above_overlay(HWND ovl);
 
 static void assert_topmost()
 {
@@ -270,23 +308,96 @@ static void assert_topmost()
         }
     }
 
-    // Put the game window directly underneath us. Windows only promotes a window to
-    // a direct-flip layer when it is the topmost visible thing on the monitor; with
-    // the game tucked below our overlay, normal DWM composition is used and the
-    // frame-generated picture stays visible.
-    if (g_game_wnd && GetWindow(ovl, GW_HWNDNEXT) != g_game_wnd) {
-        SetWindowPos(g_game_wnd, ovl, 0, 0, 0, 0,
-                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-    } else if (!g_zorder_logged) {
-        g_zorder_logged = true;
-        logf_("[lock] z-order: game window is directly below the overlay\n");
+    // v0.1.83（R81）：**游戏窗口必须在 overlay 下面**。
+    // 0.1.82 为了减少 DWM 抖动把这条去掉了，但代价是：只要游戏窗口跑到上面，用户看到的就是
+    // 游戏自己的画面 —— 那里有四角 marker（我们只在**我们的**画面里补掉），而且两个不同帧率
+    // 的可见窗口交替 = 闪烁。所以恢复“把游戏压到 overlay 正下方”，但限流到 2 s 一次。
+    {
+        static ULONGLONG s_last_fix = 0;
+        if (g_game_wnd && GetWindow(ovl, GW_HWNDNEXT) != g_game_wnd &&
+            now - s_last_fix >= 2000) {
+            s_last_fix = now;
+            SetWindowPos(g_game_wnd, ovl, 0, 0, 0, 0,
+                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            logf_("[lock] z-order: game window re-placed directly below the overlay\n");
+        }
     }
+    // 每 5 s 把真实的邻居写进日志：下次判断“白点/闪”时不用再猜谁在上面。
+    {
+        static ULONGLONG s_last_zlog = 0;
+        if (now - s_last_zlog >= 5000) {
+            s_last_zlog = now;
+            logf_("[lock] z-order: overlay=%p prev=%p next=%p game=%p topmost=%d\n",
+                  reinterpret_cast<void*>(ovl),
+                  reinterpret_cast<void*>(GetWindow(ovl, GW_HWNDPREV)),
+                  reinterpret_cast<void*>(GetWindow(ovl, GW_HWNDNEXT)),
+                  reinterpret_cast<void*>(g_game_wnd),
+                  (GetWindowLongPtrW(ovl, GWL_EXSTYLE) & WS_EX_TOPMOST) ? 1 : 0);
+        }
+    }
+
+    // v0.1.85：把“有没有别的可见窗口盖在我们上面”变成一行日志（变化时才打）。
+    df_report_windows_above_overlay(ovl);
 
     // Same 400 ms cadence as everything else here.
     osd_update();
 }
 
-// Dumps the real window stacking order: tells us whether the game is genuinely
+// v0.1.85（R83）：**“还有别的可见窗口盖在 overlay 上面”是 VRR 黑闪的充分条件**。
+// 用户实测：只跑游戏（完全没有 consumer）、随便放一个窗口在游戏上，就会疯狂黑闪 —— 那是
+// Windows 在 HDR/VRR 下切换“合成 / independent flip”的行为，不是我们的出帧。我们的
+// overlay 只要被别的东西盖住（比如启动它的控制台），面板同样会离开 independent flip。
+// 这里每 2 s 扫一遍 overlay 之上的可见窗口，**变化时**打一行日志：下次“又闪了”的报告
+// 就能立刻归因（是我们自己造成的，还是外面有个窗口）。
+static void df_report_windows_above_overlay(HWND ovl)
+{
+    if (ovl == nullptr) { return; }
+    static ULONGLONG s_last = 0;
+    static uint64_t  s_last_sig = ~0ull;
+    const ULONGLONG now = GetTickCount64();
+    if (now - s_last < 2000) { return; }
+    s_last = now;
+
+    RECT mon{};
+    if (!GetWindowRect(ovl, &mon)) { return; }
+
+    uint64_t sig = 0;
+    int listed = 0, total = 0;
+    char list[192]{};
+    int n = 0;
+    HWND w = GetTopWindow(nullptr);
+    for (int guard = 0; w != nullptr && guard < 64 && w != ovl; ++guard) {
+        if (w != ovl && IsWindowVisible(w)) {
+            RECT r{};
+            if (GetWindowRect(w, &r) && r.right > mon.left && r.left < mon.right &&
+                r.bottom > mon.top && r.top < mon.bottom) {
+                ++total;
+                sig = sig * 131u + static_cast<uint64_t>(reinterpret_cast<uintptr_t>(w));
+                if (listed < 3) {
+                    wchar_t cls[64]{};
+                    GetClassNameW(w, cls, 64);
+                    char cl[64]{};
+                    WideCharToMultiByte(CP_UTF8, 0, cls, -1, cl, sizeof(cl), nullptr, nullptr);
+                    n += _snprintf_s(list + n, sizeof(list) - n, _TRUNCATE, "%s%p(%s)",
+                                     listed ? ", " : "", reinterpret_cast<void*>(w), cl);
+                    if (n < 0) { n = 0; }
+                    ++listed;
+                }
+            }
+        }
+        w = GetWindow(w, GW_HWNDNEXT);
+    }
+    if (sig == s_last_sig) { return; }
+    s_last_sig = sig;
+    if (total == 0) {
+        logf_("[lock] overlay is the topmost visible window on the monitor"
+              " (independent flip possible)\n");
+    } else {
+        logf_("[lock] WARNING: %d visible window(s) above the overlay: %s - DWM must compose,"
+              " VRR black flash is expected while this is true\n", total, list);
+    }
+}
+
 // above our overlay in the z-order (software problem) or whether the game is
 // scanning out directly while our window sits on top (DWM/direct-flip problem).
 static void dump_zorder()

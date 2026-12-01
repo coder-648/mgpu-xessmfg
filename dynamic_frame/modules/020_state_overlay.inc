@@ -96,12 +96,40 @@ static void restore_game_zorder(const char* why)
     logf_("[lock] %s: cleared WS_EX_TOPMOST on the game window %p\n",
           why, reinterpret_cast<void*>(g_game_wnd));
 }
+
+// v0.1.84（R82）：把前台还给游戏窗口。
+// 我们的 overlay 一退出，前台通常落在启动它的控制台窗口上；控制台是可见的小窗口，
+// 盖在游戏的 borderless 全屏窗口上 -> DWM 必须合成 -> 面板离开 independent flip ->
+// 黑闪继续（用户实测：关掉终端就好）。这里在退出前把游戏抬回前台，控制台自然落到它
+// 后面，游戏重新拿到独立 flip。
+static void restore_game_foreground(const char* why)
+{
+    if (!g_game_wnd || !IsWindow(g_game_wnd)) { return; }
+    const HWND fg = GetForegroundWindow();
+    if (fg == g_game_wnd) { return; }
+    const BOOL ok = SetForegroundWindow(g_game_wnd);
+    // SetForegroundWindow 只能由前台进程发起；失败时至少把窗口提到 z-order 最前，
+    // 让控制台不再盖住它。
+    BringWindowToTop(g_game_wnd);
+    logf_("[lock] %s: game window brought back to the foreground (ok=%d, was fg=%p)\n",
+          why, static_cast<int>(ok), reinterpret_cast<void*>(fg));
+}
 // --no-fg keeps the proxy swap chain but leaves frame generation off, so the
 // picture can be compared against the interpolated one.
 static bool g_no_fg = false;
 // --overlay-layered: A/B switch. Some titles ignore the click-through bit until the
 // window is also layered with a fully opaque alpha.
+// v0.1.82（R80）：**它和 VRR 互斥** —— WS_EX_LAYERED 让窗口只能走 DWM 合成，
+// 再也拿不到 independent flip，面板刷新率跟着 DWM 而不是我们的 Present 走
+// （黑屏闪烁的主要嫌疑）。默认关；打开时会打印警告。
 static bool g_overlay_layered = false;
+// v0.1.82（R80）：空闲时隐藏 overlay（旧行为）默认关闭 —— 每次 ShowWindow 都是一次
+// DWM 合成集合变化，VRR 下就是一次可见闪烁。`--overlay-hide-on-idle` 打开。
+static bool g_overlay_hide_on_idle = false;
+// v0.1.82（R80）：OSD 是一个**独立的 topmost 窗口**，压在 overlay 之上；两个可见窗口
+// 同时存在时 DWM 必须合成 -> overlay 失去 independent flip。所以 VRR 下默认不显示，
+// `--osd` 显式打开（视觉验收用）。
+static bool g_osd_explicit = false;
 // --relay-input: our overlay stops being click-through and forwards the mouse to the
 // game window itself. Fallback for titles whose UI never sees the clicks even though
 // the OS delivers them to their window (raw input still bypasses this, so aim/attack
@@ -614,6 +642,12 @@ static void adopt_producer_hints(uint32_t producer_flags)
     }
 }
 static xefg_dyn::Api g_api;                // resolved libxess_fg.dll entry points
+// v0.1.71（R68）：1X 门控（FG 门控 off / 强制 1X）。声明放在这里，030 的
+// fg_set_interp 也能在 1X 时拒绝任何 SetNumInterpolatedFrames 调用。
+static bool g_df_1x_mode = true;   // 启动即 1X，首个 publication 后才启用 XeFG
+// v0.1.75（R72）：1X 期间仍做配对检测；只有**verified pair**（marker 精确匹配）后才
+// 退出 1X 并 SetEnabled(1)。首个 publication 可能还是冻结/1x 帧，不能作为启用条件。
+static bool g_df_pair_ready = false;
 
 // The window that actually owns the swap chain. It is not always g_bridge_wnd:
 // this machine rejects CreateSwapChainForHwnd on our own class, so a plain window

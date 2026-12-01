@@ -90,10 +90,16 @@ if [ -d "$DF/build/xefg_programs" ]; then
 elif [ -d "$GAME_DIR/xefg_programs" ]; then
     rm -rf "$DF_TEST/xefg_programs"; cp -r "$GAME_DIR/xefg_programs" "$DF_TEST/"
 fi
-for f in "$HERE"/df_*.bat "$HERE"/README_DF_TEST.md; do
+for f in "$HERE"/df_*.bat "$HERE"/df_*.ps1 "$HERE"/README_DF_TEST.md; do
     [ -f "$f" ] || continue
-    # cmd.exe wants CRLF; the repo copies are LF.
-    sed 's/$/\r/' "$f" > "$DF_TEST/$(basename "$f")"
+    # cmd.exe wants CRLF; the repo copies are LF (only the .bat/.ps1 need it).
+    # PowerShell 5.1 reads a BOM-less .ps1 as ANSI, which mangles the UTF-8 comments -
+    # write the .ps1 with a UTF-8 BOM so the Chinese comments cannot break parsing.
+    case "$f" in
+        *.bat) sed 's/$/\r/' "$f" > "$DF_TEST/$(basename "$f")" ;;
+        *.ps1) { printf '\xef\xbb\xbf'; sed 's/$/\r/' "$f"; } > "$DF_TEST/$(basename "$f")" ;;
+        *)     cp -f "$f" "$DF_TEST/$(basename "$f")" ;;
+    esac
 done
 mkdir -p "$DF_TEST/logs"
 say "deployed consumer + $(ls "$HERE"/df_*.bat | wc -l) scripts -> $DF_TEST"

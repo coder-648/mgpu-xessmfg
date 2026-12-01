@@ -387,6 +387,8 @@ static bool ensure_upsample_targets(UINT w, UINT h)
     if (FAILED(make(g_up_mv, DXGI_FORMAT_R16G16_FLOAT)) ||
         FAILED(make(g_up_depth, DXGI_FORMAT_R32_FLOAT))) {
         logf_("[lock] --upsample: target allocation FAILED (%ux%u)\n", w, h);
+        // v0.1.81：分配失败在设备被移除时也会是这个样子，单独认一下。
+        if (g_device != nullptr) { df_note_device_lost(g_device->GetDeviceRemovedReason(), "upsample target"); }
         g_up_mv.Reset();
         g_up_depth.Reset();
         return false;
@@ -464,8 +466,14 @@ static void record_upsample(UINT slot)
     // --up-target render 换成 1080p 低分辨率对，就是 SDK 明确描述的那一类。
     UINT tw, th;
     if (g_up_target_mode == 1) {
-        tw = g_ctl->frames[slot].render_w;
-        th = g_ctl->frames[slot].render_h;
+        // v0.1.81（R79）：`frames[].render_w` 在这条链路上是 DLSSG 的**输出**尺寸
+        // （producer: `f.render_w = f.output_w = pr.width`），所以 --up-target render
+        // 以前一直退化成 output（实测日志 target=3840x2160）。真正的“低分辨率对”
+        // 是 MV/depth 的流尺寸（= 超分输入分辨率），先用它。
+        tw = g_ctl->streams[mgpu::kStreamMv].width;
+        th = g_ctl->streams[mgpu::kStreamMv].height;
+        if (tw < 256 || th < 256) { tw = g_geo.mv_w; th = g_geo.mv_h; }
+        if (tw < 256 || th < 256) { tw = g_ctl->frames[slot].render_w; th = g_ctl->frames[slot].render_h; }
         if (tw < 256 || th < 256) { tw = g_ctl->producer.render_w; th = g_ctl->producer.render_h; }
         if (tw < 256 || th < 256) { tw = g_full_w; th = g_full_h; }
         if (tw < 256 || th < 256) { tw = g_width; th = g_height; }
@@ -484,7 +492,17 @@ static void record_upsample(UINT slot)
     }
     if (tw > 8192 || th > 8192) { return; }
     // Nothing to gain when both sources are already at the target size.
-    if (tw <= mw && th <= mh && tw <= dw && th <= dh) { return; }
+    if (tw <= mw && th <= mh && tw <= dw && th <= dh) {
+        // v0.1.81：--up-target render 现在指向真实的低分辨率对，所以这里会命中并
+        // **跳过 4K 重建**（那一步在 12 GB 卡上会把设备打挂）。说一次，别让人以为是没生效。
+        static bool told_skip = false;
+        if (!told_skip && g_up_target_mode == 1) {
+            told_skip = true;
+            logf_("[lock] --upsample: pair already at the render size (%ux%u) - skipping the"
+                  " 4K rebuild, tags use the stream-size pair\n", tw, th);
+        }
+        return;
+    }
     // The pass only upsamples. A source larger than the target would mean the render size
     // shrank after the stream was sized - skip rather than downsample the wrong way.
     if (mw > tw || mh > th || dw > tw || dh > th) { return; }

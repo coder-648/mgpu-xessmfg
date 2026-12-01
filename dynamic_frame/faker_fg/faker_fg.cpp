@@ -507,7 +507,24 @@ bool ue_matches(const wchar_t* project)
 }
 } // namespace
 
-bool force_borderless() { return cfg().force_borderless != 0; }
+// v0.1.80：只看配置 —— fakerFG 在**本进程**里是否真的生成帧（FgOutput=XeFG + 有输入源）。
+// Capture lane（双卡）只是发布，生成在消费卡上，所以这里是 false。
+bool xefg_generates_in_process()
+{
+    const Config& c = cfg();
+    return c.fg_output == static_cast<int>(FgOutputSink::XeFG) && c.fg_input != 0;
+}
+
+bool force_borderless()
+{
+    if (cfg().force_borderless == 0) { return false; }
+    // v0.1.80（黑屏闪烁排查）：**capture lane 默认不再模拟无边框**。
+    // fakerFG 在本进程不生成帧时（FgOutput=Capture），把标题的 FSE 链换成 windowed 链、
+    // 拦截 SetFullscreenState / 删掉 ALLOW_MODE_SWITCH 都没有任何收益，反而会在
+    // VRR 下制造两次模式切换（DXGI 先按 windowed 建链，标题随后自己再 SetFullscreenState）。
+    // 只有 ini 里**显式**写 ForceBorderless=1 时才保留旧行为（逃生口）。
+    return cfg().force_borderless_explicit != 0 || xefg_generates_in_process();
+}
 bool simulate_waitable_object() { return cfg().simulate_waitable != 0; }
 
 unsigned game_quirks() { return g_quirks; }
@@ -569,6 +586,9 @@ Config& cfg()
     }
     g_cfg.real_swapchain_object = ini_int(path, L"RealSwapchainObject", 0);
     g_cfg.fake_dlssg_feature = ini_int(path, L"FakeDlssgFeature", 1);
+    g_cfg.fg_backend_ours      = ini_int(path, L"FgBackendOurs", 1);
+    g_cfg.fg_available_always  = ini_int(path, L"FgAvailableAlways", 1);
+    g_cfg.fg_trace             = ini_int(path, L"FgTrace", 1);
     g_cfg.write_output_real = ini_int(path, L"WriteOutputReal", 0);
     g_cfg.write_output_interp = ini_int(path, L"WriteOutputInterp", 0);
     g_cfg.fg_draw_ui_over_fg = ini_int(path, L"FGDrawUIOverFG", 0);
@@ -607,10 +627,19 @@ Config& cfg()
     g_cfg.depth_state = ini_int(path, L"DepthState", profile_depth_state);
     g_cfg.color_state = ini_int(path, L"ColorState", profile_color_state);
     g_cfg.force_borderless = ini_int(path, L"ForceBorderless", profile_borderless);
+    {
+        // v0.1.80：区分“profile 默认”和“用户在 ini 里显式要求”。capture lane 默认不做
+        // 无边框模拟（见 force_borderless()），显式要求仍然尊重。
+        wchar_t fb[16]{};
+        GetPrivateProfileStringW(L"fakerFG", L"ForceBorderless", L"", fb, 16, path);
+        g_cfg.force_borderless_explicit = (fb[0] != L'\0') ? 1 : 0;
+    }
     g_cfg.skip_first_frames = ini_int(path, L"SkipFirstFrames", profile_skip);
     g_cfg.simulate_waitable = ini_int(path, L"SimulateWaitableObject", profile_sim_waitable);
     g_cfg.recreate_swapchain = ini_int(path, L"RecreateSwapChain", profile_recreate);
     g_cfg.override_vsync = ini_int(path, L"OverrideVsync", profile_vsync);
+    // v0.1.88（R86）：默认开 —— 撕裂式 Present 在 DWM 合成下会黑闪（见 fg_internal.h）。
+    g_cfg.force_vsync = ini_int(path, L"ForceVsync", 0);
     {
         wchar_t v[32]{};
         GetPrivateProfileStringW(L"fakerFG", L"CameraNear", L"0.1", v, 32, path);

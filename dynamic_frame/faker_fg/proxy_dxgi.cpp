@@ -234,6 +234,10 @@ HRESULT STDMETHODCALLTYPE hook_create_swapchain_for_hwnd(
 
     const Config& c = cfg();
     bool want = c.own_swapchain != 0 && c.passthrough == 0;
+    // v0.1.82（R80）：capture lane（本进程不生成帧）走“挂到标题自己的链上”，
+    // 见本文件下方的 capture 分支与 backend_xefg.cpp 的 xefg_capture_attach。
+    // OwnSwapchain=2 保留旧的“替换成 libxess 链”路径做 A/B。
+    const bool capture_lane = !xefg_generates_in_process() && c.own_swapchain != 2;
 
     // NoFSRFGFirstSwapchain (GameConfigs.cpp, UE titles): the throw-away chain they build at
     // startup is left alone, so we neither pay its init nor inherit its size/format. Same
@@ -340,7 +344,7 @@ HRESULT STDMETHODCALLTYPE hook_create_swapchain_for_hwnd(
         return original(self, device, hwnd, desc, fs, restrict_to, out);
     }
 
-    if (g_took_over && cfg().recreate_swapchain && hwnd != nullptr &&
+    if (g_took_over && !capture_lane && cfg().recreate_swapchain && hwnd != nullptr &&
         hwnd == g_owner_hwnd) {
         // FGPreserveSwapChain=false (Wuthering Waves / NINJA GAIDEN 4 / DoA6 / Talos 2 /
         // RDR2): OptiScaler releases the old FG swap chain and builds a new one. Do the
@@ -353,7 +357,7 @@ HRESULT STDMETHODCALLTYPE hook_create_swapchain_for_hwnd(
                  " passing the new chain through\n");
             return original(self, device, hwnd, desc, fs, restrict_to, out);
         }
-    } else if (g_took_over) {
+    } else if (g_took_over && !capture_lane) {
         // XeFG_Dx12::CreateSwapchain's FGPreserveSwapChain branch: a second chain for the
         // SAME window gets the chain we already own (ResizeBuffers + AddRef), instead of a
         // second real chain the title would then render into - which is how a title that
@@ -398,6 +402,30 @@ HRESULT STDMETHODCALLTYPE hook_create_swapchain_for_hwnd(
         factory = real_factory;
     }
 
+    // v0.1.82（R80）：capture lane —— **原样**创建标题要的链，然后把我们的 Present/
+    // ResizeBuffers 钩子挂到它上面（不替换、不改 desc/fs/flags）。
+    // 这样 DWM/flip/HDR/VRR 的语义完全由游戏决定，标题重建链（关光追/改画质）时
+    // 会被重新挂上，FG 不会永久失效。
+    if (capture_lane) {
+        IDXGISwapChain1* game = nullptr;
+        const HRESULT hr = original(self, device, hwnd, desc, fs, restrict_to, &game);
+        if (FAILED(hr) || game == nullptr) {
+            if (real_factory != nullptr) { real_factory->Release(); }
+            if (d3d_device != nullptr) { d3d_device->Release(); }
+            queue->Release();
+            return hr;
+        }
+        xefg_capture_attach(game, queue, hwnd, d3d_device);
+        g_took_over = true;
+        if (real_factory != nullptr) { real_factory->Release(); }
+        if (d3d_device != nullptr) { d3d_device->Release(); }
+        queue->Release();
+        *out = game;
+        logf("dxgi: capture lane - title keeps its own chain (%ux%u fmt=%u), present hook"
+             " attached\n", desc->Width, desc->Height, static_cast<unsigned>(desc->Format));
+        return S_OK;
+    }
+
     // XeFG: "Interpolation is not supported in fullscreen mode." OptiScaler answers that with
     // FGXeFGForceBorderless (DxgiFactory_Hooks.cpp:487-497): the FG chain is created
     // borderless whatever the title asked for, ALLOW_MODE_SWITCH is dropped and the scaling
@@ -405,11 +433,19 @@ HRESULT STDMETHODCALLTYPE hook_create_swapchain_for_hwnd(
     // The title's own request, before the desc is made windowed below: OptiScaler keeps it as
     // SCExclusiveFullscreenRequested, i.e. the borderless window is emulated from the first
     // present on (DxgiFactory_Hooks.cpp:487-494).
+    //
+    // v0.1.80（VRR 黑屏闪烁排查）：**只有 fakerFG 在本进程真的生成帧（FgOutput=XeFG），
+    // 或用户在 ini 里显式写了 ForceBorderless=1 时才改写。** 双卡 capture lane 里
+    // fakerFG 不生成任何帧，这条从别的产品形态抄来的默认处理只会把标题的 FSE 链换成
+    // windowed 链，而标题随后自己还会 SetFullscreenState(TRUE) —— 两次模式切换，VRR 下
+    // 正好表现为黑屏闪烁。capture lane 现在**原样保留标题的链**（直接透传）。
     const bool title_fullscreen = fs != nullptr && !fs->Windowed;
+    const bool emulate_borderless =
+        title_fullscreen && (xefg_generates_in_process() || force_borderless());
     DXGI_SWAP_CHAIN_FULLSCREEN_DESC fs_borderless{};
     const DXGI_SWAP_CHAIN_FULLSCREEN_DESC* use_fs = fs;
     DXGI_SWAP_CHAIN_DESC1 borderless{};
-    if (title_fullscreen) {
+    if (emulate_borderless) {
         fs_borderless = *fs;
         fs_borderless.Windowed = TRUE;
         use_fs = &fs_borderless;
@@ -419,6 +455,14 @@ HRESULT STDMETHODCALLTYPE hook_create_swapchain_for_hwnd(
         borderless.Scaling = DXGI_SCALING_STRETCH;
         logf("dxgi: XeFG needs borderless - FG chain created windowed (title asked"
              " fullscreen)\n");
+    } else if (title_fullscreen) {
+        static bool told_fs = false;
+        if (!told_fs) {
+            told_fs = true;
+            logf("dxgi: title asked exclusive fullscreen - keeping its own chain"
+                 " (fakerFG generates no frames here; borderless rewrite removed in 0.1.80)\n");
+        }
+        return original(self, device, hwnd, desc, fs, restrict_to, out);
     }
 
     // DLSSGFrameLatencyWaitable (KCD2): create the FG chain with the real waitable flag.
