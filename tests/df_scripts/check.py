@@ -35,7 +35,9 @@ STEP_RE = re.compile(r'call\s+:step\s+(\S+)\s+("?\d+"?|\?)\s+"([^"]+)"\s*(?:"([^
 FLAG_RE = re.compile(r"--[a-z0-9][a-z0-9-]*")
 PREFIX = re.compile(r"^(\d\d)_")
 SKIP = {"df__env.bat", "df__run.bat", "df_kill.bat",
-        "df_99_collect.bat", "df_00_preflight.bat"}
+        "df_99_collect.bat", "df_00_preflight.bat",
+        # df_98 is the offline verifier (no df__run call, no --run-sec by design).
+        "df_98_verify.bat"}
 
 checks = 0
 fails = 0
@@ -67,8 +69,12 @@ def known_flags():
 
 def lint_args(where, args, flags, text=""):
     toks = args.split()
-    check(bool(toks) and toks[0] == "--mode",
-          "%s: 第一个参数是 --mode（实际 %r）" % (where, toks[0] if toks else ""))
+    # v0.1.83：VRR + k-pin 基线**没有** `--mode`（那是“固定 Nx”的开关，会把输入锁到
+    # 面板/N 并丢掉其余帧）。所以第一段允许 `--mode` 或显式的 VRR/k-pin 声明。
+    first_ok = (bool(toks) and toks[0] == "--mode") or ("--df-pace=vrr" in toks) or \
+               ("--df-pace=fixed" in toks) or ("--df-k-pin" in toks)
+    check(first_ok, "%s: 第一个参数是 --mode 或显式 VRR 基线（实际 %r）"
+          % (where, toks[0] if toks else ""))
     unknown = sorted({t.split("=")[0] for t in toks
                       if t.startswith("--") and t.split("=")[0] not in flags})
     check(not unknown, "%s: --flag 都在源码里（未知名: %s）" % (where, unknown or "无"))

@@ -32,4 +32,4 @@ rem    after the change: "df solve: ... -> k=4" within one probe period (15 s)
 rem    no "df judge: ... did not earn it" / no k_revert
 rem    df mode: = S2 capped-us while the limiter is in charge
 rem ===========================================================================
-call "%~dp0df__run.bat" "39_step_60to40" 60 "--mode 4x --interp 3 --interp-start 2 --unlock-mfg --mfg-model=keep2x --df-presenter --df-probe --df-probe-period-ms 15000 --run-sec 150"
+call "%~dp0df__run.bat" "39_step_60to40" 60 "--mode 4x --interp 3 --interp-start 2 --unlock-mfg --mfg-model=keep2x --df-presenter --df-pace=fixed --df-probe --df-probe-period-ms 15000 --run-sec 150"

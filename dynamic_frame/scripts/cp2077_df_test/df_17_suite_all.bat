@@ -28,13 +28,13 @@ if not defined DF_DRYRUN if not "%DF_RC%"=="0" (
   exit /b 1
 )
 
-call :step 01_40_3x            40 "--mode 3x --interp 2 --unlock-mfg --mfg-model=keep2x --df-presenter --run-sec 60" "nothing extra"
+call :step 01_40_3x            40 "--mode 3x --interp 2 --unlock-mfg --mfg-model=keep2x --df-presenter --df-pace=fixed --run-sec 60" "nothing extra"
 call :step 12_35_4x_nobp       35 "--mode 4x --interp 3 --unlock-mfg --mfg-model=keep2x --run-sec 90" "make sure the log says 'mode: fixed 4x'"
-call :step 04_35_c4            35 "--mode 4x --interp 3 --interp-start 2 --unlock-mfg --mfg-model=keep2x --df-presenter --run-sec 90" "input should be pulled to ~30 fps"
-call :step 13_30_c4_trace      30 "--mode 4x --interp 3 --interp-start 2 --unlock-mfg --mfg-model=keep2x --df-presenter --run-sec 30 --metrics-frames" "nothing extra"
-call :step 14_step_40to30      40 "--mode 4x --interp 3 --interp-start 2 --unlock-mfg --mfg-model=keep2x --df-presenter --run-sec 120 --metrics-frames" "CHANGE THE LIMITER TO 30 AT ~60 s"
-call :step 09_60_c4_probe      60 "--mode 4x --interp 3 --interp-start 2 --unlock-mfg --mfg-model=keep2x --df-presenter --df-probe --run-sec 120" "stay in a normal scene"
-call :step 16_long_10min       30 "--mode 4x --interp 3 --interp-start 2 --unlock-mfg --mfg-model=keep2x --df-presenter --run-sec 600" "leave the limiter alone for 10 min"
+call :step 04_35_c4            35 "--mode 4x --interp 3 --interp-start 2 --unlock-mfg --mfg-model=keep2x --df-presenter --df-pace=fixed --run-sec 90" "input should be pulled to ~30 fps"
+call :step 13_30_c4_trace      30 "--mode 4x --interp 3 --interp-start 2 --unlock-mfg --mfg-model=keep2x --df-presenter --df-pace=fixed --run-sec 30 --metrics-frames" "nothing extra"
+call :step 14_step_40to30      40 "--mode 4x --interp 3 --interp-start 2 --unlock-mfg --mfg-model=keep2x --df-presenter --df-pace=fixed --run-sec 120 --metrics-frames" "CHANGE THE LIMITER TO 30 AT ~60 s"
+call :step 09_60_c4_probe      60 "--mode 4x --interp 3 --interp-start 2 --unlock-mfg --mfg-model=keep2x --df-presenter --df-pace=fixed --df-probe --run-sec 120" "stay in a normal scene"
+call :step 16_long_10min       30 "--mode 4x --interp 3 --interp-start 2 --unlock-mfg --mfg-model=keep2x --df-presenter --df-pace=fixed --run-sec 600" "leave the limiter alone for 10 min"
 
 echo.
 echo ============================================================

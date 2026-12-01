@@ -48,7 +48,15 @@ tests/df_smooth/run.sh               # 20 项：平滑度度量（slip/same/hitc
 tests/df_band/run.sh                 # 34 项：k 死区（0.97/0.98）+ 固定点与起点无关
 tests/df_judge/run.sh                # 20 项：裁决判据（升档 30% 缺口 / 降档 7% 靠近）
 tests/df_steps/run.sh                # 15 项：按档位的失败记忆（只封该档 / 输出口径 / 新目标清空）
-tests/df_scripts/run.sh              # 363 项：df_*.bat 结构 + --flag 存在性 + 文档一致
+tests/df_wave/run.sh                 # 21 项：波动判据（探针去重与散布 / 换档率与方向反转 / f_cap 轨迹 / slip）
+tests/df_rate/run.sh                 # 10 项：估计器修复判定（src=4 / 1.25× 闸门 / 探针格子 / 换档阈值）
+tests/df_switch/run.sh               # 11 项：切档代价（alt 前后 / hold 桶 / 逐批 out_vb / 调用耗时 / 时间戳同源）
+tests/df_ladder/run.sh               # 37 项：画质阶梯 L2（1x 非法时跳过 / 运动 dwell 与 3 s 锁）+ 真代码编译
+tests/df_cap/run.sh                  # 214 项：可达速率 / 封档 / 区间 / 欠供 / 量化 / 污染 / 物理闭环 / 回放
+python3 tests/df_cap/shadow.py --self-test   # 7 项：AIMD 影子（自检）
+python3 tests/df_cap/shadow.py --sweep <metrics_dirs...>  # 真实 windows.jsonl 上对比 recorded / aimd / oracle
+tests/df_sandbox/run.sh              # 19 项：策略沙盒 + 时序链模型（切档时序 immediate vs choreographed）
+tests/df_scripts/run.sh              # 921 项：df_*.bat 结构 + --flag 存在性 + 文档一致
 ```
 
 `tests/df_smooth` 用合成 `frames.jsonl` 夹具验证

@@ -35,4 +35,4 @@ rem    1. df_25_probe_calib.bat   (smooth-first, 120 s)
 rem    2. df_26_beat_first.bat    (beat-first,   120 s)
 rem    3. look at both. Then df_99_collect.bat.
 rem ===========================================================================
-call "%~dp0df__run.bat" "26_beat_first" 50 "--mode 4x --interp 3 --interp-start 2 --unlock-mfg --mfg-model=keep2x --df-presenter --df-probe --df-probe-period-ms 30000 --df-beat-max 25 --run-sec 120"
+call "%~dp0df__run.bat" "26_beat_first" 50 "--mode 4x --interp 3 --interp-start 2 --unlock-mfg --mfg-model=keep2x --df-presenter --df-pace=fixed --df-probe --df-probe-period-ms 30000 --df-beat-max 25 --run-sec 120"

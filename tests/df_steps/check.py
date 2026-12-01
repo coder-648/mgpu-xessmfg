@@ -55,7 +55,9 @@ class Steps:
 print("== A. 源码结构（防止文档/代码脱节） ==")
 src = open(SRC, encoding="utf-8", errors="ignore").read()
 check("static DfStep   s_steps[8];" in src, "按档位的记忆数组在源码里")
-check("s_steps[k_new & 7].out_at_fail * 1.08" in src, "封禁门用输出 ×1.08（不是 f_cap）")
+check("stp.out_at_fail * 1.08" in src, "封禁门用输出 ×1.08（不是 f_cap）")
+check("stp.reason == 2" in src and "stp.seal_f_avail" in src,
+      "欠供型封档按证据解锁（v0.1.19/R16）")
 check("intent changed (%u Hz) - clearing all step memories" in src, "新目标清空在源码里")
 
 print("== B. 失败只封目标那一档 ==")

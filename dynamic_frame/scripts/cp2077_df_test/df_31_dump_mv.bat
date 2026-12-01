@@ -27,4 +27,4 @@ rem                            1080p scale). Then df_27 (--up-target render) is 
 rem    meta_minus  winning  -> the sign is flipped for this title (would need --mv-flip)
 rem    all four ~equal        -> MV and colour are not the same frame (pairing/transport)
 rem ===========================================================================
-call "%~dp0df__run.bat" "31_dump_mv" 50 "--mode 4x --interp 3 --interp-start 2 --unlock-mfg --mfg-model=keep2x --df-presenter --dump 8 --dump-after 200 --dump-dir dump_mv --run-sec 30"
+call "%~dp0df__run.bat" "31_dump_mv" 50 "--mode 4x --interp 3 --interp-start 2 --unlock-mfg --mfg-model=keep2x --df-presenter --df-pace=fixed --dump 8 --dump-after 200 --dump-dir dump_mv --run-sec 30"

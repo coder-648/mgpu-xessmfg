@@ -24,4 +24,4 @@ rem  THE PICTURE WILL JUDDER: 4K@120 is beyond the render card (L_r > 1), which 
 rem  exactly the condition the real rule refuses. This group is about the machinery,
 rem  not about a good experience.
 rem ===========================================================================
-call "%~dp0df__run.bat" "35_1x_test" 120 "--mode 4x --interp 3 --interp-start 2 --unlock-mfg --mfg-model=keep2x --df-presenter --df-probe --df-probe-period-ms 30000 --df-force-1x --run-sec 60"
+call "%~dp0df__run.bat" "35_1x_test" 120 "--mode 4x --interp 3 --interp-start 2 --unlock-mfg --mfg-model=keep2x --df-presenter --df-pace=fixed --df-probe --df-probe-period-ms 30000 --df-force-1x --run-sec 60"

@@ -22,4 +22,4 @@ rem   NOTE: metrics_mv_quality needs motion to tell signs apart - in a still sce
 rem   report "no usable frame pairs" or a tiny mean_mv. That is expected: the answer here
 rem   IS mean_mv, not the winner.
 rem ===========================================================================
-call "%~dp0df__run.bat" "32_dump_static" 50 "--mode 4x --interp 3 --interp-start 2 --unlock-mfg --mfg-model=keep2x --df-presenter --dump 8 --dump-after 200 --dump-dir dump_static --run-sec 30"
+call "%~dp0df__run.bat" "32_dump_static" 50 "--mode 4x --interp 3 --interp-start 2 --unlock-mfg --mfg-model=keep2x --df-presenter --df-pace=fixed --dump 8 --dump-after 200 --dump-dir dump_static --run-sec 30"

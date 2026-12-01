@@ -15,4 +15,4 @@ rem    df probe: window closed, free=5x.xx fps over ... us (... pubs)
 rem    df C-target: ... -> k=2 (was 3) ...   (only if cost < 60% of the 2x tick)
 rem  and in windows.jsonl: K_k_switches growing, P_total_ms vs the 16.7 ms tick.
 rem ===========================================================================
-call "%~dp0df__run.bat" "09_60_c4_probe" 60 "--mode 4x --interp 3 --interp-start 2 --unlock-mfg --mfg-model=keep2x --df-presenter --df-probe --run-sec 120"
+call "%~dp0df__run.bat" "09_60_c4_probe" 60 "--mode 4x --interp 3 --interp-start 2 --unlock-mfg --mfg-model=keep2x --df-presenter --df-pace=fixed --df-probe --run-sec 120"

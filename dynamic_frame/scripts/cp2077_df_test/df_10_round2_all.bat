@@ -26,12 +26,12 @@ if not defined DF_DRYRUN if not "%DF_RC%"=="0" (
   exit /b 1
 )
 
-call :step 01_40_3x        40 "--mode 3x --interp 2 --unlock-mfg --mfg-model=keep2x --df-presenter --run-sec 120"
-call :step 06_60_c4        60 "--mode 4x --interp 3 --interp-start 2 --unlock-mfg --mfg-model=keep2x --df-presenter --run-sec 120"
-call :step 03_30_c4        30 "--mode 4x --interp 3 --interp-start 2 --unlock-mfg --mfg-model=keep2x --df-presenter --run-sec 120"
-call :step 02_50_3x        50 "--mode 3x --interp 2 --unlock-mfg --mfg-model=keep2x --df-presenter --run-sec 120"
-call :step 09_60_c4_probe  60 "--mode 4x --interp 3 --interp-start 2 --unlock-mfg --mfg-model=keep2x --df-presenter --df-probe --run-sec 120"
-call :step 08_40_3x_trace  40 "--mode 3x --interp 2 --unlock-mfg --mfg-model=keep2x --df-presenter --run-sec 30 --metrics-frames"
+call :step 01_40_3x        40 "--mode 3x --interp 2 --unlock-mfg --mfg-model=keep2x --df-presenter --df-pace=fixed --run-sec 120"
+call :step 06_60_c4        60 "--mode 4x --interp 3 --interp-start 2 --unlock-mfg --mfg-model=keep2x --df-presenter --df-pace=fixed --run-sec 120"
+call :step 03_30_c4        30 "--mode 4x --interp 3 --interp-start 2 --unlock-mfg --mfg-model=keep2x --df-presenter --df-pace=fixed --run-sec 120"
+call :step 02_50_3x        50 "--mode 3x --interp 2 --unlock-mfg --mfg-model=keep2x --df-presenter --df-pace=fixed --run-sec 120"
+call :step 09_60_c4_probe  60 "--mode 4x --interp 3 --interp-start 2 --unlock-mfg --mfg-model=keep2x --df-presenter --df-pace=fixed --df-probe --run-sec 120"
+call :step 08_40_3x_trace  40 "--mode 3x --interp 2 --unlock-mfg --mfg-model=keep2x --df-presenter --df-pace=fixed --run-sec 30 --metrics-frames"
 
 echo.
 echo ============================================================

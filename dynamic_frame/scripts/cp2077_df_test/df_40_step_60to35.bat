@@ -21,4 +21,4 @@ rem    and it does NOT fall back afterwards (K_k_switches stays 1 for the run)
 rem    no "df judge: ... did not earn it" / no k_revert
 rem    df state: shows k=4 with f_cap ~35 (source probe)
 rem ===========================================================================
-call "%~dp0df__run.bat" "40_step_60to35" 60 "--mode 4x --interp 3 --interp-start 2 --unlock-mfg --mfg-model=keep2x --df-presenter --df-probe --df-probe-period-ms 15000 --run-sec 150"
+call "%~dp0df__run.bat" "40_step_60to35" 60 "--mode 4x --interp 3 --interp-start 2 --unlock-mfg --mfg-model=keep2x --df-presenter --df-pace=fixed --df-probe --df-probe-period-ms 15000 --run-sec 150"

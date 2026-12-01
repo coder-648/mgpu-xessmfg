@@ -12,4 +12,4 @@ rem  If slot_age grows linearly -> a slot is never released (leak).
 rem
 rem  Use the restroom first; Ctrl+Alt+End stops it early and keeps the data.
 rem ===========================================================================
-call "%~dp0df__run.bat" "16_long_10min" 30 "--mode 4x --interp 3 --interp-start 2 --unlock-mfg --mfg-model=keep2x --df-presenter --run-sec 600"
+call "%~dp0df__run.bat" "16_long_10min" 30 "--mode 4x --interp 3 --interp-start 2 --unlock-mfg --mfg-model=keep2x --df-presenter --df-pace=fixed --run-sec 600"

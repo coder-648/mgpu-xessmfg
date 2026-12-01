@@ -23,4 +23,4 @@ rem    `df mode:` shows S2 capped-us while the limiter is in charge
 rem    optional: a `k_revert` is acceptable ONLY if the next k then holds >=10 s
 rem  FAIL: `k_revert` on a healthy change, or k oscillates 2<->4 more than once.
 rem ===========================================================================
-call "%~dp0df__run.bat" "38_judge" 60 "--mode 4x --interp 3 --interp-start 2 --unlock-mfg --mfg-model=keep2x --df-presenter --df-probe --df-probe-period-ms 8000 --run-sec 200 --metrics-frames"
+call "%~dp0df__run.bat" "38_judge" 60 "--mode 4x --interp 3 --interp-start 2 --unlock-mfg --mfg-model=keep2x --df-presenter --df-pace=fixed --df-probe --df-probe-period-ms 8000 --df-trace --run-sec 200 --metrics-frames"

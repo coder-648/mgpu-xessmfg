@@ -13,4 +13,4 @@ rem  Expected in the log:
 rem    df C-target: f~=30 -> k=4 (was 3 ...)
 rem    C2.1 presenter: tick -> 33.333 ms (4x, 4.00 vblanks)
 rem ===========================================================================
-call "%~dp0df__run.bat" "03_30_c4" 30 "--mode 4x --interp 3 --interp-start 2 --unlock-mfg --mfg-model=keep2x --df-presenter --run-sec 120"
+call "%~dp0df__run.bat" "03_30_c4" 30 "--mode 4x --interp 3 --interp-start 2 --unlock-mfg --mfg-model=keep2x --df-presenter --df-pace=fixed --run-sec 120"

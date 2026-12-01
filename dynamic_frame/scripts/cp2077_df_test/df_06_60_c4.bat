@@ -14,4 +14,4 @@ rem    set DF_EXTRA=--df-probe
 rem
 rem  Expected: k=3 (was 3), tick 25.000 ms, input ~40, show=120.
 rem ===========================================================================
-call "%~dp0df__run.bat" "06_60_c4" 60 "--mode 4x --interp 3 --interp-start 2 --unlock-mfg --mfg-model=keep2x --df-presenter --run-sec 120"
+call "%~dp0df__run.bat" "06_60_c4" 60 "--mode 4x --interp 3 --interp-start 2 --unlock-mfg --mfg-model=keep2x --df-presenter --df-pace=fixed --run-sec 120"

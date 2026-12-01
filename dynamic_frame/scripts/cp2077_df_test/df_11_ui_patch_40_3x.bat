@@ -10,4 +10,4 @@ rem  path (P2_ui_patch); P2_ui_unblend stays 0 because stream 3 is off in the in
 rem
 rem  Expect in windows.jsonl: P2_ui_patch_ms ~ 0.5-2 ms, P_total_ms up by that much.
 rem ===========================================================================
-call "%~dp0df__run.bat" "11_40_3x_ui" 40 "--mode 3x --interp 2 --unlock-mfg --mfg-model=keep2x --df-presenter --ui-unblend --run-sec 90"
+call "%~dp0df__run.bat" "11_40_3x_ui" 40 "--mode 3x --interp 2 --unlock-mfg --mfg-model=keep2x --df-presenter --df-pace=fixed --ui-unblend --run-sec 90"

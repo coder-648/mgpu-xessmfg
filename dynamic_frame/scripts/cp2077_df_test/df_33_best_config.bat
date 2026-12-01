@@ -33,4 +33,4 @@ rem
 rem  This is the group to keep in the rotation: it is the baseline for whatever we
 rem  change next (the df_control_tick replacement).
 rem ===========================================================================
-call "%~dp0df__run.bat" "33_best_config" 50 "--mode 4x --interp 3 --interp-start 2 --unlock-mfg --mfg-model=keep2x --up-target render --df-queue 1 --df-presenter --df-probe --df-probe-period-ms 30000 --run-sec 120 --metrics-frames"
+call "%~dp0df__run.bat" "33_best_config" 50 "--mode 4x --interp 3 --interp-start 2 --unlock-mfg --mfg-model=keep2x --up-target render --df-queue 1 --df-presenter --df-pace=fixed --df-probe --df-probe-period-ms 30000 --run-sec 120 --metrics-frames"

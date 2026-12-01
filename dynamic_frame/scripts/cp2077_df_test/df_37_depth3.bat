@@ -23,4 +23,4 @@ rem    alt/1k      <= 50  (must not rise)
 rem    df_bp_timeout       must stay flat (a rising timeout means we starve the presenter)
 rem  If hold3 drops, the tighter queue is costing cadence and the depth needs to be 3.
 rem ===========================================================================
-call "%~dp0df__run.bat" "37_depth3" 50 "--mode 4x --interp 3 --interp-start 2 --unlock-mfg --mfg-model=keep2x --up-target render --df-queue 1 --df-kernel-depth 3 --df-presenter --df-probe --df-probe-period-ms 30000 --run-sec 120 --metrics-frames"
+call "%~dp0df__run.bat" "37_depth3" 50 "--mode 4x --interp 3 --interp-start 2 --unlock-mfg --mfg-model=keep2x --up-target render --df-queue 1 --df-kernel-depth 3 --df-presenter --df-pace=fixed --df-probe --df-probe-period-ms 30000 --run-sec 120 --metrics-frames"

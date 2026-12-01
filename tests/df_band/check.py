@@ -7,8 +7,8 @@
 这里把它固化成断言。
 
 两条规则（`160_main.inc` 里 v3.4/A7 那段）：
-    上调  k·f < 0.97R
-    下调  (k-1)·f ≥ 0.98R
+    上调  k·f < 0.90R   (R26: 8-10% 带宽，见 PLAN_R16 §9)
+    下调  (k-1)·f ≥ 0.93R
     之间  保持（这就是死区）
 
 单调性检查：任意固定的 f，从任意起点出发反复应用这条规则，必须收敛到一个固定点，
@@ -40,9 +40,9 @@ def band(k, f, R, kmax=4):
     kb = k if k >= 2 else 2
     if kb > kmax:
         kb = kmax
-    if kb * f < R * 0.97:
+    if kb * f < R * 0.90:
         return min(kb + 1, kmax)
-    if kb > 2 and (kb - 1) * f >= R * 0.98:
+    if kb > 2 and (kb - 1) * f >= R * 0.93:
         return kb - 1
     return kb
 
@@ -59,10 +59,15 @@ def settle(f, start, R=120.0, kmax=4):
 
 print("== A. 源码里真的有这两条不等式（防止文档/代码脱节） ==")
 src = open(SRC, encoding="utf-8", errors="ignore").read()
-check("c_hz * 0.97" in src, "上调条件 `k*f < c_hz*0.92` 在源码里")
-check("c_hz * 0.98" in src, "下调条件 `(k-1)*f >= c_hz*0.995` 在源码里")
+# v0.1.19：不等式搬到了 040 的纯函数 df_band_pick()，所以两条来源一起看。
+SRC_DEC = os.path.join(ROOT, "dynamic_frame", "modules", "040_cadence.inc")
+src_all = src + open(SRC_DEC, encoding="utf-8", errors="ignore").read()
+check("c_hz * 0.90" in src_all, "上调条件 `k*f < c_hz*0.90` 在源码里（R26）")
+check("c_hz * 0.93" in src_all, "下调条件 `(k-1)*f >= c_hz*0.93` 在源码里（R26）")
 check(re.search(r"UINT kb = \(cur >= 2\) \? cur : 2;", src) is not None,
       "死区从当前档出发（cur<2 时按 2 算）")
+check("int df_band_pick(" in src_all and "df_band_pick(kb, f_cap, f_cap, c_hz)" in src,
+      "决策点调用纯函数（点估计 = 两端相同）")
 
 print("== B. 第六轮 R3 的现场：限帧 40 fps 必须钉在 k=3 ==")
 for f in (40.02, 39.84, 40.0, 39.5, 40.5):
@@ -70,12 +75,12 @@ for f in (40.02, 39.84, 40.0, 39.5, 40.5):
           "f=%.2f -> k=3（从 3 与从 4 出发都收敛到 3）" % f)
 
 print("== C. 正常档位仍然跟着闭式解走 ==")
-for f, want in ((58.0, 3), (50.0, 3), (45.0, 3), (35.0, 4), (30.0, 4), (25.0, 4), (60.0, 2)):
+for f, want in ((58.0, 2), (50.0, 3), (45.0, 3), (35.0, 4), (30.0, 4), (25.0, 4), (60.0, 2)):
     got = settle(f, 2)
     check(got == want, "f=%.0f -> k=%d（期望 %d）" % (f, got, want))
 
 print("== D. 固定点与起点无关（= 不来回振） ==")
-for f in (25, 30, 35, 39.9, 40.0, 40.1, 45, 50, 58, 60, 62):
+for f in (25, 30, 35, 39.9, 40.0, 40.1, 45, 50, 56, 60, 62):
     got = {settle(f, s) for s in (2, 3, 4)}
     check(len(got) == 1, "f=%5.1f 从 2/3/4 出发都收敛到 k=%d" % (f, got.pop()))
 

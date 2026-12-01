@@ -24,4 +24,4 @@ rem
 rem  Both groups must use the same duration and the same limiter, otherwise the
 rem  leaked amounts are not comparable.
 rem ===========================================================================
-call "%~dp0df__run.bat" "20_leak_base" 30 "--mode 4x --interp 3 --interp-start 2 --unlock-mfg --mfg-model=keep2x --df-presenter --run-sec 120"
+call "%~dp0df__run.bat" "20_leak_base" 30 "--mode 4x --interp 3 --interp-start 2 --unlock-mfg --mfg-model=keep2x --df-presenter --df-pace=fixed --run-sec 120"

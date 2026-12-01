@@ -13,4 +13,4 @@ rem    df_bp_timeout stays 0 (or very low) once the game settles
 rem    the producer log publish interval drifts from ~20 ms toward ~25 ms
 rem  A high df_bp_timeout means the consumer is not presenting that fast.
 rem ===========================================================================
-call "%~dp0df__run.bat" "02_50_3x" 50 "--mode 3x --interp 2 --unlock-mfg --mfg-model=keep2x --df-presenter --run-sec 120"
+call "%~dp0df__run.bat" "02_50_3x" 50 "--mode 3x --interp 2 --unlock-mfg --mfg-model=keep2x --df-presenter --df-pace=fixed --run-sec 120"

@@ -56,4 +56,4 @@ rem    1. in-game fps limiter = 50, stand where the picture moves (not a menu)
 rem    2. double-click this file; it exits by itself after 120 s
 rem    3. hand back metrics\<stamp> + logs\<label>_*.log (df_99_collect packs both)
 rem ===========================================================================
-call "%~dp0df__run.bat" "25_probe_calib" 50 "--mode 4x --interp 3 --interp-start 2 --unlock-mfg --mfg-model=keep2x --df-presenter --df-probe --df-probe-period-ms 30000 --run-sec 120"
+call "%~dp0df__run.bat" "25_probe_calib" 50 "--mode 4x --interp 3 --interp-start 2 --unlock-mfg --mfg-model=keep2x --df-presenter --df-pace=fixed --df-probe --df-probe-period-ms 30000 --run-sec 120"

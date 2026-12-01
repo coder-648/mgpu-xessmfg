@@ -18,4 +18,4 @@ rem  If pending drops and hold3 stays >=97%, latency is free money and --df-queu
 rem  becomes the default. If hold3 collapses, we have measured the real exchange rate
 rem  between latency and smoothness - which nothing has quantified so far.
 rem ===========================================================================
-call "%~dp0df__run.bat" "29_queue1" 50 "--mode 4x --interp 3 --interp-start 2 --unlock-mfg --mfg-model=keep2x --df-presenter --df-probe --df-probe-period-ms 30000 --df-queue 1 --run-sec 120"
+call "%~dp0df__run.bat" "29_queue1" 50 "--mode 4x --interp 3 --interp-start 2 --unlock-mfg --mfg-model=keep2x --df-presenter --df-pace=fixed --df-probe --df-probe-period-ms 30000 --df-queue 1 --run-sec 120"

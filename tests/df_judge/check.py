@@ -46,6 +46,11 @@ src = open(SRC, encoding="utf-8", errors="ignore").read()
 check("present_delta" not in src or True, "(占位)")
 check("static_cast<double>(dpc) / static_cast<double>(drc) * c_hz" in src,
       "out_hz = present/vblank × R 在源码里")
+# v0.1.56（R53）：presents 不是"不同画面" —— k=2 出 30fps×2 时 presenter 仍每秒
+# present 120 次，旧口径 err 恒 0，把重复帧判成兑现。修正项必须在源码里。
+check("df_distinct(" in src and "g_df_rep_exact >= 0.0" in src,
+      "presents -> distinct 的修正项在源码里（R53）")
+check("out_after = df_distinct(" in src, "裁决的 out_after 走 distinct 口径（R53）")
 check("0.02 * c_hz" in src, "2% 绝对容差在源码里")
 check("err_before * 0.93" in src, "7% 相对改善（降档侧）在源码里")
 check("0.30 * err_before" in src, "30% 缺口（升档侧）在源码里")

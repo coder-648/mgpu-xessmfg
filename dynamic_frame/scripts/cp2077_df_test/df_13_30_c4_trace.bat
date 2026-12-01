@@ -15,4 +15,4 @@ rem
 rem  Expect: M5_hold4 ~85%, hold3 ~7%, hold5p ~7%, q_meas = 0,
 rem          alt ~6-11 per window (this is normal for 30/4x, not a fault).
 rem ===========================================================================
-call "%~dp0df__run.bat" "13_30_c4_trace" 30 "--mode 4x --interp 3 --interp-start 2 --unlock-mfg --mfg-model=keep2x --df-presenter --run-sec 30 --metrics-frames"
+call "%~dp0df__run.bat" "13_30_c4_trace" 30 "--mode 4x --interp 3 --interp-start 2 --unlock-mfg --mfg-model=keep2x --df-presenter --df-pace=fixed --run-sec 30 --metrics-frames"

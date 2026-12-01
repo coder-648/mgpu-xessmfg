@@ -17,4 +17,4 @@ rem  Also watch P_throttle: if this group keeps it below 1 ms for the whole
 rem  120 s (group A jumps to 17 ms at RSS ~500 MB), the stall is driven by the
 rem  same leak.
 rem ===========================================================================
-call "%~dp0df__run.bat" "21_leak_pdh5s" 30 "--mode 4x --interp 3 --interp-start 2 --unlock-mfg --mfg-model=keep2x --df-presenter --run-sec 120 --rs-pdh-ms 5000"
+call "%~dp0df__run.bat" "21_leak_pdh5s" 30 "--mode 4x --interp 3 --interp-start 2 --unlock-mfg --mfg-model=keep2x --df-presenter --df-pace=fixed --run-sec 120 --rs-pdh-ms 5000"

@@ -10,4 +10,4 @@ rem
 rem  Expect: K_k_switches <= 3 over 180 s, and dwell >= 3 s between switches.
 rem          If you see more, that is the Q6 finding - note the scene and time.
 rem ===========================================================================
-call "%~dp0df__run.bat" "15_60_probe_heavy" 60 "--mode 4x --interp 3 --interp-start 2 --unlock-mfg --mfg-model=keep2x --df-presenter --df-probe --run-sec 180"
+call "%~dp0df__run.bat" "15_60_probe_heavy" 60 "--mode 4x --interp 3 --interp-start 2 --unlock-mfg --mfg-model=keep2x --df-presenter --df-pace=fixed --df-probe --run-sec 180"

@@ -20,4 +20,4 @@ rem    new frame) - that is the honest picture of "cannot be smooth here", not a
 rem  If instead you see k climbing past 4 or the credit pressing the game harder than
 rem  25 fps, the f_cap path is wrong.
 rem ===========================================================================
-call "%~dp0df__run.bat" "34_ceiling" 25 "--mode 4x --interp 3 --interp-start 2 --unlock-mfg --mfg-model=keep2x --df-presenter --df-probe --df-probe-period-ms 15000 --run-sec 120"
+call "%~dp0df__run.bat" "34_ceiling" 25 "--mode 4x --interp 3 --interp-start 2 --unlock-mfg --mfg-model=keep2x --df-presenter --df-pace=fixed --df-probe --df-probe-period-ms 15000 --run-sec 120"

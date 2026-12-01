@@ -21,4 +21,4 @@ rem  Read this group as: "can we replace the external limiter with our credit?"
 rem  If f_est is pinned but probe_free is far above C/k, the credit is holding
 rem  back render headroom - that is the (m,k,C) optimisation target for later.
 rem ===========================================================================
-call "%~dp0df__run.bat" "18_no_limiter" "?" "--mode 4x --interp 3 --interp-start 2 --unlock-mfg --mfg-model=keep2x --df-presenter --df-probe --run-sec 180"
+call "%~dp0df__run.bat" "18_no_limiter" "?" "--mode 4x --interp 3 --interp-start 2 --unlock-mfg --mfg-model=keep2x --df-presenter --df-pace=fixed --df-probe --run-sec 180"

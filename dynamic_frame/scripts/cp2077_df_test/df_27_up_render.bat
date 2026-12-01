@@ -34,4 +34,4 @@ rem    - doubled / smeared edges that "trail"  -> the motion is halved (this gro
 rem      will tell which one does it)
 rem  Both groups must be recorded in the same session, same place, same limiter.
 rem ===========================================================================
-call "%~dp0df__run.bat" "27_up_render" 50 "--mode 4x --interp 3 --interp-start 2 --unlock-mfg --mfg-model=keep2x --up-target render --df-presenter --df-probe --df-probe-period-ms 30000 --run-sec 120"
+call "%~dp0df__run.bat" "27_up_render" 50 "--mode 4x --interp 3 --interp-start 2 --unlock-mfg --mfg-model=keep2x --up-target render --df-presenter --df-pace=fixed --df-probe --df-probe-period-ms 30000 --run-sec 120"

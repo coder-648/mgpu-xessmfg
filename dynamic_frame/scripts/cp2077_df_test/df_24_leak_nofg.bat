@@ -35,4 +35,4 @@ rem    1. in-game fps limiter = 60, play normally (do not sit in a menu)
 rem    2. double-click this file; it exits by itself after 120 s
 rem    3. hand back metrics\<stamp> (or the last line of windows.jsonl)
 rem ===========================================================================
-call "%~dp0df__run.bat" "24_leak_nofg" 60 "--mode 4x --interp 3 --df-presenter --no-fg --run-sec 120"
+call "%~dp0df__run.bat" "24_leak_nofg" 60 "--mode 4x --interp 3 --df-presenter --df-pace=fixed --no-fg --run-sec 120"

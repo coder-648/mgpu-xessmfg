@@ -10,4 +10,4 @@ rem    presented per report ~= 3 per accepted input frame
 rem  There must be NO "df: Present credit timeout" line here: at 40 fps the
 rem  consumer can keep up, so backpressure should stay idle.
 rem ===========================================================================
-call "%~dp0df__run.bat" "01_40_3x" 40 "--mode 3x --interp 2 --unlock-mfg --mfg-model=keep2x --df-presenter --run-sec 120"
+call "%~dp0df__run.bat" "01_40_3x" 40 "--mode 3x --interp 2 --unlock-mfg --mfg-model=keep2x --df-presenter --df-pace=fixed --run-sec 120"

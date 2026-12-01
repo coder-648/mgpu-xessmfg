@@ -18,4 +18,4 @@ rem  Expect in windows.jsonl: ONE window whose M4_budget_err / M9_short spike an
 rem  whose hold histogram matches neither 3.00 nor 4.00 - the analyzer lists it
 rem  under "switch windows" instead of mixing it into the steady state (Q5).
 rem ===========================================================================
-call "%~dp0df__run.bat" "14_step_40to30" 40 "--mode 4x --interp 3 --interp-start 2 --unlock-mfg --mfg-model=keep2x --df-presenter --run-sec 120 --metrics-frames"
+call "%~dp0df__run.bat" "14_step_40to30" 40 "--mode 4x --interp 3 --interp-start 2 --unlock-mfg --mfg-model=keep2x --df-presenter --df-pace=fixed --run-sec 120 --metrics-frames"

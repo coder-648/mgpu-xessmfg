@@ -19,4 +19,4 @@ rem    P_present_ms        may rise slightly (we now wait for the compositor) - 
 rem                        is expected and is the cost side of this trade
 rem  Also note whether "df sync: pub_age" changes: it is bounded by our poll rate.
 rem ===========================================================================
-call "%~dp0df__run.bat" "28_vblank_anchor" 50 "--mode 4x --interp 3 --interp-start 2 --unlock-mfg --mfg-model=keep2x --df-presenter --df-probe --df-probe-period-ms 30000 --df-vblank --run-sec 120"
+call "%~dp0df__run.bat" "28_vblank_anchor" 50 "--mode 4x --interp 3 --interp-start 2 --unlock-mfg --mfg-model=keep2x --df-presenter --df-pace=fixed --df-probe --df-probe-period-ms 30000 --df-vblank --run-sec 120"

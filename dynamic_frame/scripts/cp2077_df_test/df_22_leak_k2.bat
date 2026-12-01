@@ -19,4 +19,4 @@ rem
 rem  How to run: in-game limiter = 60, play normally, double-click, wait 120 s.
 rem  Same duration as df_20 or the rates are not comparable.
 rem ===========================================================================
-call "%~dp0df__run.bat" "22_leak_k2" 60 "--mode 4x --interp 3 --interp-start 2 --unlock-mfg --mfg-model=keep2x --df-presenter --run-sec 120 --df-quality-cap 2"
+call "%~dp0df__run.bat" "22_leak_k2" 60 "--mode 4x --interp 3 --interp-start 2 --unlock-mfg --mfg-model=keep2x --df-presenter --df-pace=fixed --run-sec 120 --df-quality-cap 2"

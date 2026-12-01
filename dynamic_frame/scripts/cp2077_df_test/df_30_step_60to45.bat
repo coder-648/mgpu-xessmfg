@@ -26,4 +26,4 @@ rem    "df C-target: ... -> k=3 (was 2)"                 within ~20 s of the cha
 rem    K_k_switches = 2 (startup k=2 + the rise), F_xn goes 2.00 -> 3.00
 rem  FAIL: probes keep firing but k stays 2, or no probe at all after the change.
 rem ===========================================================================
-call "%~dp0df__run.bat" "30_step_60to45" 60 "--mode 4x --interp 3 --interp-start 2 --unlock-mfg --mfg-model=keep2x --df-presenter --df-probe --df-probe-period-ms 15000 --df-beat-max 25 --run-sec 150"
+call "%~dp0df__run.bat" "30_step_60to45" 60 "--mode 4x --interp 3 --interp-start 2 --unlock-mfg --mfg-model=keep2x --df-presenter --df-pace=fixed --df-probe --df-probe-period-ms 15000 --df-beat-max 25 --run-sec 150"

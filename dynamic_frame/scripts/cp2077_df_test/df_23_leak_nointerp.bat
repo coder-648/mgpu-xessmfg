@@ -25,4 +25,4 @@ rem      [lock] C2.1 presenter: fixed tick 8.333 ms (1x, 1.00 vblanks)
 rem  If SetNumInterpolatedFrames(0) is rejected, this group cannot answer the
 rem  question - note the error line and stop using it.
 rem ===========================================================================
-call "%~dp0df__run.bat" "23_leak_nointerp" 30 "--mode 4x --interp 3 --interp-start 2 --unlock-mfg --mfg-model=keep2x --df-presenter --run-sec 120 --df-no-interp"
+call "%~dp0df__run.bat" "23_leak_nointerp" 30 "--mode 4x --interp 3 --interp-start 2 --unlock-mfg --mfg-model=keep2x --df-presenter --df-pace=fixed --run-sec 120 --df-no-interp"

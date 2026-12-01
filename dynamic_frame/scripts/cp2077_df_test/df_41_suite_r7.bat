@@ -36,22 +36,22 @@ if not defined DF_DRYRUN if not "%DF_RC%"=="0" (
 )
 
 rem ---- T1-T3: the depth curve, SAME PLACE, do not move -----------------------
-call :step 33_best_config      50 "--mode 4x --interp 3 --interp-start 2 --unlock-mfg --mfg-model=keep2x --up-target render --df-queue 1 --df-presenter --df-probe --df-probe-period-ms 30000 --run-sec 120 --metrics-frames" "T1 baseline - nothing extra, stay in the same spot for the next two groups"
-call :step 36_depth2           50 "--mode 4x --interp 3 --interp-start 2 --unlock-mfg --mfg-model=keep2x --up-target render --df-queue 1 --df-kernel-depth 2 --df-presenter --df-probe --df-probe-period-ms 30000 --run-sec 120 --metrics-frames" "T2 depth 2 - SAME PLACE as T1, do not move"
-call :step 37_depth3           50 "--mode 4x --interp 3 --interp-start 2 --unlock-mfg --mfg-model=keep2x --up-target render --df-queue 1 --df-kernel-depth 3 --df-presenter --df-probe --df-probe-period-ms 30000 --run-sec 120 --metrics-frames" "T3 depth 3 - SAME PLACE again"
+call :step 33_best_config      50 "--mode 4x --interp 3 --interp-start 2 --unlock-mfg --mfg-model=keep2x --up-target render --df-queue 1 --df-presenter --df-pace=fixed --df-probe --df-probe-period-ms 30000 --run-sec 120 --metrics-frames" "T1 baseline - nothing extra, stay in the same spot for the next two groups"
+call :step 36_depth2           50 "--mode 4x --interp 3 --interp-start 2 --unlock-mfg --mfg-model=keep2x --up-target render --df-queue 1 --df-kernel-depth 2 --df-presenter --df-pace=fixed --df-probe --df-probe-period-ms 30000 --run-sec 120 --metrics-frames" "T2 depth 2 - SAME PLACE as T1, do not move"
+call :step 37_depth3           50 "--mode 4x --interp 3 --interp-start 2 --unlock-mfg --mfg-model=keep2x --up-target render --df-queue 1 --df-kernel-depth 3 --df-presenter --df-pace=fixed --df-probe --df-probe-period-ms 30000 --run-sec 120 --metrics-frames" "T3 depth 3 - SAME PLACE again"
 
 rem ---- T6: the honest ceiling, 25 fps ---------------------------------------
-call :step 34_ceiling          25 "--mode 4x --interp 3 --interp-start 2 --unlock-mfg --mfg-model=keep2x --df-presenter --df-probe --df-probe-period-ms 15000 --run-sec 120" "T6 heavy scene - k=4, expect the ceiling line, no k_revert"
+call :step 34_ceiling          25 "--mode 4x --interp 3 --interp-start 2 --unlock-mfg --mfg-model=keep2x --df-presenter --df-pace=fixed --df-probe --df-probe-period-ms 15000 --run-sec 120" "T6 heavy scene - k=4, expect the ceiling line, no k_revert"
 
 rem ---- T4: the 1x path ------------------------------------------------------
-call :step 35_1x_test          90 "--mode 4x --interp 3 --interp-start 2 --unlock-mfg --mfg-model=keep2x --df-presenter --df-probe --df-probe-period-ms 30000 --df-force-1x --run-sec 60" "T4 1x - the picture will stutter, that is expected; check fg_off stays 1"
+call :step 35_1x_test          90 "--mode 4x --interp 3 --interp-start 2 --unlock-mfg --mfg-model=keep2x --df-presenter --df-pace=fixed --df-probe --df-probe-period-ms 30000 --df-force-1x --run-sec 60" "T4 1x - the picture will stutter, that is expected; check fg_off stays 1"
 
 rem ---- T7: two legitimate steps ---------------------------------------------
-call :step 38_judge            60 "--mode 4x --interp 3 --interp-start 2 --unlock-mfg --mfg-model=keep2x --df-presenter --df-probe --df-probe-period-ms 8000 --run-sec 200 --metrics-frames" "T7 - at ~60 s change the limiter to 30, at ~130 s change it back to 60"
+call :step 38_judge            60 "--mode 4x --interp 3 --interp-start 2 --unlock-mfg --mfg-model=keep2x --df-presenter --df-pace=fixed --df-probe --df-probe-period-ms 8000 --run-sec 200 --metrics-frames" "T7 - at ~60 s change the limiter to 30, at ~130 s change it back to 60"
 
 rem ---- B1/B2: the dead zone, both sides -------------------------------------
-call :step 39_step_60to40      60 "--mode 4x --interp 3 --interp-start 2 --unlock-mfg --mfg-model=keep2x --df-presenter --df-probe --df-probe-period-ms 15000 --run-sec 150" "B1 - at ~60 s change the limiter to 40; k must STAY 3 (log: k=3 closed=4)"
-call :step 40_step_60to35      60 "--mode 4x --interp 3 --interp-start 2 --unlock-mfg --mfg-model=keep2x --df-presenter --df-probe --df-probe-period-ms 15000 --run-sec 150" "B2 - at ~60 s change the limiter to 35; k must go to 4 and stay"
+call :step 39_step_60to40      60 "--mode 4x --interp 3 --interp-start 2 --unlock-mfg --mfg-model=keep2x --df-presenter --df-pace=fixed --df-probe --df-probe-period-ms 15000 --run-sec 150" "B1 - at ~60 s change the limiter to 40; k must STAY 3 (log: k=3 closed=4)"
+call :step 40_step_60to35      60 "--mode 4x --interp 3 --interp-start 2 --unlock-mfg --mfg-model=keep2x --df-presenter --df-pace=fixed --df-probe --df-probe-period-ms 15000 --run-sec 150" "B2 - at ~60 s change the limiter to 35; k must go to 4 and stay"
 
 echo.
 echo ============================================================
