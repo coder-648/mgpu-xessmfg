@@ -137,6 +137,7 @@
 | 文档 | 内容 |
 |---|---|
 | [`../dynamic_frame/README.md`](../dynamic_frame/README.md) | **独立工作空间**：v1 范围、规则、目录 |
+| [`../dynamic_frame/docs/NEXT_SESSION_2026-11-29.md`](../dynamic_frame/docs/NEXT_SESSION_2026-11-29.md) | **下一段对话从这里开始**：0.1.17 部署状态、四个关键数字、按优先级的三步（画质 L2 两处缺陷 → `I_game` 下行 → 切档时序）与精确代码位置、阅读顺序、提交建议 |
 | [`../dynamic_frame/docs/HANDOFF_2026-11-28.md`](../dynamic_frame/docs/HANDOFF_2026-11-28.md) | **当前交接（最新）**：量化数据总表、9 个开放问题、实验清单、新对话开场 prompt |
 | [`../dynamic_frame/docs/DATA_REREAD_2026-11-28.md`](../dynamic_frame/docs/DATA_REREAD_2026-11-28.md) | **已有数据的再分析**：`T` 只能从 `win_s/批次数` 反推、Q4 结案（coast 是结构性欠账）、30 档 ±1vb 是相位滑动、M19 判据已改为比 hold 分布 |
 | [`../dynamic_frame/docs/RUN_PLAN_2026-11-28.md`](../dynamic_frame/docs/RUN_PLAN_2026-11-28.md) | **第三轮跑测计划**：7 组 / 约 25 min、每组判据、无效数据判据、`df_12`–`df_17` 用途 |
@@ -146,7 +147,24 @@
 | [`../dynamic_frame/docs/DESIGN_CLEAN_SLATE_2026-11-28.md`](../dynamic_frame/docs/DESIGN_CLEAN_SLATE_2026-11-28.md) | **决策层清装设计**：旧包袱逐条处置（probe/中位数分支/常数余量可删）、`(C,k,T_tick)` 格点整数规划、真机验算（`df_13` 那段应降到 96 Hz） |
 | [`../dynamic_frame/docs/IMPLEMENTATION_V1.md`](../dynamic_frame/docs/IMPLEMENTATION_V1.md) | **v1 落地文档**：独立构建/协议、producer Present 回压、consumer 控制器/presenter、算法审计、文件级改动、测试与验收 |
 | [`../dynamic_frame/docs/HANDOFF_2026-11-27.md`](../dynamic_frame/docs/HANDOFF_2026-11-27.md) | 上一版交接（C0–C4 落地过程） |
+| [`../dynamic_frame/docs/RUN_PLAN_ROUND9_2026-11-28.md`](../dynamic_frame/docs/RUN_PLAN_ROUND9_2026-11-28.md) | **第九轮：波动帧率（F1/F2，脚本已建未跑）**：探针周期 8 s 是唯一变量，判据表（换档 ≤0.2/s、slip ≤3/s、探针 max/min >1.3）、死区 58.2/58.8 只有 0.6 fps 滞回的算术、两个预期失败模式与处置 |
+| [`../dynamic_frame/docs/RUN_PLAN_ROUND10_2026-11-28.md`](../dynamic_frame/docs/RUN_PLAN_ROUND10_2026-11-28.md) | **第十轮：完整验收（18 项，每项一个独立脚本，约 50 分钟）**：R 回归 / D 默认值与延迟预算 / B beat-first / F 波动 / Q 画质阶梯 / E 长跑·vblank·1x 两侧；三场地、判据总表、`df_54_suite_r10.bat` 一键与分段开关 |
+| [`../dynamic_frame/docs/ROUND10_RESULTS_2026-11-29.md`](../dynamic_frame/docs/ROUND10_RESULTS_2026-11-29.md) | **第十轮结果（18 组）**：深度曲线 40/64/120 ms；画质 L2 因运动直方图被清零而不可达（含代码行号与修法）；beat 在 55 上被探针噪声推着翻 9 次；kd=1 反而 +35 ms；vblank 花 49 ms 无收益；每次探针 ≈6.5 次 alt |
+| [`../dynamic_frame/docs/SANDBOX_SIM_2026-11-29.md`](../dynamic_frame/docs/SANDBOX_SIM_2026-11-29.md) | **动态场景归因 + 沙盒**：内容率量化（设计）、探针 2.86 Hz 量化 vs 0.6 Hz 死区（实现）、8 s 采样错过峰值（实现）、beat 无迟滞；`tests/df_sandbox` 16 条断言 / 8 场景 / perfect-vs-real 测量对照 |
+| [`../dynamic_frame/docs/DATA_RATE_2026-11-29.md`](../dynamic_frame/docs/DATA_RATE_2026-11-29.md) | **采集率 vs 决策率**：`f_cap` 是 1 点/8 s（占空比 4.4%）而 `pending`/`waitShare` 是每帧；真正瓶颈是分辨率（2.86 Hz 探针 vs 0.60 Hz 死区、1 ms 输入戳）；沙盒实测换估计器后 beat56 13→0 次、内容 49.3→56.0；给出逐帧自由速率重建 `1/(Δt−wait)` 与 CUSUM |
+| [`../dynamic_frame/docs/RUN_PLAN_ROUND11_2026-11-29.md`](../dynamic_frame/docs/RUN_PLAN_ROUND11_2026-11-29.md) | **第十一轮：估计器验收（9 组 / 27 分钟 / `df_62_suite_r11.bat`）**：四对只差估计器的 A/B + kd=0 门控；判据是 `K_f_cap_src=4` 占比、`K_f_free_frame_hz`、探针相邻差；含"pframe 过冲就关掉它"的回退分支 |
+| [`../dynamic_frame/docs/ROUND11_RESULTS_2026-11-29.md`](../dynamic_frame/docs/ROUND11_RESULTS_2026-11-29.md) | **第十一轮结果**：端点差分 ✅；**pframe 高估 2×**（84–100% 的 src=4 窗口 >1.2×探针），已默认关闭 + 单样本硬闸门；kd=0 门控 ✅；台阶未跑 |
+| [`../dynamic_frame/docs/DECISION_PROCESS_2026-11-29.md`](../dynamic_frame/docs/DECISION_PROCESS_2026-11-29.md) | **独立决策中控（df_brain）设计**：解决可观测/可热更/采样解耦/隔离，不解决反事实观测与 3 档执行器；单写者 + cache line 隔离 + `DfCmd` seqlock + 探针由消费者执行；影子→接管→高频三步（**当前待定**） |
+| [`../dynamic_frame/docs/RUN_PLAN_ROUND12_2026-11-29.md`](../dynamic_frame/docs/RUN_PLAN_ROUND12_2026-11-29.md) | **第十二轮：验证 pframe 修复（7 组 / `df_63_suite_r12.bat`）**：V1–V4 成对（55 与 50，期望换档 22→0 / 6→0–2）、V5 门控实验组、V6/V7 台阶；判据一条命令 `df_rate_check.py` |
+| [`../dynamic_frame/docs/ROUND12_RESULTS_2026-11-29.md`](../dynamic_frame/docs/ROUND12_RESULTS_2026-11-29.md) | **第十二轮结果：修复成立**。V1–V4 全 PASS（换档 22→0 / 6→0、hold3 93.5–98.7%、40 ms）；V5 门控触发但越界 5 窗（已修计数）；**V6/V7 证明台阶瓶颈不在估计器**：下行 19–21 s（等探针）、上行被 58.8 死区卡住 |
+| [`../dynamic_frame/docs/PER_FRAME_CONTROL_2026-11-29.md`](../dynamic_frame/docs/PER_FRAME_CONTROL_2026-11-29.md) | **每帧决策的边界**：每帧算可以、每帧改倍率不行（XeSS-FG "may be expensive"）；三层频率 + `J(k)` 成本模型；V6 数据算出"为 1.7% 节奏丢 33% 内容率"；S1（`I_game` 下行 + 门槛 0.96）→ S2 → 必要时影子中控 |
+| [`../dynamic_frame/docs/SWITCH_TRANSITION_2026-11-29.md`](../dynamic_frame/docs/SWITCH_TRANSITION_2026-11-29.md) | **切档过渡**：实测一次切档 = 2–4 窗 hold 打散、alt 1.7–2.3×；五段时序（静默→vblank 边界提交→摆动批次→锁定）+ 输入目标斜坡；不稳定时用 `E[J(k)]`（欠供权重大于重复）；先让"每次换"变便宜，再让"换得勤" |
+| [`../dynamic_frame/docs/SCENARIO_MODEL_2026-11-29.md`](../dynamic_frame/docs/SCENARIO_MODEL_2026-11-29.md) | **真实场景建模（已实现 `tests/df_sandbox/timeline.py`）**：时序链（管线深度 = pframe 2× 根因、credit、换倍率成本、相位重锚、vblank 量化）；`immediate` 第一批跨 4 个 vblank、`choreographed` 正好 3 个（`first_clean` 2→1），输出与真机同构 |
+| [`../dynamic_frame/docs/RUN_PLAN_ROUND13_2026-11-29.md`](../dynamic_frame/docs/RUN_PLAN_ROUND13_2026-11-29.md) | **第十三轮：动态场景成对量切档代价**：`df_65`（正常）/`df_66`（+dev 强制切档）同场景两遍，`df_switch.py --pair` 差分出"切档代价"，第一次与场景变化分离；`df_64` 降为可选仪器 |
+| [`../dynamic_frame/docs/DATA_PLAN_2026-11-29.md`](../dynamic_frame/docs/DATA_PLAN_2026-11-29.md) | **数据采集规划**：14 个数据面的缺口与补法（逐发布 trace、探针窗口事件、intent 实测、V4 修复）；8 个批次 P0–P7，10 分钟版 = P1+P2 |
+| [`../dynamic_frame/docs/ROUND14_RESULTS_2026-11-29.md`](../dynamic_frame/docs/ROUND14_RESULTS_2026-11-29.md) | **第十四轮结果**：切档代价 +2.88 alt/窗、约 0.5 s（模型 `degrade=14` 标定，G1/G2a 通过）；`SetNumInterpolatedFrames` 只要 2–9 µs；trace 显示 56% 帧周期在等我们；**画质 L2 两处缺陷**（夹回 k=2、无迟滞 15 次/分钟）；`df_36` hold3 99.0% |
 | [`../dynamic_frame/scripts/analyze_windows.py`](../dynamic_frame/scripts/analyze_windows.py) | **离线分析器**：`windows.jsonl` → 按 `k` 分组的 hold 分布 + `T/V` 预测对照 + 换档窗单列（Q1/Q5/Q7） |
+| [`../dynamic_frame/scripts/df_switch.py`](../dynamic_frame/scripts/df_switch.py) | **切档代价**：按 `k_switch` 切 ±1.5 s 的 alt/hold 前后差、之后 6 批的 `out_vb` 与 `first_clean`、`SetNumInterpolatedFrames` 耗时（`K_interp_call_us`）；旧版 frames 时间戳不同源会自动跳过逐批部分 |
 | [`design/DYNAMIC_FRAME_V2.md`](design/DYNAMIC_FRAME_V2.md) | 设计背景与取舍（单卡 FG 控制律、30–50 的 Pareto 点） |
 | [`design/FG_OUTPUT_METRICS.md`](design/FG_OUTPUT_METRICS.md) | **输出质量度量**：M1–M22 指标定义、可观测性边界、决策映射 |
 | [`design/SYSTEM_METRICS_INVENTORY.md`](design/SYSTEM_METRICS_INVENTORY.md) | **全系统指标清单**：E/I/C/T/P/F/X/Q 九组信号与 `run/windows/events/frames` schema |
