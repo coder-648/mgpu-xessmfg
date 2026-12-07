@@ -1,0 +1,86 @@
+@echo off
+chcp 65001 >nul
+rem ============================================================================
+rem  _v2_ab_run.bat  (internal runner for 40/41/42 - run those instead)
+rem    args: %1 = name   %2 = seconds   %3 = MGPU_V2_COLOUR_MODE (empty = auto)
+rem    requires: mgpu_consumer_v2.exe built, game ALREADY running (03b_...)
+rem    does: start v2 for N seconds -> kill -> archive logs\v2_<name>.log
+rem          -> print the last [v2] line (ps/bb/skip) so you can eyeball
+rem    the game is NOT restarted, so 40/41/42 can run back to back in one session
+rem ============================================================================
+setlocal EnableExtensions
+set "TEST=%~dp0"
+set "BIN=%TEST%bin"
+set "LOGS=%TEST%logs"
+set "GAME=E:\SteamLibrary\steamapps\common\Cyberpunk 2077\bin\x64"
+set "NAME=%~1"
+set "SEC=%~2"
+set "CMODE=%~3"
+set "KARG=%~4"
+set "INFL=%~5"
+if "%KARG%"=="" set "KARG=2"
+if "%NAME%"=="" set "NAME=auto"
+if "%SEC%"==""  set "SEC=20"
+if not exist "%LOGS%" mkdir "%LOGS%"
+if not exist "%BIN%\mgpu_consumer_v2.exe" (
+    echo [FAIL] %BIN%\mgpu_consumer_v2.exe missing - run 01_build.bat
+    pause
+    exit /b 1
+)
+set "RUNNING="
+for /f "delims=" %%a in ('tasklist /fi "imagename eq Cyberpunk2077.exe" 2^>nul ^| find /i "Cyberpunk2077.exe"') do set "RUNNING=1"
+if not defined RUNNING (
+    echo [FAIL] the game is not running.
+    echo        run 03b_run_game_credit.bat first, load a save, then come back.
+    pause
+    exit /b 1
+)
+
+set "MGPU_LOG_DIR=%LOGS%"
+set "MGPU_PACE=1"
+set "MGPU_CODEC=0"
+set "MGPU_UI_PATCH=1"
+set "MGPU_MARKER=0"
+set "MGPU_RECORD_COPY=2"
+set "MGPU_CREDIT=1"
+set "MGPU_INFLIGHT=0"
+set "MGPU_REFRESH_HZ=120"
+set "MGPU_K=%KARG%"
+if not "%INFL%"=="" set "MGPU_INFLIGHT=%INFL%"
+set "MGPU_OUT_FOLLOW_RENDER=0"
+rem §27.11 typed decode variants have no prebuilt CSO -> allow dev compile
+set "MGPU_DEV_D3DCOMPILE=1"
+rem  JSONL 指标（平滑度/延迟量化）：每次运行一份，便于跨轮次统计
+set "MGPU_V2_JSONL=%LOGS%\%NAME%_metrics.jsonl"
+if not "%CMODE%"=="" set "MGPU_V2_COLOUR_MODE=%CMODE%"
+
+echo ============================================================
+echo  v2 run: name=%NAME%  %SEC%s  colour_mode=%CMODE%  k=%MGPU_K%  inflight=%INFL%
+echo  env: TEARING=%MGPU_V2_TEARING% SYNC=%MGPU_V2_SYNC% CADENCE=%MGPU_V2_CADENCE% LATENCY=%MGPU_V2_LATENCY% NO_OSD=%MGPU_NO_OSD%
+if "%CMODE%"=="" echo  (colour mode = auto-detect)
+echo ============================================================
+del "%LOGS%\c_v2_out.log" 2>nul
+echo capturing %SEC%s ...
+start "v2_%NAME%" /min cmd /c ""%BIN%\mgpu_consumer_v2.exe" > "%LOGS%\c_v2_out.log" 2>&1"
+set /a LEFT=%SEC%
+:v2wait
+if %LEFT% LEQ 0 goto v2done
+set "STEP=10"
+if %LEFT% LSS 10 set "STEP=%LEFT%"
+powershell -NoProfile -Command "Start-Sleep -Seconds %STEP%"
+set /a LEFT=%LEFT%-STEP
+echo   ... %LEFT%s left
+goto v2wait
+:v2done
+taskkill /f /im mgpu_consumer_v2.exe >nul 2>&1
+powershell -NoProfile -Command "Start-Sleep -Seconds 1"
+if exist "%LOGS%\c_v2_out.log" copy /y "%LOGS%\c_v2_out.log" "%LOGS%\v2_%NAME%.log" >nul
+echo.
+echo ---- colour mode line ----
+findstr /c:"colour mode=" "%LOGS%\c_v2_out.log" 2>nul
+echo ---- last [v2] line (ps / bb / skip) ----
+powershell -NoProfile -Command "Get-Content '%LOGS%\c_v2_out.log' -ErrorAction SilentlyContinue | Where-Object { $_ -like '[[]v2[]] k=*' } | Select-Object -Last 2"
+echo.
+echo [saved] %LOGS%\v2_%NAME%.log
+echo next: run the next mode, then 43_v2_colour_ab.bat
+pause

@@ -1,0 +1,1 @@
+/usr/bin/c++ -O3 -DNDEBUG CMakeFiles/mgpu_consumer_tests.dir/test_consumer.cpp.o -o mgpu_consumer_tests  ../libmgpu_core.a 

@@ -1,0 +1,16 @@
+@echo off
+chcp 65001 >nul
+rem 03c_run_game_rate98.bat : launch game with producer rate-scale headroom (default 0.98)
+rem   Effect: input ~39.2fps, output ~117.6 (below 120) = light undersupply;
+rem   occasional oversupply (41fps gives output 123) disappears; VRR absorbs undersupply smoothly.
+rem   Usage: double-click to launch game (load save, DLSS FG ON), then run 94_frame_meter.
+rem   Optional arg: 03c_run_game_rate98.bat 0.90
+setlocal EnableExtensions
+pushd "%~dp0"
+set "SC=%~1"
+if "%SC%"=="" set "SC=0.98"
+set "MGPU_PACE_RATE_SCALE=%SC%"
+echo [03c] producer MGPU_PACE_RATE_SCALE=%SC%
+if not exist "03_run_game.bat" (echo [03c] 03_run_game.bat not found in %CD% & pause & popd & exit /b 1)
+call "03_run_game.bat"
+popd

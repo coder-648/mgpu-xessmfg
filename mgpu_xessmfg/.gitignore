@@ -1,0 +1,18 @@
+build/
+build-win/
+build-cl/
+*.o
+*.obj
+out/
+bin/
+*.pdb
+*.ilk
+*.exe
+*.dll
+*.cso
+*.log
+*.jsonl
+*.csv
+# 大体积厂商运行时 DLL（Intel XeSS；本地保留、不入库）
+third_party/xess/bin/libxess.dll
+third_party/xess/bin/libxess_fg.dll

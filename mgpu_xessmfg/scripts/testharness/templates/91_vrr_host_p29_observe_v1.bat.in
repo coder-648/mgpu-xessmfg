@@ -1,0 +1,49 @@
+@echo off
+rem ===========================================================================
+rem  91_vrr_host_p29_observe_v1.bat -- P29 observe 基线（sync=1 Present(1,0)，不接管）
+rem    与 90_meter 严格同 sync，只差"是否 MeterPace 接管"。用于干净 A/B。
+rem ===========================================================================
+setlocal EnableExtensions
+set "TEST=%~dp0"
+set "BIN=%TEST%bin"
+set "LOGS=%TEST%logs"
+set "LOG=%LOGS%\vrr_host_p29_observe_v1.log"
+set "K=%~1"
+if "%K%"=="" set "K=3"
+if not exist "%LOGS%" mkdir "%LOGS%"
+echo === 91 p29 observe-v1 start %DATE% %TIME% === > "%LOG%"
+if not exist "%BIN%\mgpu_vrr_host.exe" goto no_exe
+taskkill /F /IM mgpu_vrr_host.exe >nul 2>&1
+timeout /t 1 /nobreak >nul
+set "MGPU_HOST_SOURCE=game"
+set "MGPU_GAME_EXE=Cyberpunk2077.exe"
+set "MGPU_HOST_SECS=30"
+set "MGPU_HOST_FG=1"
+set "MGPU_HOST_FG_K=%K%"
+set "MGPU_HOST_FG_MV=1"
+set "MGPU_HOST_FAKE_MV=0"
+set "MGPU_HOST_FG_LOG=1"
+set "MGPU_HOST_BUFFERS=3"
+set "MGPU_HOST_TEARING_FLAG=0"
+set "MGPU_HOST_CLICK_THROUGH=0"
+set "MGPU_HOST_INPUT_FORWARD=0"
+set "MGPU_VRR_PRESENT=1"
+set "MGPU_XEFG_PACING=observe"
+set "MGPU_HOST_JSONL=%LOGS%\vrr_host_p29_observe_v1.jsonl"
+echo ============================================================
+echo  P29 OBSERVE(v1,sync=1): k=%K%  基线（不接管）
+echo ============================================================
+pushd "%BIN%"
+"%BIN%\mgpu_vrr_host.exe" >> "%LOG%" 2>&1
+set "RC=%errorlevel%"
+popd
+(echo exit=%RC%) >> "%LOG%"
+echo. & echo ---- log ---- & type "%LOG%"
+echo. & echo [saved] %LOG%
+pause
+exit /b 0
+:no_exe
+echo [FAIL] %BIN%\mgpu_vrr_host.exe missing>>"%LOG%"
+type "%LOG%"
+pause
+exit /b 1

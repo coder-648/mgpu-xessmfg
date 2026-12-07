@@ -1,0 +1,172 @@
+# ============================================================================
+#  mgpu_xessmfg / scripts / testharness / templates / credit_report.ps1
+#  P1 acceptance report (26_CONSUMER_V2 26.11 P1 / 23_TESTHARNESS 23.8)
+#   in : logs\c_credit_out.log       (v1 consumer: [rate] acq=/pub=, [stall])
+#        logs\xess_mfg_producer.log  (producer: "credit:" line once a second)
+#   out: acq/pub/ps/D, acq-pub gap, [stall] pub+>=3 count, inflight/link/stall,
+#        PASS/FAIL verdict.
+#   NOTE: ASCII only on purpose - Windows PowerShell 5.1 reads a BOM-less .ps1
+#         in the ANSI code page, so non-ASCII text breaks the parser.
+#   called by 24_credit_report.bat
+# ============================================================================
+param(
+    [string]$Logs = "$PSScriptRoot\logs",
+    [string]$ConsumerLog = "c_credit_out.log",
+    [string]$ProducerLog = "xess_mfg_producer.log"
+)
+
+function Avg($list) {
+    if ($null -eq $list -or $list.Count -eq 0) { return 0 }
+    return ($list | Measure-Object -Average).Average
+}
+
+# ---------------- consumer: [rate] acq=/pub= + [stall] ----------------
+$cPath = Join-Path $Logs $ConsumerLog
+if (-not (Test-Path $cPath)) {
+    Write-Host "[credit] missing consumer log: $cPath"
+    Write-Host "         run 23_run_credit.bat first (MGPU_CREDIT=1)"
+    exit 1
+}
+$acq = New-Object System.Collections.Generic.List[double]
+$pub = New-Object System.Collections.Generic.List[double]
+$ps  = New-Object System.Collections.Generic.List[double]
+$dms = New-Object System.Collections.Generic.List[double]
+$jmp = New-Object System.Collections.Generic.List[double]
+$fifoMode = $false
+$stallAll = 0
+$stallBig = 0
+$creditBanner = $false
+$reLayout = 0
+foreach ($line in Get-Content $cPath) {
+    if ($line -match '\[credit\] consumer publishes') { $creditBanner = $true }
+    if ($line -match '\[xm\] re-layout') { $reLayout++ }
+    if ($line -match '^\[rate\] ') {
+        if ($line -match ' D=([0-9.]+) ') { $dms.Add([double]$Matches[1]) }
+        if ($line -match ' pub=(\d+) ')   { $pub.Add([double]$Matches[1]) }
+        if ($line -match ' acq=(\d+) ')   { $acq.Add([double]$Matches[1]) }
+        if ($line -match ' ps=(\d+) ')    { $ps.Add([double]$Matches[1]) }
+        if ($line -match ' jmp=(\d+)')    { $jmp.Add([double]$Matches[1]) }
+        if ($line -match 'acq_mode=1')    { $fifoMode = $true }
+    }
+    if ($line -match '^\[stall\] .*pub\+(\d+)') {
+        $stallAll++
+        if ([int]$Matches[1] -ge 3) { $stallBig++ }
+    }
+}
+
+# ---------------- producer: "credit:" lines (only after the last "start: ") --
+$pPath = Join-Path $Logs $ProducerLog
+$pLines = 0
+$pLive1 = 0
+$pInflight = New-Object System.Collections.Generic.List[double]
+$pLink = New-Object System.Collections.Generic.List[double]
+$pWait = New-Object System.Collections.Generic.List[double]
+$pLead = New-Object System.Collections.Generic.List[double]
+$pMetaSkip = 0
+$pDead = 0
+$pStall = 0
+if (Test-Path $pPath) {
+    $all = Get-Content $pPath
+    $startIdx = 0
+    for ($i = $all.Count - 1; $i -ge 0; $i--) {
+        if ($all[$i] -match '^start: ') { $startIdx = $i; break }
+    }
+    for ($i = $startIdx; $i -lt $all.Count; $i++) {
+        $line = $all[$i]
+        if ($line -match '^credit: ') {
+            $pLines++
+            if ($line -match 'live=(\d)')         { if ($Matches[1] -eq '1') { $pLive1++ } }
+            if (($line -match 'live=1')) {
+                if ($line -match 'inflight=(\d+)')    { $pInflight.Add([double]$Matches[1]) }
+                if ($line -match 'link=(\d+)us')      { $pLink.Add([double]$Matches[1]) }
+                if ($line -match 'wait_last=(\d+)us') { $pWait.Add([double]$Matches[1]) }
+            }
+            if ($line -match ' stall=(\d+) ')     { $pStall = [double]$Matches[1] }
+            if (($line -match ' lead=(\d+)') -and ($line -match 'live=1')) { $pLead.Add([double]$Matches[1]) }
+            if ($line -match 'meta_skip=(\d+)')   { $pMetaSkip = [double]$Matches[1] }
+            if ($line -match 'dead=(\d)')        { if ($Matches[1] -eq '1') { $pDead++ } }
+        }
+    }
+}
+
+# ---------------- summary ----------------
+$n = $acq.Count
+if ($n -eq 0) {
+    Write-Host "[credit] no [rate] lines in $ConsumerLog"
+    exit 1
+}
+# steady state = drop the first 5 seconds (startup / mapping / first pairs)
+$skip = [math]::Min($n - 1, 5)
+$cnt  = $n - $skip
+$acqS = $acq.GetRange($skip, $cnt)
+$pubS = $pub.GetRange($skip, $cnt)
+$psS  = $ps.GetRange($skip, $cnt)
+
+$acqAvg = [math]::Round((Avg $acqS), 1)
+$pubAvg = [math]::Round((Avg $pubS), 1)
+$psAvg  = [math]::Round((Avg $psS), 1)
+$dAvg   = [math]::Round((Avg $dms), 2)
+$gap    = [math]::Round($pubAvg - $acqAvg, 1)
+
+# P1 invariant: lead (head - consumed) must stay inside the credit window
+$leadMax = 0
+if ($pLead.Count) { $leadMax = ($pLead | Measure-Object -Maximum).Maximum }
+$ilMax = 0
+if ($pInflight.Count) { $ilMax = ($pInflight | Measure-Object -Maximum).Maximum }
+$leadKnown = ($pLead.Count -gt 0)
+$leadOk = $leadKnown -and ($leadMax -le ($ilMax + 1))
+
+$passLive = (-not (Test-Path $pPath)) -or ($pLive1 -gt 0)
+$passStall = ($pStall -le 4) -and ($stallBig -le 2)   # loading/shader-compile spikes allowed
+
+Write-Host ""
+Write-Host "=== P1 credit report ==="
+Write-Host ("[consumer] {0}" -f $ConsumerLog)
+if ($creditBanner) { Write-Host "  credit banner           : yes" }
+else { Write-Host "  credit banner           : NO (MGPU_CREDIT not set?)" }
+Write-Host ("  seconds sampled         : {0}  (steady = last {1})" -f $n, $cnt)
+Write-Host ("  pub  /s                 : {0}" -f $pubAvg)
+Write-Host ("  acq  /s                 : {0}" -f $acqAvg)
+Write-Host ("  ps   /s (present)       : {0}" -f $psAvg)
+Write-Host ("  D    ms (real pub gap)  : {0}" -f $dAvg)
+Write-Host ("  acq - pub (FIFO gap)    : {0}   <- v1 take-newest; P2 acquire_next must kill this" -f $gap)
+Write-Host ("  skipped/s (jmp)         : {0}   (acq_mode={1})" -f [math]::Round((Avg $jmp), 1), $(if ($fifoMode) { "fifo" } else { "newest" }))
+Write-Host ("  [stall] total / pub+>=3 : {0} / {1}" -f $stallAll, $stallBig)
+Write-Host ("  re-layout events        : {0}" -f $reLayout)
+
+if (Test-Path $pPath) {
+    Write-Host ("[producer] {0} (since last start:)" -f $ProducerLog)
+    Write-Host ("  credit lines / live=1   : {0} / {1}" -f $pLines, $pLive1)
+    $il = if ($pInflight.Count) { $pInflight[$pInflight.Count - 1] } else { "-" }
+    $lk = if ($pLink.Count) { $pLink[$pLink.Count - 1] } else { "-" }
+    $wmx = if ($pWait.Count) { ($pWait | Measure-Object -Maximum).Maximum } else { "-" }
+    Write-Host ("  inflight (avg/max)      : {0} / {1}" -f ([math]::Round((Avg $pInflight), 2)), $ilMax)
+    if ($leadKnown) { Write-Host ("  lead head-consumed (max): {0}   <- window invariant" -f $leadMax) }
+    else { Write-Host "  lead head-consumed (max): n/a (producer build without lead= ; rebuild with P1)" }
+    Write-Host ("  link us  (avg/last)     : {0} / {1}" -f ([math]::Round((Avg $pLink), 0)), $lk)
+    Write-Host ("  wait_last us (avg/max)  : {0} / {1}" -f ([math]::Round((Avg $pWait), 0)), $wmx)
+    Write-Host ("  credit_stall (last)     : {0}" -f $pStall)
+    Write-Host ("  no-data frames skipped  : {0}" -f $pMetaSkip)
+    Write-Host ("  watchdog free-run secs  : {0}   (consumer silent / 3 stalls in a row)" -f $pDead)
+} else {
+    Write-Host ("[producer] {0} not found (MGPU_LOG_DIR?)" -f $ProducerLog)
+}
+
+Write-Host ""
+if (-not $passLive) {
+    Write-Host "[FAIL] producer has no 'credit: live=1' -> MGPU_CREDIT mismatch / consumer not connected"
+} elseif (-not $leadKnown) {
+    Write-Host "[WARN] producer log has no lead= field: old producer binary (rebuild) or the gate never ran -> window NOT verified"
+} elseif (-not $leadOk) {
+    Write-Host ("[FAIL] lead {0} > inflight {1}+1 -> the window is NOT enforced" -f $leadMax, $ilMax)
+} elseif (-not $passStall) {
+    Write-Host ("[FAIL] credit stalls: producer={0} consumer [stall] pub+>=3={1}" -f $pStall, $stallBig)
+} else {
+    Write-Host ("[PASS] P1 window enforced: lead<={0} (inflight<={1}), stalls ~0, producer credit live" -f $leadMax, $ilMax)
+}
+
+if ($gap -gt 1.5) {
+    Write-Host ("[WARN] FIFO gap pub-acq = {0}/s: v1 acquires the NEWEST publication (26.14-2), so the keys in between are skipped and df_presented_seq jumps over them. P1 cannot fix this - it needs P2 acquire_next() + thread B. This is NOT a credit failure." -f $gap)
+} else {
+    Write-Host "[OK] acq ~= pub on this run"
+}

@@ -1,0 +1,1 @@
+/usr/bin/c++ -O3 -DNDEBUG CMakeFiles/mgpu_telemetry_tests.dir/test_telemetry.cpp.o -o mgpu_telemetry_tests  ../libmgpu_core.a 

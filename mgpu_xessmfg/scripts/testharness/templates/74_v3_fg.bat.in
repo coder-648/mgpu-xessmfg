@@ -1,0 +1,24 @@
+@echo off
+chcp 65001 >nul
+rem ============================================================================
+rem  74_v3_fg.bat [k] -- foreground window mode (VRR premise, no input injection)
+rem
+rem  what it does (27_CONSUMER_V3 27.5.4):
+rem    * our window becomes the FOREGROUND window -> DWM direct flip / MPO / VRR
+rem    * WS_EX_TRANSPARENT stays on  -> mouse passes through to the game
+rem    * AttachThreadInput + SetFocus(game) -> keyboard stays on the game
+rem    * every 1s we re-assert foreground (the game steals it back)
+rem
+rem  HOW TO JUDGE:
+rem    present < 3ms  -> VRR ENGAGED (the whole point of this script)
+rem    present ~5-8ms -> still no VRR (DWM refuses direct flip for this window)
+rem  ALSO CHECK: the game must still react to mouse + keyboard.
+rem ============================================================================
+set "KARG=%~1"
+if "%KARG%"=="" set "KARG=3"
+set "MGPU_V3_WIN_FULL=1"
+set "MGPU_V3_SYNC=1"
+set "MGPU_V3_BUFFERS=0"
+set "MGPU_V3_OSD=0"
+set "MGPU_V3_FOREGROUND=1"
+call "%~dp0_v3_run.bat" 74_v3_fg 30 auto %KARG% 4

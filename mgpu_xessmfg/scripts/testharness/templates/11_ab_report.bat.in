@@ -1,0 +1,16 @@
+@echo off
+rem ============================================================================
+rem  11_ab_report.bat: 对比 10(grid) / 09(arrival) 两次 consumer 日志
+rem    输入: logs\c_grid_out.log / logs\c_arrival_out.log
+rem    输出: dt 的 p50/p95、>40ms 占比、Present 次数/秒、q、starve、present 耗时
+rem ============================================================================
+setlocal EnableExtensions
+set "TEST=%~dp0"
+set "LOGS=%TEST%logs"
+
+echo ============================================================
+echo  A/B pacing report
+echo ============================================================
+powershell -NoProfile -ExecutionPolicy Bypass -File "%TEST%ab_pacing.ps1" -Logs "%LOGS%"
+if errorlevel 1 echo [WARN] report failed (missing logs? run 10 then 09 first)
+pause

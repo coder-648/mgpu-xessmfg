@@ -1,0 +1,100 @@
+@echo off
+rem ===========================================================================
+rem  83_vrr_host_p1.bat -- P1: host captures the game window, presents 1:1 k=1
+rem
+rem  ASCII only on purpose: non-ASCII text inside a parenthesized if-block
+rem  breaks the batch parser - which makes the window flash and close with no
+rem  message. Keep every echo body free of ( and ) too.
+rem
+rem  Before running:
+rem    - the game is running and a save is loaded  - 03_run_game.bat
+rem    - do NOT run 04_run_consumer at the same time
+rem    - the game should be borderless/windowed, not exclusive fullscreen
+rem
+rem  Judge 28_VRR_HOST 28.11:
+rem    in ~ out_meas, present p99 < 3 ms
+rem    rpp ~ 1.00  FLIP_VRR    -> panel follows 1:1
+rem    rpp ~ 2.0   FLIP_LFC    -> below the VRR floor, panel repeats frames,
+rem                               so FG with k >= 2 is required
+rem    rpp >= 2.8  FLIP_FIXED  -> panel did not follow
+rem ===========================================================================
+setlocal EnableExtensions
+set "TEST=%~dp0"
+set "BIN=%TEST%bin"
+set "LOGS=%TEST%logs"
+set "LOG=%LOGS%\vrr_host_p1.log"
+if not exist "%LOGS%" mkdir "%LOGS%"
+echo === 83 vrr_host_p1 start %DATE% %TIME% === > "%LOG%"
+
+if not exist "%BIN%\mgpu_vrr_host.exe" goto no_exe
+if not exist "%BIN%\shaders\colour_convert.cso" echo [WARN] shaders\colour_convert.cso missing - colour pass may need MGPU_DEV_D3DCOMPILE=1>>"%LOG%"
+
+rem a stale instance locks the exe and keeps the fullscreen window
+taskkill /F /IM mgpu_vrr_host.exe >nul 2>&1
+timeout /t 1 /nobreak >nul
+
+set "RUNNING="
+for /f "delims=" %%a in ('tasklist /fi "imagename eq Cyberpunk2077.exe" 2^>nul ^| find /i "Cyberpunk2077.exe"') do set "RUNNING=1"
+if defined RUNNING goto game_ok
+echo [WARN] the game is NOT running. start it and load a save.>>"%LOG%"
+echo        host waits up to 30s for the window, then exits with code 6.>>"%LOG%"
+goto run
+:game_ok
+echo.>>"%LOG%"
+echo game=running>>"%LOG%"
+
+:run
+set "MGPU_HOST_SOURCE=game"
+set "MGPU_GAME_EXE=Cyberpunk2077.exe"
+set "MGPU_HOST_SECS=20"
+rem set to 1 when the game runs in HDR - WGC then gives FP16 and the colour
+rem bridge must write PQ
+set "MGPU_HDR=0"
+rem diagnostics: per-frame trace / D3D12 debug layer
+set "MGPU_HOST_TRACE=0"
+set "MGPU_HOST_DEBUG_LAYER=0"
+set "MGPU_HOST_LATENCY=0"
+set "MGPU_HOST_OSD=0"
+set "MGPU_VRR_MIN_HZ=48"
+set "MGPU_VRR_MAX_HZ=120"
+set "MGPU_VRR_PRESENT=auto"
+set "MGPU_HOST_BUFFERS=3"
+set "MGPU_HOST_JSONL=%LOGS%\vrr_host_p1.jsonl"
+rem NOTE: do not echo the environment from batch here. `echo ...=%VAR% >> file` is
+rem   fragile in cmd (a %VAR% glued to >> can swallow the whole line), and the host
+rem   already prints its own config: source=game / capture ready / secs. Keep the
+rem   batch free of variable-echo + redirect combinations.
+
+echo ============================================================
+echo  P1 passthrough: capture %MGPU_GAME_EXE% to present 1:1 for %MGPU_HOST_SECS%s
+echo  WATCH THE OSD: it should follow the GAME frame rate, not a fixed 120
+echo  wrong picture? rerun with MGPU_HOST_TRACE=1 or MGPU_HOST_DEBUG_LAYER=1
+echo ============================================================
+
+rem the colour bridge loads shaders\colour_convert.cso by relative path, so
+rem the working directory must be bin, same as 04_run_consumer.bat
+pushd "%BIN%"
+"%BIN%\mgpu_vrr_host.exe" >> "%LOG%" 2>&1
+set "RC=%errorlevel%"
+popd
+(echo exit=%RC%) >> "%LOG%"
+
+echo.
+echo ---- log ----
+type "%LOG%"
+echo.
+echo [saved] %LOG%
+if not "%RC%"=="0" goto bad_exit
+echo [OK] passthrough ran. judge rpp: 1.00 = 1:1 follow, 2.0 = LFC needs FG.
+goto end
+:bad_exit
+echo [FAIL] exit=%RC%  -  6 means game window not found or capture init failed
+:end
+pause
+exit /b 0
+
+:no_exe
+echo [FAIL] %BIN%\mgpu_vrr_host.exe missing - run 01_build.bat>>"%LOG%"
+type "%LOG%"
+pause
+exit /b 1

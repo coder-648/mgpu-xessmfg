@@ -1,0 +1,181 @@
+add_executable(mgpu_core_tests test_core.cpp)
+target_link_libraries(mgpu_core_tests PRIVATE mgpu_core)
+add_test(NAME mgpu_core_tests COMMAND mgpu_core_tests)
+
+add_executable(mgpu_transport_tests test_transport.cpp)
+target_link_libraries(mgpu_transport_tests PRIVATE mgpu_core)
+add_test(NAME mgpu_transport_tests COMMAND mgpu_transport_tests)
+
+add_executable(mgpu_metrics_tests test_metrics.cpp)
+target_link_libraries(mgpu_metrics_tests PRIVATE mgpu_core)
+add_test(NAME mgpu_metrics_tests COMMAND mgpu_metrics_tests)
+
+add_executable(mgpu_present_tests test_present.cpp)
+target_link_libraries(mgpu_present_tests PRIVATE mgpu_core)
+add_test(NAME mgpu_present_tests COMMAND mgpu_present_tests)
+
+add_executable(mgpu_runtime_tests test_runtime.cpp)
+target_link_libraries(mgpu_runtime_tests PRIVATE mgpu_core)
+add_test(NAME mgpu_runtime_tests COMMAND mgpu_runtime_tests)
+
+add_executable(mgpu_consumer_tests test_consumer.cpp)
+target_link_libraries(mgpu_consumer_tests PRIVATE mgpu_core)
+add_test(NAME mgpu_consumer_tests COMMAND mgpu_consumer_tests)
+
+add_executable(mgpu_integration_tests test_integration.cpp)
+target_link_libraries(mgpu_integration_tests PRIVATE mgpu_core)
+add_test(NAME mgpu_integration_tests COMMAND mgpu_integration_tests)
+
+add_executable(mgpu_proto_tests test_proto.cpp)
+target_link_libraries(mgpu_proto_tests PRIVATE mgpu_core)
+add_test(NAME mgpu_proto_tests COMMAND mgpu_proto_tests)
+
+add_executable(mgpu_producer_tests test_producer.cpp)
+target_link_libraries(mgpu_producer_tests PRIVATE mgpu_core)
+add_test(NAME mgpu_producer_tests COMMAND mgpu_producer_tests)
+
+add_executable(mgpu_consumer_pipeline_tests test_consumer_pipeline.cpp)
+target_link_libraries(mgpu_consumer_pipeline_tests PRIVATE mgpu_core)
+add_test(NAME mgpu_consumer_pipeline_tests COMMAND mgpu_consumer_pipeline_tests)
+
+add_executable(mgpu_capture_tests test_capture.cpp)
+target_link_libraries(mgpu_capture_tests PRIVATE mgpu_core)
+add_test(NAME mgpu_capture_tests COMMAND mgpu_capture_tests)
+
+add_executable(mgpu_work_sampler_tests test_work_sampler.cpp)
+target_link_libraries(mgpu_work_sampler_tests PRIVATE mgpu_core)
+add_test(NAME mgpu_work_sampler_tests COMMAND mgpu_work_sampler_tests)
+
+add_executable(mgpu_cap_loop_tests test_cap_loop.cpp)
+target_link_libraries(mgpu_cap_loop_tests PRIVATE mgpu_core)
+add_test(NAME mgpu_cap_loop_tests COMMAND mgpu_cap_loop_tests)
+
+add_executable(mgpu_metrics_writer_tests test_metrics_writer.cpp)
+target_link_libraries(mgpu_metrics_writer_tests PRIVATE mgpu_core)
+add_test(NAME mgpu_metrics_writer_tests COMMAND mgpu_metrics_writer_tests)
+
+add_executable(mgpu_presenter_tests test_presenter.cpp)
+target_link_libraries(mgpu_presenter_tests PRIVATE mgpu_core)
+add_test(NAME mgpu_presenter_tests COMMAND mgpu_presenter_tests)
+
+add_executable(mgpu_consumer_runtime_tests test_consumer_runtime.cpp)
+target_link_libraries(mgpu_consumer_runtime_tests PRIVATE mgpu_core)
+add_test(NAME mgpu_consumer_runtime_tests COMMAND mgpu_consumer_runtime_tests)
+
+add_executable(mgpu_producer_runtime_tests test_producer_runtime.cpp)
+target_link_libraries(mgpu_producer_runtime_tests PRIVATE mgpu_core)
+add_test(NAME mgpu_producer_runtime_tests COMMAND mgpu_producer_runtime_tests)
+
+add_executable(mgpu_camera_build_tests test_camera_build.cpp)
+target_link_libraries(mgpu_camera_build_tests PRIVATE mgpu_core)
+add_test(NAME mgpu_camera_build_tests COMMAND mgpu_camera_build_tests)
+
+add_executable(mgpu_xefg_constants_tests test_xefg_constants.cpp)
+target_link_libraries(mgpu_xefg_constants_tests PRIVATE mgpu_core)
+add_test(NAME mgpu_xefg_constants_tests COMMAND mgpu_xefg_constants_tests)
+
+add_executable(mgpu_telemetry_tests test_telemetry.cpp)
+target_link_libraries(mgpu_telemetry_tests PRIVATE mgpu_core)
+add_test(NAME mgpu_telemetry_tests COMMAND mgpu_telemetry_tests)
+
+add_executable(mgpu_xm_protocol_tests test_xm_protocol.cpp)
+target_link_libraries(mgpu_xm_protocol_tests PRIVATE mgpu_core)
+add_test(NAME mgpu_xm_protocol_tests COMMAND mgpu_xm_protocol_tests)
+
+add_executable(mgpu_fg_reference_tests test_fg_reference.cpp)
+target_include_directories(mgpu_fg_reference_tests PRIVATE ${CMAKE_SOURCE_DIR}/include)
+add_test(NAME mgpu_fg_reference_tests COMMAND mgpu_fg_reference_tests)
+
+add_executable(mgpu_stream_plan_tests test_stream_plan.cpp)
+target_include_directories(mgpu_stream_plan_tests PRIVATE ${CMAKE_SOURCE_DIR}/include)
+add_test(NAME mgpu_stream_plan_tests COMMAND mgpu_stream_plan_tests)
+
+# P1：ABI 契约（third_party/mgpu_contract）+ xm v1 协议 + DfSync flavor 规则
+add_executable(mgpu_fg_contract_tests test_fg_contract.cpp)
+target_link_libraries(mgpu_fg_contract_tests PRIVATE mgpu_core)
+add_test(NAME mgpu_fg_contract_tests COMMAND mgpu_fg_contract_tests)
+
+# P1-7：会话/ACK 水位/槽回收 + env 值解析 + acc_p50/p90
+add_executable(mgpu_xm_session_tests test_xm_session.cpp)
+target_link_libraries(mgpu_xm_session_tests PRIVATE mgpu_core)
+add_test(NAME mgpu_xm_session_tests COMMAND mgpu_xm_session_tests)
+
+# P2：16 槽布局 / marker 量程 / 相机填充 / 三时间戳（纯逻辑）
+add_executable(mgpu_p2_pure_tests test_p2_pure.cpp)
+target_link_libraries(mgpu_p2_pure_tests PRIVATE mgpu_core)
+add_test(NAME mgpu_p2_pure_tests COMMAND mgpu_p2_pure_tests)
+
+# P3：marker 4x4 多数票/修复
+add_executable(mgpu_p3_pure_tests test_p3_pure.cpp)
+target_link_libraries(mgpu_p3_pure_tests PRIVATE mgpu_core)
+add_test(NAME mgpu_p3_pure_tests COMMAND mgpu_p3_pure_tests)
+
+# P4：MeasureWindow + ConsumerControl（shift_gen/pace 发布）
+add_executable(mgpu_p4_pure_tests test_p4_pure.cpp)
+target_link_libraries(mgpu_p4_pure_tests PRIVATE mgpu_core)
+add_test(NAME mgpu_p4_pure_tests COMMAND mgpu_p4_pure_tests)
+
+# P5：OutputStats + Telemetry schema/事件导出
+add_executable(mgpu_p5_pure_tests test_p5_pure.cpp)
+target_link_libraries(mgpu_p5_pure_tests PRIVATE mgpu_core)
+add_test(NAME mgpu_p5_pure_tests COMMAND mgpu_p5_pure_tests)
+
+# P6：ini_map / deploy_plan / launch_plan
+add_executable(mgpu_p6_pure_tests test_p6_pure.cpp)
+target_link_libraries(mgpu_p6_pure_tests PRIVATE mgpu_core)
+add_test(NAME mgpu_p6_pure_tests COMMAND mgpu_p6_pure_tests)
+
+# P7：输入 quirks（默认 log、未知 exe 不修正）
+add_executable(mgpu_p7_pure_tests test_p7_pure.cpp)
+target_link_libraries(mgpu_p7_pure_tests PRIVATE mgpu_core)
+add_test(NAME mgpu_p7_pure_tests COMMAND mgpu_p7_pure_tests)
+
+# P8/块 24：叠加窗口 / OSD / 输入穿透纯策略（样式/relay/维护/锚点/重画节流）
+add_executable(mgpu_overlay_input_tests test_overlay_input.cpp)
+target_link_libraries(mgpu_overlay_input_tests PRIVATE mgpu_core)
+add_test(NAME mgpu_overlay_input_tests COMMAND mgpu_overlay_input_tests)
+
+# 块 26（P2）：prepared ring + acquire_next 取帧策略（纯逻辑）
+add_executable(mgpu_p2_infra_tests test_p2_infra.cpp)
+target_link_libraries(mgpu_p2_infra_tests PRIVATE mgpu_core)
+add_test(NAME mgpu_p2_infra_tests COMMAND mgpu_p2_infra_tests)
+
+# 块 26（P1）：producer credit 闸门（in_flight_max / 基线锚定 / 超时 stall）
+add_executable(mgpu_credit_gate_tests test_credit_gate.cpp)
+target_link_libraries(mgpu_credit_gate_tests PRIVATE mgpu_core)
+add_test(NAME mgpu_credit_gate_tests COMMAND mgpu_credit_gate_tests)
+
+# 块 25：批调度（gate / frameRenderTime / starve）—— VRR + 波动输入的执行规范
+add_executable(mgpu_batch_scheduler_tests test_batch_scheduler.cpp)
+target_link_libraries(mgpu_batch_scheduler_tests PRIVATE mgpu_core)
+add_test(NAME mgpu_batch_scheduler_tests COMMAND mgpu_batch_scheduler_tests)
+
+# 块 28（P0）：VRR 宿主的纯逻辑 —— 判定状态机 / 呈现模式 / VRR 带 / D 慢跟随
+add_executable(mgpu_vrr_host_tests test_vrr_host.cpp)
+target_link_libraries(mgpu_vrr_host_tests PRIVATE mgpu_core)
+add_test(NAME mgpu_vrr_host_tests COMMAND mgpu_vrr_host_tests)
+
+# 块 29（P12）：双卡安全治理器（takeover 的过载/停滞暂停 + 迟滞恢复，纯逻辑）
+add_executable(mgpu_pacing_governor_tests test_pacing_governor.cpp)
+target_link_libraries(mgpu_pacing_governor_tests PRIVATE mgpu_core)
+add_test(NAME mgpu_pacing_governor_tests COMMAND mgpu_pacing_governor_tests)
+
+# 块 33：会话/角色/动作表（生产者自治 vs 消费者连接运行、租约判活、动作表，纯逻辑）
+add_executable(mgpu_session_tests test_session.cpp)
+target_link_libraries(mgpu_session_tests PRIVATE mgpu_core)
+add_test(NAME mgpu_session_tests COMMAND mgpu_session_tests)
+
+# 块 33 §7：多 worker 会话成员表（TaskType 覆盖 / healthy / 成员增删 / 动作表，纯逻辑）
+add_executable(mgpu_session_registry_tests test_session_registry.cpp)
+target_link_libraries(mgpu_session_registry_tests PRIVATE mgpu_core)
+add_test(NAME mgpu_session_registry_tests COMMAND mgpu_session_registry_tests)
+
+# 块 33 统一端到端：生产者+消费者+registry 同一 DfSync 全生命周期（连接/掉线/重连/断连）
+add_executable(mgpu_session_e2e_tests test_session_e2e.cpp)
+target_link_libraries(mgpu_session_e2e_tests PRIVATE mgpu_core)
+add_test(NAME mgpu_session_e2e_tests COMMAND mgpu_session_e2e_tests)
+
+# 块 33：参数化升 k 规划器（预限帧）+ 生产端 limiter 用 df_lim_k
+add_executable(mgpu_k_planner_tests test_k_planner.cpp)
+target_link_libraries(mgpu_k_planner_tests PRIVATE mgpu_core)
+add_test(NAME mgpu_k_planner_tests COMMAND mgpu_k_planner_tests)

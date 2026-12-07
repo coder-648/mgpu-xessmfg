@@ -1,0 +1,78 @@
+@echo off
+rem ===========================================================================
+rem  86_vrr_host_auto.bat -- three-state machine (1X -> MEASURE -> RUN) + VRR
+rem
+rem  MGPU_HOST_FG_K is NOT set -> auto: the host measures w (producer cap.work_p50)
+rem  for >=1.2s and then picks k via k_decide(w). No pace is published (VRR: the
+rem  producer must free-run so D follows it).
+rem
+rem  Needs: game running via 03_run_game.bat (producer live). No 04 consumer.
+rem
+rem  Judge:
+rem    "[host] fg: k=1 auto=1 pace_pub=0"
+rem    "[host] DfSync ok (cap.work_p50 -> w ...)"
+rem    "[host] ctl 1X -> k=1 ..." then "ctl MEASURE -> k=1" then "ctl RUN -> k=N (w=..)"
+rem    steady: out_decl = N*in, flip ~= out_decl, rpp ~ 1.00, fg=1/<frames>/1/0
+rem ===========================================================================
+setlocal EnableExtensions
+set "TEST=%~dp0"
+set "BIN=%TEST%bin"
+set "LOGS=%TEST%logs"
+set "LOG=%LOGS%\vrr_host_auto.log"
+if not exist "%LOGS%" mkdir "%LOGS%"
+echo === 86 auto start %DATE% %TIME% === > "%LOG%"
+if not exist "%BIN%\mgpu_vrr_host.exe" goto no_exe
+taskkill /F /IM mgpu_vrr_host.exe >nul 2>&1
+timeout /t 1 /nobreak >nul
+
+set "RUNNING="
+for /f "delims=" %%a in ('tasklist /fi "imagename eq Cyberpunk2077.exe" 2^>nul ^| find /i "Cyberpunk2077.exe"') do set "RUNNING=1"
+if defined RUNNING goto run
+echo [WARN] game is NOT running - start it with 03_run_game.bat first.>>"%LOG%"
+
+:run
+set "MGPU_HOST_SOURCE=game"
+set "MGPU_GAME_EXE=Cyberpunk2077.exe"
+set "MGPU_HOST_SECS=30"
+set "MGPU_HDR=0"
+set "MGPU_HOST_FG=1"
+set "MGPU_HOST_FG_MV=1"
+set "MGPU_HOST_FAKE_MV=0"
+set "MGPU_HOST_FG_LOG=1"
+set "MGPU_HOST_BUFFERS=3"
+set "MGPU_HOST_TEARING_FLAG=0"
+set "MGPU_HOST_DEBUG_LAYER=0"
+set "MGPU_HOST_TRACE=0"
+set "MGPU_HOST_OSD=0"
+set "MGPU_VRR_PRESENT=auto"
+set "MGPU_HOST_JSONL=%LOGS%\vrr_host_auto.jsonl"
+
+echo ============================================================
+echo  three-state: 1X -^> MEASURE -^> RUN(k from w) + VRR   (%MGPU_HOST_SECS%s)
+echo  watch for: ctl MEASURE ... then ctl RUN -^> k=N
+echo ============================================================
+pushd "%BIN%"
+"%BIN%\mgpu_vrr_host.exe" >> "%LOG%" 2>&1
+set "RC=%errorlevel%"
+popd
+(echo exit=%RC%) >> "%LOG%"
+
+echo.
+echo ---- log ----
+type "%LOG%"
+echo.
+echo [saved] %LOG%
+if not "%RC%"=="0" goto bad
+echo [OK] three-state ran. check the ctl / k transitions above.
+goto end
+:bad
+echo [FAIL] exit=%RC%   9 = xm producer not ready / upscale init failed
+:end
+pause
+exit /b 0
+
+:no_exe
+echo [FAIL] %BIN%\mgpu_vrr_host.exe missing - run 01_build.bat>>"%LOG%"
+type "%LOG%"
+pause
+exit /b 1

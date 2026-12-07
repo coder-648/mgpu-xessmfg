@@ -1,0 +1,21 @@
+@echo off
+chcp 65001 >nul
+rem ============================================================================
+rem  70_v3_base.bat -- v3 baseline: auto k (1X/MEASURE/FG) + VRR window
+rem
+rem  defaults (27_CONSUMER_V3 27.5):
+rem    WIN_FULL=1   window covers the whole monitor (VRR premise)
+rem    SYNC=1       Present(1,0); auto-fallback to Present(0,0) if no VRR in 2s
+rem    BUFFERS=0    -> BufferCount 2 (lock_frame default)
+rem    OSD=0        no layered OSD (it kills direct flip / MPO)
+rem    inflight=4   credit only guards overflow, not a second pacer
+rem
+rem  expect: 1X -> MEASURE(~1.2s) -> FG(k=3)
+rem          ps~37, out~111, present<7ms, drop=0, stall=0, bb!=0
+rem          [v3] swapchain=hwnd  sync=1 tearing=0 buffers=2
+rem ============================================================================
+set "MGPU_V3_WIN_FULL=1"
+set "MGPU_V3_SYNC=1"
+set "MGPU_V3_BUFFERS=0"
+set "MGPU_V3_OSD=0"
+call "%~dp0_v3_run.bat" 70_v3_base 30 auto 0 4

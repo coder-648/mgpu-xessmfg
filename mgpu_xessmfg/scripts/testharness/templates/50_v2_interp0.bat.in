@@ -1,0 +1,40 @@
+@echo off
+chcp 65001 >nul
+rem ============================================================================
+rem  50_v2_interp0.bat   (A/B: same k=3 but interp forced to 0 = no interpolation)
+rem    purpose: prove whether interpolation really reaches the screen.
+rem      run 47_v2_k3.bat  -> note the smoothness (out = ps x 3)
+rem      run 50_v2_interp0.bat -> same ps, out = ps x 1 (should look choppier)
+rem    if both look identical, interpolation is NOT reaching the screen -> report back.
+rem ============================================================================
+setlocal EnableExtensions
+set "TEST=%~dp0"
+set "BIN=%TEST%bin"
+set "LOGS=%TEST%logs"
+set "MGPU_LOG_DIR=%LOGS%"
+set "MGPU_PACE=1"
+set "MGPU_CODEC=0"
+set "MGPU_RECORD_COPY=2"
+set "MGPU_CREDIT=1"
+set "MGPU_INFLIGHT=0"
+set "MGPU_REFRESH_HZ=120"
+set "MGPU_K=3"
+set "MGPU_V2_INTERP0=1"
+echo [v2] k=3 INTERP0 run (20s) - out should be ps x 1
+del "%LOGS%\c_v2_out.log" 2>nul
+start "v2_i0" /min cmd /c ""%BIN%\mgpu_consumer_v2.exe" > "%LOGS%\c_v2_out.log" 2>&1"
+set /a LEFT=20
+:w
+if %LEFT% LEQ 0 goto d
+set "STEP=10"
+if %LEFT% LSS 10 set "STEP=%LEFT%"
+powershell -NoProfile -Command "Start-Sleep -Seconds %STEP%"
+set /a LEFT=%LEFT%-STEP
+echo   ... %LEFT%s left
+goto w
+:d
+taskkill /f /im mgpu_consumer_v2.exe >nul 2>&1
+powershell -NoProfile -Command "Start-Sleep -Seconds 1"
+copy /y "%LOGS%\c_v2_out.log" "%LOGS%\v2_50_interp0.log" >nul
+powershell -NoProfile -Command "Get-Content '%LOGS%\c_v2_out.log' | Where-Object { $_ -like '[[]v2[]] k=*' } | Select-Object -Last 3"
+pause

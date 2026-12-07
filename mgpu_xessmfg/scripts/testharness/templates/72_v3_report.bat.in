@@ -1,0 +1,35 @@
+@echo off
+chcp 65001 >nul
+rem ============================================================================
+rem  72_v3_report.bat —— v3 判读（复用 v2_report.ps1，已兼容 [v3] 前缀）
+rem    logs\v3_70_v3_base.log / v3_71_v3_fixed.log
+rem ============================================================================
+setlocal EnableExtensions
+set "TEST=%~dp0"
+set "LOGS=%TEST%logs"
+echo ============================================================
+echo  v3 report
+echo ============================================================
+for %%N in (v3_70_v3_base v3_71_v3_fixed) do (
+    if exist "%LOGS%\%%N.log" (
+        echo.
+        echo ------------------------------------------------------------
+        echo  %%N
+        echo ------------------------------------------------------------
+        powershell -NoProfile -ExecutionPolicy Bypass -File "%TEST%v2_report.ps1" -Logs "%LOGS%" -V2Log "%%N.log"
+    ) else (
+        echo [skip] %%N : not found
+    )
+)
+echo.
+echo ============================================================
+echo  cheat-sheet
+echo ============================================================
+echo   swapchain=hwnd|composition  : 自持交换链成功（VRR 的前提）
+echo   swapchain=desc              : 回退到 XeFG 代建（VRR 不可控）
+echo   present^<5ms + sync=1        : VRR 已接管
+echo   present≈8ms+ 连续 2s         : 无 VRR -> 日志有 AUTO-FALLBACK（正常回退）
+echo   bb≠0                        : 后缓冲有内容（k=4 时 v2 曾 bb=0 = 冻屏）
+echo   lead≤6 / stall=0            : credit 正常
+echo ============================================================
+pause

@@ -1,0 +1,1 @@
+/usr/bin/c++ -O3 -DNDEBUG CMakeFiles/mgpu_work_sampler_tests.dir/test_work_sampler.cpp.o -o mgpu_work_sampler_tests  ../libmgpu_core.a 

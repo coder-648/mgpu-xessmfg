@@ -1,0 +1,10 @@
+@echo off
+chcp 65001 >nul
+rem ============================================================================
+rem  41_v2_mode_passthrough   (v2 colour A/B: MGPU_V2_COLOUR_MODE=0 (no conversion))
+rem    colour mode forced to 0 = passthrough
+rem    game must already be running (03b_run_game_credit.bat). This only restarts
+rem    the consumer, so 40 -> 41 -> 42 can run back to back in one game session.
+rem    output: logs\v2_41_v2_mode_passthrough.log    then run 43_v2_colour_ab.bat
+rem ============================================================================
+call "%~dp0_v2_ab_run.bat" 41_v2_mode_passthrough 20 0

@@ -1,0 +1,9 @@
+@echo off
+chcp 65001 >nul
+rem ============================================================================
+rem  T0  60x2  NO credit  +  acquire=newest        (= current v1 reference)
+rem      purpose: regression baseline / proof that default behaviour is unchanged
+rem      expect : consumer acq ~46, pub ~61, lead grows without bound, many
+rem               [stall] pub+>=3  (this is the problem P1 addresses)
+rem ============================================================================
+call "%~dp0_scn_run.bat" t0_baseline_newest 0 0 2 60

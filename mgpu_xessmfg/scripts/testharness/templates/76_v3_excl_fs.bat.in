@@ -1,0 +1,24 @@
+@echo off
+chcp 65001 >nul
+rem ============================================================================
+rem  76_v3_excl_fs.bat [k] -- exclusive fullscreen on OUR swapchain, before fg.init
+rem
+rem  why: on AMD, FreeSync only engages when the presenting swapchain owns the
+rem  display (exclusive fullscreen) or when the window is the foreground fullscreen
+rem  window. 68 failed because we called SetFullscreenState on XeFG's PROXY chain
+rem  after init; here the chain is ours and it is already fullscreen before init.
+rem
+rem  what to look at:
+rem    [v3] SetFullscreenState(TRUE) on our swapchain hr=0x00000000 now=1
+rem    present < 3ms  -> FreeSync/VRR engaged
+rem    present ~8-27ms -> still fixed refresh
+rem  NOTE: input will all go to our window (no forwarding yet) - only judge VRR.
+rem ============================================================================
+set "KARG=%~1"
+if "%KARG%"=="" set "KARG=3"
+set "MGPU_V3_EXCL_FS=1"
+set "MGPU_V3_WIN_FULL=1"
+set "MGPU_V3_SYNC=0"
+set "MGPU_V3_TEARING=1"
+set "MGPU_V3_OSD=0"
+call "%~dp0_v3_run.bat" 76_v3_excl_fs 25 auto %KARG% 4

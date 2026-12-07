@@ -1,0 +1,59 @@
+@echo off
+chcp 65001 >nul
+rem ============================================================================
+rem  80_vrr_probe.bat -- standalone window+present VRR probe (no XeFG, no game)
+rem  output: logs\vrr_probe.log  (also echoed here)
+rem
+rem  A) windowed borderless fullscreen + Present(0, ALLOW_TEARING)
+rem  B) exclusive fullscreen        + Present(0, ALLOW_TEARING)
+rem  C) exclusive fullscreen        + Present(1, 0)  [some drivers need vsync]
+rem
+rem  judge:  vblank ~= 1000/rate -> VRR=YES   (the window layer can do VRR)
+rem          vblank == 8.33     -> VRR=NO    (fixed refresh)
+rem          vblank == 0        -> UNKNOWN   (not measurable in this mode)
+rem ============================================================================
+setlocal EnableExtensions
+set "BIN=%~dp0bin"
+set "LOGS=%~dp0logs"
+if not exist "%LOGS%" mkdir "%LOGS%"
+if not exist "%BIN%\mgpu_vrr_probe.exe" (
+    echo [FAIL] %BIN%\mgpu_vrr_probe.exe missing - run 01_build.bat
+    pause
+    exit /b 1
+)
+set "LOG=%LOGS%\vrr_probe.log"
+del "%LOG%" 2>nul
+set "MGPU_VRR_SECS=5"
+set "MGPU_VRR_RATE=60,90,111,120"
+set "MGPU_VRR_BUFFERS=3"
+
+echo ============================================================  >> "%LOG%"
+echo  A) windowed borderless + Present(0, ALLOW_TEARING)          >> "%LOG%"
+echo ============================================================  >> "%LOG%"
+set "MGPU_VRR_EXCL=0"
+set "MGPU_VRR_VSYNC=0"
+"%BIN%\mgpu_vrr_probe.exe" >> "%LOG%" 2>&1
+type "%LOG%"
+
+echo ============================================================  >> "%LOG%"
+echo  B) exclusive fullscreen + Present(0, ALLOW_TEARING)         >> "%LOG%"
+echo ============================================================  >> "%LOG%"
+set "MGPU_VRR_EXCL=1"
+set "MGPU_VRR_VSYNC=0"
+"%BIN%\mgpu_vrr_probe.exe" >> "%LOG%" 2>&1
+
+ echo ============================================================  >> "%LOG%"
+echo  C) exclusive fullscreen + Present(1, 0)                    >> "%LOG%"
+echo ============================================================  >> "%LOG%"
+set "MGPU_VRR_EXCL=1"
+set "MGPU_VRR_VSYNC=1"
+"%BIN%\mgpu_vrr_probe.exe" >> "%LOG%" 2>&1
+
+echo.
+echo ---- full log ----
+type "%LOG%"
+echo.
+echo [saved] %LOG%
+echo B) vblank ~= 1000/rate  -> the window layer CAN do VRR (then we add input forwarding)
+echo B/C all NO            -> VRR off at driver/monitor level -> go for prep slimming + 40fps
+pause

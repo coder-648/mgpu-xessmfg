@@ -1,0 +1,117 @@
+# ============================================================================
+#  mgpu_xessmfg / scripts / testharness / templates / credit_ab.ps1
+#  Scenario A/B table for the P1 test plan (23_TESTHARNESS 23.9).
+#  Reads every logs\scn_<name>.log (+ optional scn_<name>_producer.log) written
+#  by _scn_run.bat and prints one row per scenario.
+#  ASCII only (PowerShell 5.1 reads BOM-less .ps1 as ANSI).
+#  called by 33_credit_ab.bat
+# ============================================================================
+param([string]$Logs = "$PSScriptRoot\logs")
+
+function Avg($l) { if ($null -eq $l -or $l.Count -eq 0) { return 0 } else { return ($l | Measure-Object -Average).Average } }
+
+$files = Get-ChildItem (Join-Path $Logs 'scn_*.log') -ErrorAction SilentlyContinue |
+         Where-Object { $_.Name -notmatch '_err\.log$' } | Sort-Object Name
+if (-not $files) {
+    Write-Host "[ab] no logs\scn_*.log found - run 29/30/31/32 first"
+    exit 1
+}
+
+$rows = @()
+foreach ($f in $files) {
+    $name = $f.BaseName -replace '^scn_', ''
+    $acq = New-Object System.Collections.Generic.List[double]
+    $pub = New-Object System.Collections.Generic.List[double]
+    $ps  = New-Object System.Collections.Generic.List[double]
+    $d   = New-Object System.Collections.Generic.List[double]
+    $jmp = New-Object System.Collections.Generic.List[double]
+    $slow3 = 0
+    $mode = '?'
+    foreach ($line in Get-Content $f.FullName) {
+        if ($line -match '\[acq\] mode=(fifo|newest)') { $mode = $Matches[1] }
+        if ($line -match '^\[rate\] ') {
+            if ($line -match ' D=([0-9.]+) ') { $d.Add([double]$Matches[1]) }
+            if ($line -match ' pub=(\d+) ')   { $pub.Add([double]$Matches[1]) }
+            if ($line -match ' acq=(\d+) ')   { $acq.Add([double]$Matches[1]) }
+            if ($line -match ' ps=(\d+) ')    { $ps.Add([double]$Matches[1]) }
+            if ($line -match ' jmp=(\d+)')    { $jmp.Add([double]$Matches[1]) }
+        }
+        if ($line -match '^\[stall\] .*pub\+(\d+)') { if ([int]$Matches[1] -ge 3) { $slow3++ } }
+    }
+    if ($acq.Count -lt 3) { continue }
+    $skip = [math]::Min($acq.Count - 1, 5)
+    $cnt  = $acq.Count - $skip
+    $acqA = [math]::Round((Avg $acq.GetRange($skip, $cnt)), 1)
+    $pubA = [math]::Round((Avg $pub.GetRange($skip, $cnt)), 1)
+    $psA  = [math]::Round((Avg $ps.GetRange($skip, $cnt)), 1)
+    $dA   = [math]::Round((Avg $d), 2)
+    $jmpA = [math]::Round((Avg $jmp), 1)
+
+    # producer side (per-scenario archive, if present)
+    $lead = '-'; $il = '-'; $stall = '-'; $live = '-'
+    $pp = Join-Path $Logs ("scn_" + $name + "_producer.log")
+    if (Test-Path $pp) {
+        $all = Get-Content $pp
+        $st = 0
+        for ($i = $all.Count - 1; $i -ge 0; $i--) { if ($all[$i] -match '^start: ') { $st = $i; break } }
+        $leads = New-Object System.Collections.Generic.List[double]
+        $ils = New-Object System.Collections.Generic.List[double]
+        $li = 0
+        for ($i = $st; $i -lt $all.Count; $i++) {
+            $ln = $all[$i]
+            if ($ln -notmatch '^credit: ') { continue }
+            if ($ln -notmatch 'live=1') { continue }
+            $li++
+            if ($ln -match ' lead=(\d+)')     { $leads.Add([double]$Matches[1]) }
+            if ($ln -match 'inflight=(\d+)')  { $ils.Add([double]$Matches[1]) }
+            if ($ln -match ' stall=(\d+) ')   { $stall = [int]$Matches[1] }
+        }
+        if ($leads.Count) { $lead = [int](($leads | Measure-Object -Maximum).Maximum) }
+        if ($ils.Count)   { $il = [int](($ils | Measure-Object -Maximum).Maximum) }
+        $live = $li
+    }
+
+    $rows += [pscustomobject]@{
+        Scenario   = $name
+        AcqMode    = $mode
+        Pub        = $pubA
+        Acq        = $acqA
+        Ps         = $psA
+        Gap        = [math]::Round($pubA - $acqA, 1)
+        Jmp        = $jmpA
+        Dms        = $dA
+        StallBig   = $slow3
+        LeadMax    = $lead
+        Inflight   = $il
+        CreditLive = $live
+    }
+}
+
+if (-not $rows) {
+    Write-Host "[ab] no usable scenario logs (need >=3 [rate] lines each)"
+    exit 1
+}
+
+Write-Host ""
+Write-Host "=== P1 scenario A/B ==="
+$rows | Format-Table -AutoSize | Out-String -Width 200 | Write-Host
+
+foreach ($r in $rows) {
+    $verdict = ""
+    if ($r.LeadMax -is [int] -and $r.Inflight -is [int]) {
+        if ($r.LeadMax -le ($r.Inflight + 1)) { $verdict = "window OK (lead<=inflight+1)" }
+        else { $verdict = "WINDOW BROKEN (lead>inflight+1)" }
+    } elseif ($r.CreditLive -eq 0) {
+        $verdict = "credit off (expected for T0)"
+    }
+    $fifo = if ($r.AcqMode -eq 'fifo') { "fifo" } else { "newest" }
+    Write-Host ("[ab] {0}: acq={1} pub={2} gap={3} jmp={4}/s ps={5} D={6}ms stallBig={7} [{8}] {9}" -f `
+        $r.Scenario, $r.Acq, $r.Pub, $r.Gap, $r.Jmp, $r.Ps, $r.Dms, $r.StallBig, $fifo, $verdict)
+}
+
+Write-Host ""
+Write-Host "How to read it:"
+Write-Host "  T0 (credit=0)          : lead grows, gap large, many stallBig -> the v1 problem"
+Write-Host "  T1 (credit, newest)    : lead 2..4 flat, stallBig ~0, gap still 11..17/s"
+Write-Host "  T2 (credit, fifo)      : jmp ~0 and gap ~0  <-- this is the P1 proof"
+Write-Host "  T3 (credit, fifo, k=3) : ps ~40, D ~25ms, jmp ~0, window still enforced"

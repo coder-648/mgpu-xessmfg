@@ -1,0 +1,40 @@
+@echo off
+chcp 65001 >nul
+rem ============================================================================
+rem  66_v2_report_all.bat  —— 一次性判读 60~65 全部场景
+rem
+rem    对 logs\v2_60_v2_base.log ... v2_65_v2_sync_osd.log 逐个跑 v2_report.ps1，
+rem    汇总出：present 是否阻塞 / n 是否摆动 / hit / p99 / drop / jmp
+rem    先按 60 -> 61 -> 62 -> 63 -> 64 -> 65 顺序跑，再跑本脚本
+rem ============================================================================
+setlocal EnableExtensions
+set "TEST=%~dp0"
+set "LOGS=%TEST%logs"
+echo ============================================================
+echo  v2 scenario matrix report (60 ~ 65)
+echo ============================================================
+for %%N in (60_v2_base 61_v2_vrr 62_v2_osd_off 63_v2_nocad 64_v2_block_present 65_v2_sync_osd 67_v2_k4_30fps 68_v2_excl_fs) do (
+    if exist "%LOGS%\v2_%%N.log" (
+        echo.
+        echo ------------------------------------------------------------
+        echo  %%N
+        echo ------------------------------------------------------------
+        powershell -NoProfile -ExecutionPolicy Bypass -File "%TEST%v2_report.ps1" -Logs "%LOGS%" -V2Log "v2_%%N.log"
+    ) else (
+        echo [skip] %%N : logs\v2_%%N.log not found
+    )
+)
+echo.
+echo ============================================================
+echo  verdict cheat-sheet
+echo ============================================================
+echo   60 base      : present^<5ms / n=3,4 / hit^~0          -> 应该 PASS
+echo   61 vrr       : present^<3ms  -> VRR 生效; ~8ms -> 未生效
+echo   62 osd_off   : 与 60 对比，present/p99 是否变化
+echo   63 nocad     : n 恒=3, 抽帧回来（证明分数批有效）
+echo   64 block     : present 7~34ms + WARN（回归护栏，预期"失败"）
+echo   65 sync+osd  : 与 61 对比，隔离 OSD 影响
+echo   67 k4/30fps   : 固定 120Hz 精确对齐配方（不依赖 VRR），预期最平滑
+echo   68 excl_fs    : 独占全屏 + sync=1，VRR 最后一张牌
+echo ============================================================
+pause

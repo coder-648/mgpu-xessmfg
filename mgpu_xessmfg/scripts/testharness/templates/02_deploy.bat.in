@@ -1,0 +1,88 @@
+@echo off
+chcp 65001 >nul
+setlocal EnableExtensions
+set "TEST=%~dp0"
+set "BIN=%TEST%bin"
+set "GAME=E:\SteamLibrary\steamapps\common\Cyberpunk 2077\bin\x64"
+set "BAK=%TEST%backup\game"
+
+echo ============================================================
+echo  mgpu Track B - 02 deploy (reversible)
+echo  game: %GAME%
+echo ============================================================
+for %%f in (fakerFG.dll xess_mfg_producer.dll mgpu_consumer.exe) do (
+  if not exist "%BIN%\%%f" (echo [FAIL] %BIN%\%%f missing - run 01_build.bat first & pause & exit /b 1)
+)
+if not exist "%GAME%" (echo [FAIL] game dir not found & pause & exit /b 1)
+
+tasklist /fi "imagename eq Cyberpunk2077.exe" 2>nul | find /i "Cyberpunk2077.exe" >nul && (
+  echo [FAIL] Cyberpunk2077.exe is running - close the game first & pause & exit /b 1
+)
+
+if not exist "%BAK%" mkdir "%BAK%"
+set "LOG=%TEST%logs\deploy_log.txt"
+echo === deploy %DATE% %TIME% === >> "%LOG%"
+
+echo.
+echo === backup existing game files (first time only) ===
+for %%f in (dxgi.dll nvngx_dlssg.dll fakerFG.dll xess_mfg_producer.dll) do (
+  if exist "%GAME%\%%f" (
+    if not exist "%BAK%\%%f" (
+      copy /y "%GAME%\%%f" "%BAK%\%%f" >nul
+      echo [backup] %%f
+    )
+    echo -- %%f >> "%LOG%"
+    certutil -hashfile "%GAME%\%%f" SHA256 | find /v ":" >> "%LOG%"
+  )
+)
+
+echo.
+echo === place our aliases + producer + shaders ===
+copy /y "%BIN%\fakerFG.dll"           "%GAME%\dxgi.dll"             >nul || goto :fail
+copy /y "%BIN%\fakerFG.dll"           "%GAME%\nvngx_dlssg.dll"      >nul || goto :fail
+copy /y "%BIN%\fakerFG.dll"           "%GAME%\fakerFG.dll"          >nul || goto :fail
+copy /y "%BIN%\xess_mfg_producer.dll" "%GAME%\xess_mfg_producer.dll" >nul || goto :fail
+rem plan A: fakerFG needs the XeFG runtime inside the game process (libxess_fg/libxell/libxess)
+for %%x in (libxess_fg.dll libxell.dll libxess.dll) do (
+  if exist "%BIN%\%%x" (
+    if exist "%GAME%\%%x" if not exist "%BAK%\%%x" copy /y "%GAME%\%%x" "%BAK%\%%x" >nul
+    copy /y "%BIN%\%%x" "%GAME%\%%x" >nul
+  )
+)
+
+if exist "%BIN%\shaders" (
+  if not exist "%GAME%\shaders" mkdir "%GAME%\shaders"
+  copy /y "%BIN%\shaders\*.cso" "%GAME%\shaders\" >nul
+  echo [cso] copied to %GAME%\shaders
+)
+
+echo.
+echo === write ini (single source = mgpu_cli) ===
+if exist "%BIN%\mgpu_cli.exe" (
+  "%BIN%\mgpu_cli.exe" ini > "%TEST%mgpu.ini"
+  echo [ini] %TEST%mgpu.ini
+) else (
+  echo [WARN] mgpu_cli.exe missing - skip ini
+)
+
+echo.
+echo === manifest (SHA256) ===
+echo flavor=trackb/xm1 > "%TEST%manifest.txt"
+echo game=%GAME% >> "%TEST%manifest.txt"
+for %%f in (fakerFG.dll xess_mfg_producer.dll mgpu_consumer.exe) do (
+  echo -- %%f >> "%TEST%manifest.txt"
+  certutil -hashfile "%BIN%\%%f" SHA256 | find /v ":" >> "%TEST%manifest.txt"
+)
+type "%TEST%manifest.txt"
+
+echo.
+echo [OK] deployed. backups in "%BAK%"
+echo next: 03_run_game.bat  -^> load a save in game (DLSS Frame Generation = ON)
+echo       then 04_run_consumer.bat
+pause
+exit /b 0
+
+:fail
+echo [FAIL] copy failed - nothing else was changed; run 06_restore.bat to be safe
+pause
+exit /b 1

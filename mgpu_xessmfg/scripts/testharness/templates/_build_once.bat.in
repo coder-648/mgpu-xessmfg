@@ -1,0 +1,25 @@
+@echo off
+rem ============================================================================
+rem  _build_once.bat: non-interactive build (no pause) for automation/agents.
+rem  output: %TEST%logs\build.log; returns 0 on success.
+rem ============================================================================
+setlocal EnableExtensions
+set "TEST=%~dp0"
+cd /d "%TEST%"
+call "%TEST%env_setup.bat" || exit /b 1
+if not exist "%TEST%logs" mkdir "%TEST%logs"
+set "LOG=%TEST%logs\build.log"
+echo === build %DATE% %TIME% === > "%LOG%"
+
+cmake -S "%TEST%src" -B "%TEST%build" -G "Visual Studio 17 2022" -A x64 >> "%LOG%" 2>&1
+if errorlevel 1 (echo [FAIL] configure & exit /b 1)
+
+cmake --build "%TEST%build" --config Release --parallel >> "%LOG%" 2>&1
+if errorlevel 1 (echo [FAIL] build & exit /b 1)
+
+if not "%SKIP_TESTS%"=="1" (
+  ctest --test-dir "%TEST%build" -C Release --output-on-failure >> "%LOG%" 2>&1
+  if errorlevel 1 (echo [FAIL] ctest & exit /b 1)
+)
+echo [OK] build_once done
+exit /b 0

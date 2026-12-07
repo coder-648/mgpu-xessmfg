@@ -1,0 +1,1 @@
+/usr/bin/c++ -O3 -DNDEBUG CMakeFiles/mgpu_overlay_input_tests.dir/test_overlay_input.cpp.o -o mgpu_overlay_input_tests  ../libmgpu_core.a 

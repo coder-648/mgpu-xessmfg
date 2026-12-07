@@ -1,0 +1,73 @@
+@echo off
+rem ===========================================================================
+rem  89_vrr_host_p29_takeover.bat -- P29 G2: XeFG FG k>=3, 批内节奏接管 ON
+rem
+rem  MGPU_XEFG_PACING=takeover：hook present/scheduler/timestamp 三个 thunk，
+rem    把 burst 内中间生成帧交回 provider 自己的调度器安排时序（sourcePeriodNs=d_ms）。
+rem  用途：对比 88(observe) 看 ip95/ip99 是否收敛、sched>0、drain+/starve+ 不升、allow 正常。
+rem
+rem  用法：先 03_run_game.bat 起游戏进场景/开 DLSS FG；再双击本脚本。可选传 k（默认 4）。
+rem  ⚠ 需要 01_build.bat 构建的是含 xefg_pacing 的新版；否则日志会显示 enable_pacing 失败。
+rem ===========================================================================
+setlocal EnableExtensions
+set "TEST=%~dp0"
+set "BIN=%TEST%bin"
+set "LOGS=%TEST%logs"
+set "LOG=%LOGS%\vrr_host_p29_takeover.log"
+set "K=%~1"
+if "%K%"=="" set "K=3"
+if not exist "%LOGS%" mkdir "%LOGS%"
+echo === 89 p29 takeover start %DATE% %TIME% === > "%LOG%"
+if not exist "%BIN%\mgpu_vrr_host.exe" goto no_exe
+taskkill /F /IM mgpu_vrr_host.exe >nul 2>&1
+timeout /t 1 /nobreak >nul
+
+set "RUNNING="
+for /f "delims=" %%a in ('tasklist /fi "imagename eq Cyberpunk2077.exe" 2^>nul ^| find /i "Cyberpunk2077.exe"') do set "RUNNING=1"
+if not defined RUNNING echo [WARN] game not running - start 03_run_game.bat first.>>"%LOG%"
+
+set "MGPU_HOST_SOURCE=game"
+set "MGPU_GAME_EXE=Cyberpunk2077.exe"
+set "MGPU_HOST_SECS=30"
+set "MGPU_HDR=0"
+set "MGPU_HOST_FG=1"
+set "MGPU_HOST_FG_K=%K%"
+set "MGPU_HOST_FG_MV=1"
+set "MGPU_HOST_FAKE_MV=0"
+set "MGPU_HOST_FG_LOG=1"
+set "MGPU_HOST_BUFFERS=3"
+set "MGPU_HOST_TEARING_FLAG=0"
+rem 输入 = Magpie 模型：NOACTIVATE 覆盖层 + 游戏根窗口前台（原生键盘/raw 鼠标）；不转发、不 HTTRANSPARENT。
+set "MGPU_HOST_CLICK_THROUGH=0"
+set "MGPU_HOST_INPUT_FORWARD=0"
+set "MGPU_VRR_PRESENT=3"
+rem ^ sync=0(Immediate)：XeFG 立刻吐 k 帧(真实挤压)，由 P29 接管(flip-metering)逐帧排到 vblank
+set "MGPU_XEFG_PACING_SCHED=0"
+set "MGPU_XEFG_PACING_TS=0"
+rem ^ sched=0: 不调 provider 调度器，用 QPC PaceFrame 自己把中间帧排到 vblank(真 flip-metering)
+rem ---- P29：批内节奏接管 ON（三 thunk hook + sourcePeriodNs=d_ms）----
+set "MGPU_XEFG_PACING=takeover"
+set "MGPU_HOST_JSONL=%LOGS%\vrr_host_p29_takeover.jsonl"
+
+echo ============================================================
+echo  P29 TAKEOVER: XeFG FG k=%K% + VRR  (%MGPU_HOST_SECS%s)
+echo  judge: "[host] P29 mode=2 ... sched>0 ip95/ip99 收敛 drain+/starve+ 不升 allow=1"
+echo ============================================================
+pushd "%BIN%"
+"%BIN%\mgpu_vrr_host.exe" >> "%LOG%" 2>&1
+set "RC=%errorlevel%"
+popd
+(echo exit=%RC%) >> "%LOG%"
+
+echo.
+echo ---- log ---- & type "%LOG%"
+echo.
+echo [saved] %LOG%
+pause
+exit /b 0
+
+:no_exe
+echo [FAIL] %BIN%\mgpu_vrr_host.exe missing - run 01_build.bat>>"%LOG%"
+type "%LOG%"
+pause
+exit /b 1

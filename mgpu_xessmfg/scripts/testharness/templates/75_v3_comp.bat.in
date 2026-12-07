@@ -1,0 +1,23 @@
+@echo off
+chcp 65001 >nul
+rem ============================================================================
+rem  75_v3_comp.bat [k] -- Magpie-style window: composition swapchain + DComp
+rem
+rem  window : WS_EX_TOPMOST|TRANSPARENT|NOACTIVATE|LAYERED|NOREDIRECTIONBITMAP
+rem  swapchain : CreateSwapChainForComposition + DirectComposition visual
+rem  present : Present(0, ALLOW_TEARING)  (= Magpie's VRR presenting mode)
+rem
+rem  judge:
+rem    [v3] CreateSwapChainForComposition hr=0x00000000
+rem    [v3] DirectComposition attach hr=0x00000000
+rem    [v3] swapchain=composition sync=0 tearing=1 buffers=2
+rem    picture OK + present < 3ms + drop=0
+rem ============================================================================
+set "KARG=%~1"
+if "%KARG%"=="" set "KARG=3"
+set "MGPU_V3_COMPOSITION=1"
+set "MGPU_V3_WIN_FULL=1"
+set "MGPU_V3_SYNC=0"
+set "MGPU_V3_TEARING=1"
+set "MGPU_V3_OSD=0"
+call "%~dp0_v3_run.bat" 75_v3_comp 30 auto %KARG% 4

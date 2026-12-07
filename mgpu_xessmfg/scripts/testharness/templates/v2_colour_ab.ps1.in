@@ -1,0 +1,80 @@
+# ============================================================================
+#  mgpu_xessmfg / scripts / testharness / templates / v2_colour_ab.ps1
+#  Colour A/B table for consumer v2: one row per logs\v2_*.log written by
+#  40/41/42 (or _v2_ab_run.bat). Shows colour mode, ps, bb (backbuffer probe),
+#  present, skip/drop so you can tell "copy broken" from "colour space wrong".
+#  ASCII only (PowerShell 5.1 reads BOM-less .ps1 as ANSI).
+# ============================================================================
+param([string]$Logs = "$PSScriptRoot\logs")
+
+$files = Get-ChildItem (Join-Path $Logs 'v2_*.log') -ErrorAction SilentlyContinue | Sort-Object Name
+if (-not $files) {
+    Write-Host "[ab] no logs\v2_*.log found - run 40 / 41 / 42 first"
+    exit 1
+}
+$rows = @()
+foreach ($f in $files) {
+    $mode = '?'
+    $ps = New-Object System.Collections.Generic.List[double]
+    $bb = New-Object System.Collections.Generic.List[double]
+    $pres = New-Object System.Collections.Generic.List[double]
+    $skip = New-Object System.Collections.Generic.List[double]
+    $drop = New-Object System.Collections.Generic.List[double]
+    $acq = New-Object System.Collections.Generic.List[double]
+    $pub = New-Object System.Collections.Generic.List[double]
+    foreach ($line in Get-Content $f.FullName) {
+        if ($line -match 'colour mode=(\d)') { $mode = $Matches[1] }
+        if ($line -notmatch '^\[v2\] acq=') { continue }
+        if ($line -match ' acq=(\d+)')        { $acq.Add([double]$Matches[1]) }
+        if ($line -match ' pub=(\d+)')        { $pub.Add([double]$Matches[1]) }
+        if ($line -match ' ps=(\d+)')         { $ps.Add([double]$Matches[1]) }
+        if ($line -match ' present=([0-9.]+)ms') { $pres.Add([double]$Matches[1]) }
+        if ($line -match ' skip=(\d+)')       { $skip.Add([double]$Matches[1]) }
+        if ($line -match ' drop=(\d+)')       { $drop.Add([double]$Matches[1]) }
+        if ($line -match ' bb=(\d+)')         { $bb.Add([double]$Matches[1]) }
+    }
+    if ($ps.Count -lt 3) { continue }
+    $skipN = [math]::Min($ps.Count - 1, 5)
+    function Steady($l, $s) { if ($l.Count -le $s) { return $l } else { return $l.GetRange($s, $l.Count - $s) } }
+    function Avg($l) { if ($null -eq $l -or $l.Count -eq 0) { return 0 } else { return ($l | Measure-Object -Average).Average } }
+    $bbS = $bb
+    $bbMin = 0; $bbMax = 0; $bbSpread = 0
+    if ($bb.Count) {
+        $bbMin = ($bb | Measure-Object -Minimum).Minimum
+        $bbMax = ($bb | Measure-Object -Maximum).Maximum
+        $bbSpread = $bbMax - $bbMin
+    }
+    $rows += [pscustomobject]@{
+        Log      = ($f.BaseName -replace '^v2_', '')
+        Mode     = $mode
+        Ps       = [math]::Round((Avg (Steady $ps $skipN)), 1)
+        Acq      = [math]::Round((Avg (Steady $acq $skipN)), 1)
+        Pub      = [math]::Round((Avg (Steady $pub $skipN)), 1)
+        Present  = [math]::Round((Avg (Steady $pres $skipN)), 2)
+        Skip     = [math]::Round((Avg (Steady $skip $skipN)), 1)
+        Drop     = [math]::Round((Avg (Steady $drop $skipN)), 1)
+        BbAvg    = [math]::Round((Avg $bbS), 0)
+        BbMin    = $bbMin
+        BbMax    = $bbMax
+        BbSpread = $bbSpread
+    }
+}
+if (-not $rows) { Write-Host "[ab] no usable [v2] lines in v2_*.log"; exit 1 }
+
+Write-Host ""
+Write-Host "=== consumer v2 colour A/B ==="
+$rows | Format-Table -AutoSize | Out-String -Width 200 | Write-Host
+
+foreach ($r in $rows) {
+    $verdict = ""
+    if ($r.BbSpread -lt 8) { $verdict = "BB FLAT -> the backbuffer copy is NOT landing (colour pipeline broken)" }
+    elseif ($r.Ps -lt 52)  { $verdict = "ps low -> B is dropping frames (see Skip / Present)" }
+    else                   { $verdict = "pipeline alive; judge the COLOUR by eye per row" }
+    Write-Host ("[ab] {0}: mode={1} ps={2} present={3}ms skip={4} drop={5} bb={6} (spread {7}) -> {8}" -f `
+        $r.Log, $r.Mode, $r.Ps, $r.Present, $r.Skip, $r.Drop, $r.BbAvg, $r.BbSpread, $verdict)
+}
+
+Write-Host ""
+Write-Host "How to read bb (backbuffer centre 64x64 mean, 0..1023):"
+Write-Host "  spread < 8 and value stuck   -> copy/present path broken"
+Write-Host "  spread 50..900, follows scene-> copy works; colour differences are the colour mode"

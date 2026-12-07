@@ -1,0 +1,232 @@
+mgpu_xessmfg - Track B 真机测试（CP2077）
+=======================================
+测试目录：E:\mgpu_trackb_test
+游戏目录：E:\SteamLibrary\steamapps\common\Cyberpunk 2077\bin\x64
+（游戏目录**只在执行 02_deploy.bat 时**被改动；06_restore.bat 可完全还原）
+
+零、先做 VRR P0（**不需要游戏、不需要 producer、不需要双卡**）
+  1) 01_build.bat        构建出 bin\mgpu_vrr_host.exe（ctest 里含 mgpu_vrr_host_tests，96 断言）
+  2) 81_vrr_host.bat     依次请求 60/90/111/120Hz，每个 5 秒 —— 全程**盯显示器 OSD**
+        OSD 跟着请求速率变（例如 111Hz）  -> 窗口层能 VRR，可以进 P1
+        OSD 恒为 120Hz                    -> 先排除外部因素（显示器 Adaptive-Sync /
+                                             驱动 FreeSync / RTSS 等 overlay），再跑 82 做 A/B
+     判据（28_VRR_HOST §28.11.1，三条缺一不可）：
+        · OSD 跟随请求速率（唯一可信真值）
+        · present p50 < 1~3ms
+        · 日志 vrr=active 且 out_meas ≈ out_decl（差 <2%）
+  3) 82_vrr_host_ab.bat  三种呈现模式 A/B：forced V1 / forced V2 / 强制无 VRR
+     （判据同上，每段记录 OSD 读数；输出 logs\vrr_host_ab_*.log）
+  4) 83_vrr_host_p1.bat  P1：host 抓游戏窗口、k=1 直通呈现（**需要游戏已读档**，
+     且不要同时开 04 consumer；游戏用无边框/窗口化）
+        判据：画面 = 游戏原画；日志 in ≈ out_meas、present p99 < 3ms
+              rpp≈1.00 (FLIP_VRR)              -> 面板 1:1 跟随
+              rpp≈2.0  (FLIP_LFC + LFC_RISK)   -> 低于 VRR 下沿，面板复帧 => 该上 FG
+              rpp≥2.8  (FLIP_FIXED)            -> 面板没跟随
+  5) 84_vrr_host_fg.bat  P2a：把自建链交给 XeFG，走代理链 Present（**不需要游戏**）
+        判据：每个速率 flip ≈ 请求值、rpp≈1.00、FLIP_VRR、fg=1/1/0/0
+              k>=2（真插值）还需要 MV/Depth，属 P2b
+  P0 **完全不动游戏目录**，不需要 02_deploy.bat；日志在 logs\vrr_host*.log / .jsonl
+  参考：src\docs\rewrite\28_VRR_HOST.md（§28.11.1 是 P0 的判据与已实现细节）
+
+一、顺序（每个都双击，读完提示再继续）
+  1) 01_build.bat      构建 + ctest + probe（需要 VS2022 Build Tools + cmake；产物进 bin\）
+  2) 02_deploy.bat     备份游戏里已有的 dxgi.dll/nvngx_dlssg.dll → 放我们的 fakerFG 别名
+                       + xess_mfg_producer.dll + shaders\*.cso；写 mgpu.ini / manifest.txt
+  3) 03_run_game.bat   带环境变量启动游戏；进游戏读档，并把 DLSS Frame Generation 打开
+  4) 04_run_consumer.bat  新窗口启 consumer（等 xm producer 映射）
+  5) 05_analyze.bat    生成报告（需要 python；没有就手工看 logs\*.jsonl）
+  6) 07_collect.bat    打包 logs+ini+manifest，把 zip 回传
+  7) 06_restore.bat    测完还原游戏目录（关掉游戏再执行）
+
+二、判断“链路通了没有”（看 logs\）
+  logs\fakerFG.log
+     期望：producer api v6 loaded (from module dir, fg api v4)
+           producer: present queue captured (frame fence source)
+           fg api: mode=4
+  logs\xess_mfg_producer.log
+     期望：sync: created (flavor=magic^version)
+           sync: ok pace.valid=1 k=2 hz=240 state=0     ← consumer 发布 pace 之后
+           slots: ok
+           xm: slots=16 head=... acc_p50=... us acc_p90=... us tick=... us engage=1
+           published slot=... marker=...
+           cap: work_p50=... us work_p95=... us wait_p50=... us n=...
+  logs\mgpu_consumer_metrics.jsonl
+     期望：pace_state/k/refresh_hz、tag_ok 增长、pair_exact > 0、drops 不涨
+  没有日志 / consumer 停在 “[wait] producer xm v1 mapping”：
+     说明 fakerFG 没被加载（dxgi 别名没生效）或游戏里 DLSS-G 没开。
+
+注意：当前运行时**还不读 mgpu.ini**（键表已单一来源，接线在后续）；
+      这一版配置以 03/04 里的环境变量为准。mgpu.ini 只是留档/给后续版本用。
+
+三、常用环境变量（04 里已设；想改就编辑 03/04 的 set 行）
+  MGPU_LOG_DIR     日志/JSONL 目录（默认 logs\；别写进游戏目录）
+  MGPU_PACE        1=开限帧（默认），0=关
+  MGPU_CODEC       0=纹理槽（默认，P2-4 决策 B），1=字节槽（实验）
+  MGPU_UI_PATCH    1=UI 支撑域 patch（默认）
+  MGPU_MARKER      0=不盖 marker（默认；P8 标定后再开）
+  MGPU_TRANSPOSE / MGPU_JITTER_SIGN / MGPU_MV_SIGN   相机约定（现场标定）
+  MGPU_DEV_D3DCOMPILE  1=允许运行期编译 shader（仅开发；发布不设）
+
+三-B、叠加窗口 / OSD / 输入穿透（块 24）
+  默认：叠加窗口点击穿透、永不抢焦点；OSD 贴游戏客户区左上角 +8dp；
+        文本/位置不变时不重画（避免 DWM 重组打断独立翻转）。
+  A. 默认 04 跑一遍：鼠标应能正常点菜单；consumer 窗口里不应出现
+     [input] WARNING overlay received a left click
+  B. 如果鼠标/菜单无响应：
+     - 日志出现 "[input] WARNING overlay received a left click"
+       -> 穿透失效：把 04 里 MGPU_RELAY_INPUT 改成 1（consumer 自己转发鼠标）
+     - 出现 "[input] foreground was our window ... returning focus"
+       是预期兜底；若频繁出现请回传日志（说明有东西在抢前台）
+  C. OSD：应稳定显示、不每 400ms 闪一下；MGPU_OSD_CORNER=bottom 可改左下角对照。
+  D. 隔离“叠加层是否害了独立翻转”：MGPU_OVERLAY_HIDDEN=1（交换链/Present 照跑，
+     只是不上屏；画面由游戏自己呈现）。
+  E. 需要复测 layered 时：MGPU_OVERLAY_LAYERED=1（注意它与 VRR 互斥，预期变频失效）。
+  F. 需要把 consumer 控制台日志留档时：改用 08_run_consumer_capture.bat
+     （同样的环境变量，stdout -> logs\c_out.log；关掉该窗口即停止 consumer）。
+     OSD 期望：`MGPU k=2 S=R out 120 Hz pair 100% tag ... res=0`；
+     若 S=M/1X 或 out 不是 ~120，请连同 c_out.log 一起回传。
+
+  G. 呈现节奏 A/B（本轮新增，交替跑两次即可）：
+     1) 10_run_consumer_grid.bat    （默认 grid：累计 k·vblank 网格）
+        日志 -> logs\c_grid_out.log
+     2) 09_run_consumer_arrival.bat （arrival：来帧即 Present，不做合成网格）
+        日志 -> logs\c_arrival_out.log
+     3) 11_ab_report.bat            （对比两份日志）
+        输出：dt 的 p50/p95、>40ms 占比、Present 次数/秒、frames、约多少 Hz
+     两次都要在**同一个游戏场景**（同一存档、站着不动）各跑 30~60s，
+     并各自跑一次 x2(60fps) 与 x3(40fps) 场景。
+
+  H. P1 producer credit 验收（26_CONSUMER_V2 §26.5 / §23.8；本轮新增）：
+     目的：验证“生产者领先量 < in_flight_max”这条背压把 acq 拉回 pub。
+     顺序（**必须用 03b，不要用 03**）：
+       1) 03b_run_game_credit.bat    带 MGPU_CREDIT=1 启动游戏（= 03 + credit）
+          想跑 40x3 就传参数：03b_run_game_credit.bat 3（默认 2 = 60x2 场景）
+       2) 读档、DLSS-G 打开、站着不动
+       3) 23_run_credit.bat          起 consumer（也是 MGPU_CREDIT=1）
+          k 必须与游戏侧一致：23_run_credit.bat 3
+          日志：logs\c_credit_out.log
+       4) 跑 45~60s 后关掉 23 的窗口
+       5) 24_credit_report.bat       解析并给 PASS/FAIL
+     判据（2026-12-05 实测校准）：
+       producer log `credit: live=1 inflight=2~4`、`lead=2~4`（且**不随时间涨**）、`stall<=4`、
+       `meta_skip` 稳态不动；consumer `[stall] pub+>=3 <=2` 次。
+       注意：`[rate] acq` 比 `pub` 少 10~20/s 是 **v1 的已知上限**（取最新 publication），
+       不是 credit 失败；要 acq==pub 必须做 v2 的 P2（acquire_next）。
+
+  H-2. 这轮实测到的结论（2026-12-05）：
+       credit 闸门生效（lead 从无界 -> 2~4、[stall] pub+>=3 从 8 次降到 1 次），
+       但 v1 单线程 + 取最新，仍然每秒跳过 11~17 帧（present 7.9ms，loop 13~15ms）。
+       所以 P1 的验收是“窗口生效 + stall 归零”，不是“acq==pub”。
+     对照：同一场景用 03 + 10_run_consumer_grid.bat 再跑一次（不带 credit），
+           然后 24_credit_report.bat c_grid_out.log 看同一套指标。
+     异常：`credit: live=0` = 两侧开关不一致（或 consumer 未连上），此时等价于 v1；
+           `stall` 每秒都 >0 且 acq 仍 << pub：先试 MGPU_INFLIGHT=2（改 03b 或 23），
+           仍不行说明瓶颈是 consumer 的单线程 Present，只能等 v2 的 P2/P3。
+
+  I. P1/P2 测试规划（本轮新增：双击即跑，每场景 60s，自动出判定）
+     每个场景会**自己启动游戏**（带该场景的 env），所以跑之前先把游戏关掉；
+     启动后按提示读档 -> 回到窗口按任意键 -> 自动采集 60s -> 自动出报告。
+
+     推荐顺序（T1 最省时，T2 是结论，T0 是对照，T3 是换档）：
+       1) 30_t1_credit_newest.bat   60x2 credit=1 取最新   判据：lead 2~4 不涨、stall<=4
+       2) 31_t2_credit_fifo.bat     60x2 credit=1 FIFO     判据：jmp~0、acq~=pub、ps~46
+       3) 29_t0_baseline_newest.bat 60x2 无credit 取最新   判据：lead 单调涨、stallBig 多次
+       4) 32_t3_credit_fifo_k3.bat  40x3 credit=1 FIFO     判据：ps~40、D~25、jmp~0
+       5) 33_credit_ab.bat          汇总上面 4 个成一张表 + 逐行判定
+
+     每场景产物：logs\scn_<name>.log（consumer）、logs\scn_<name>_producer.log、
+                 logs\scn_<name>_summary.txt（= 该场景的 PASS/FAIL 报告）
+
+     怎么读结论：
+       T0 有 gap + lead 无界      -> v1 的问题（P1 要解决的）
+       T1 lead 2~4 但仍有 gap     -> 闸门生效；gap 全部来自“取最新”（已知）
+       T2 gap~0 且 jmp~0          -> 证明 P1+P2(acquire_next) 方向正确；
+                                     ps/ D 掉到 46/21ms 是**正确**的背压表现，
+                                     要 ps=60 必须做 v2 的双线程（P2/P3）
+       T3 ps~40 D~25 jmp~0        -> 换档安全
+
+     小工具：游戏已在跑（env 已对）时想跳过重启：set "MGPU_SCN_SKIP_GAME=1"
+
+  J. consumer v2（mgpu_consumer_v2.exe）使用指引 —— 2026-12-05 起可用
+     · 推荐入口：47_v2_k3.bat（固定 k=3，4K 上 120 输出）、49_v2_auto_k.bat（三态自动选 k）
+     · OSD 一行：k=档位 RUN/MEAS/1X/FIX  ps=每秒Present out=ps*k fr=每Present帧数
+                  D=真实输入间隔 present=Present耗时 ring=预备环深度
+     · 数字对不代表画面对：OSD 是独立置顶窗口。判断“画面是谁的”用 51_v2_mark_real.bat
+       （只在真实帧画左上角红块；红块不可见 = 叠窗被游戏窗口压住了）
+     · 诊断用：40(k=2) 44(k=1) 50(interp0) 52(kmax=6 压力) 53(HUDless)
+     · v1 仍可用（04/23/24），两者互不影响
+
+  ★ 波动输入 / 呈现模式场景矩阵（一次定位"掉帧/抽帧/阻塞/VRR"）
+     60_v2_base.bat         基线（tearing=1 cadence=1 latency=0）→ 应 PASS
+     61_v2_vrr.bat          VRR 实验（sync=1 + 关 OSD + 不开 tearing）
+     62_v2_osd_off.bat      只关 OSD（量化 layered OSD 对 direct flip 的影响）
+     63_v2_nocad.bat        关分数批（对照：指标好看但画面抽帧）
+     64_v2_block_present.bat 回归护栏：复现"Present 阻塞 -> 正反馈崩塌"（预期失败）
+     65_v2_sync_osd.bat     sync=1 但保留 OSD（隔离 OSD 影响）
+     66_v2_report_all.bat   一次性判读 60~65
+     顺序：60 → 66 →（若 PASS）61/62/63/64/65 → 66
+     判据见 docs\rewrite\23_TESTHARNESS.md §23.12
+
+
+四、必须回传（否则没法复盘）
+  diag_*.zip（= logs\ + mgpu.ini + manifest.txt）
+  另加：游戏内当前设置截图（DLSS-G 档位/分辨率/是否全屏）、显示器刷新率、
+        以及“是否出现黑屏/白点/卡顿/游戏崩溃”的一句话描述。
+
+五、注意
+  * 02 之前请确认游戏**没在运行**；06 之前同样。
+  * 如果游戏起不来：先跑 06_restore.bat；仍不行用 Steam “验证文件完整性”。
+  * bin\shaders\*.cso 必须存在；缺了说明构建机没有 dxc/fxc（colour/UI/marker 会降级）。
+
+六、P29 批内节奏接管（XeFG 3x/4x）真机测试
+  前置：01_build（构建含 xefg_pacing 的新版）→ 02_deploy → 03_run_game（进场景、DLSS FG 开）。
+  注意：本组用“最新 VRR 消费端”mgpu_vrr_host.exe（不是 04 的旧 consumer）。
+  设计对齐(v3)：消费者每 100ms 发布 pace → 生产端限帧器把游戏钉到 120/k（k=3→40fps），
+       输出天然在带内(不靠 present 反压)；VRR 只吸收 FG 输出帧抖动。开菜单(DLSS-G 关)会临时
+       关 FG 显示 1X，不再卡死。P29 默认 schedule-only；要同时改 deadline 用 MGPU_XEFG_PACING_TS=1。
+  同一场景下依次跑（各约 30s；每次看 logs 里 "[host] P29 ..." 行）：
+    A 基线  87_vrr_host_p29_off.bat       MGPU_XEFG_PACING=off      -> 记录 ip50/ip95/ip99
+    B 观测  88_vrr_host_p29_observe.bat   MGPU_XEFG_PACING=observe  -> 批内间隔基线（不改行为）
+    C 接管  89_vrr_host_p29_takeover.bat  MGPU_XEFG_PACING=takeover -> 期望 ip95/ip99 收敛、sched>0
+  可选传 k：如 "89_vrr_host_p29_takeover.bat 4"（默认 3=3x，匹配 35~40Hz 场景；可传 4 试 4x）。
+  input 帧率建议：~35~40fps（3x → 105~120Hz，恰在 120 带内，不 over-supply）。
+  结构化数据：每次运行在 logs 生成 vrr_host_p29_<mode>_p29.csv（每窗口一行：
+            ip50/ip95/ip99、ipmin/ipmax、dup(间隔<0.5vblank=并帧)、gap(>=1.5vblank=跳格)、
+            extra、ack、allow 等）——回传该 CSV 即可做离线判读。
+  操作说明：脚本默认 MGPU_HOST_CLICK_THROUGH=2（非分层 HTTRANSPARENT 穿透 + 游戏前台），
+            真实键鼠直接进游戏、覆盖层只显示插值画面，且保留 VRR。若仍无法操作游戏，说明
+            游戏未在被抬起的前台窗口上，改用 MGPU_HOST_CLICK_THROUGH=1（layered，能点但伤 VRR）。
+  判读红线（见 docs\rewrite\29 §12.10）：
+    * 批内输出侧：C 的 ip95/ip99 明显小于 A/B（不再“双峰挤一格”）。
+    * 反馈安全：C 的 drain+/starve+/ack 不比 A/B 变差；allow=1 为主。
+    * 若 C 反复 allow=0 或 drain+ 升高：说明 WGC/MV 被饿，记录并回传日志。
+  回退：任意时刻重跑 87（off）即基线；节奏补丁随 mgpu_vrr_host 退出自动还原。
+
+  六·B  P29-DPL 真 meter：Magpie 原样 FRAME_LATENCY_WAITABLE_OBJECT（2026-12）
+    背景：Present(1,0) 的 vblank 自阻塞是"隐性假 meter"，掩盖了批内 k 帧挤压 → D3D 3 深队列
+          溢出丢帧 = 连续弱卡顿。Magpie 的真输出节拍原语 = 链带 FRAME_LATENCY_WAITABLE_OBJECT
+          + SetMaximumFrameLatency(1)，每帧先等 waitable（= 显示端又空出一个提交额度）再
+          Present(0,0)。我们窗口是 VRR 验证过的；waitable 在 VRR 下随面板可变刷新信号化，天然
+          跟随（不是锁死固定 vblank），所以既保留 VRR 又补上真 meter。
+    新增开关：MGPU_HOST_WAITABLE=1（给自建链带 waitable flag；backend 从 proxy 取 waitable 做
+              每帧门控）＋ MGPU_VRR_PRESENT=3（sync=0 / Present(0,0) 只呈最新帧）。
+              链没带 flag 时 GetFrameLatencyWaitableObject 返回 null → 门控自动关（A/B 安全）。
+    同场景依次跑（各约 30s；回传 logs\vrr_host_p29_*_p29.csv + .log）：
+      91  91_vrr_host_p29_observe_v1.bat      observe + sync=1（假 meter 基线）
+      92  92_vrr_host_p29_waitable.bat        waitable + Present(0,0)（**批级** meter，observe）
+      93  93_vrr_host_p29_waitable_ts.bat     waitable + Present(0,0) + TsDetour（已知有害，对照）
+      94  94_vrr_host_p29_frame_meter.bat     **帧级** meter：Detour 每张输出帧等 waitable（正确做法）
+      可选 90  90_vrr_host_p29_meter.bat      DPL-QPC MeterPace（旧对照）
+    判读红线：帧级(94) 期望 over-supply→0、dup/gap→0、ipmax≈1 vblank、flip≈C、rpp≈1.0、inband=1。
+    注意：批级(92) 只能摊开"批"、管不到批内 k 帧，故 dup/gap 不会归零；帧级(94) 才治本。
+
+  六·C  过供/欠供：生产端限到目标 98% + 欠供测试
+    背景：偶发过供（输入漂到 41fps→out 123>120）会让 D3D 队列溢出丢帧=卡顿；改留 2% 余量变成
+          "轻欠供"，VRR 天然吸收（面板等帧、平滑）。env 在**游戏进程**读，必须在**启动游戏**时设：
+    启动游戏（二选一）后，再跑 94 抓帧：
+      · 03c_run_game_rate98.bat  生产端限到 98%（输入~39.2fps，输出~117.6，轻欠供，生产用）
+      · 03d_run_game_rate90.bat  生产端限到 90%（输入~36fps，输出~108，**欠供压力测试**）
+    欠供表现判读：VRR 正常 → vrr=active、flip≈out(<120)、rpp≈1.0（面板跟随、平滑）；
+                  若 vrr=novrr/卡 120 → 欠供变重复帧/轻顿（面板无法降频）。
+    可选：03c 也可传参 03c_run_game_rate98.bat 0.95 自定比例。
+

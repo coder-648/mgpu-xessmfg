@@ -1,0 +1,37 @@
+@echo off
+chcp 65001 >nul
+rem ============================================================================
+rem  51_v2_mark_real   (red 16x16 block ONLY on real frames; interpolated frames have none)
+rem    game must already be running (03b_run_game_credit.bat). 20s.
+rem ============================================================================
+setlocal EnableExtensions
+set "TEST=%~dp0"
+set "BIN=%TEST%bin"
+set "LOGS=%TEST%logs"
+set "MGPU_LOG_DIR=%LOGS%"
+set "MGPU_PACE=1"
+set "MGPU_CODEC=0"
+set "MGPU_RECORD_COPY=2"
+set "MGPU_CREDIT=1"
+set "MGPU_INFLIGHT=0"
+set "MGPU_REFRESH_HZ=120"
+set "MGPU_V2_MARK_REAL=1"
+set "MGPU_K=3"
+echo [v2] 51_v2_mark_real (20s)
+del "%LOGS%\c_v2_out.log" 2>nul
+start "v2ab" /min cmd /c ""%BIN%\mgpu_consumer_v2.exe" > "%LOGS%\c_v2_out.log" 2>&1"
+set /a LEFT=20
+:w
+if %LEFT% LEQ 0 goto d
+set "STEP=10"
+if %LEFT% LSS 10 set "STEP=%LEFT%"
+powershell -NoProfile -Command "Start-Sleep -Seconds %STEP%"
+set /a LEFT=%LEFT%-STEP
+echo   ... %LEFT%s left
+goto w
+:d
+taskkill /f /im mgpu_consumer_v2.exe >nul 2>&1
+powershell -NoProfile -Command "Start-Sleep -Seconds 1"
+copy /y "%LOGS%\c_v2_out.log" "%LOGS%\v2_51_v2_mark_real.log" >nul
+powershell -NoProfile -Command "Get-Content '%LOGS%\c_v2_out.log' | Where-Object { $_ -like '[[]v2[]] k=*' } | Select-Object -Last 3"
+pause

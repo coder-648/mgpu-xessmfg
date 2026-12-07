@@ -1,0 +1,16 @@
+@echo off
+chcp 65001 >nul
+rem ============================================================================
+rem  71_v3_fixed.bat [k]  -- v3 fixed multiplier (default k=3; "71_v3_fixed 4" = 30x4)
+rem
+rem  same window/VRR setup as 70.
+rem  expect k=3: ps~37 / out~111 / present<7ms / bb!=0
+rem  expect k=4: ps~30 / out=120  / present~33ms is NORMAL (pacer blocks per budget)
+rem ============================================================================
+set "KARG=%~1"
+if "%KARG%"=="" set "KARG=3"
+set "MGPU_V3_WIN_FULL=1"
+set "MGPU_V3_SYNC=1"
+set "MGPU_V3_BUFFERS=0"
+set "MGPU_V3_OSD=0"
+call "%~dp0_v3_run.bat" 71_v3_fixed 30 auto %KARG% 4

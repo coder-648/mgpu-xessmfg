@@ -1,0 +1,10 @@
+@echo off
+chcp 65001 >nul
+rem ============================================================================
+rem  42_v2_mode_srgb   (v2 colour A/B: MGPU_V2_COLOUR_MODE=2 (linear->sRGB))
+rem    colour mode forced to 2 = linear->sRGB
+rem    game must already be running (03b_run_game_credit.bat). This only restarts
+rem    the consumer, so 40 -> 41 -> 42 can run back to back in one game session.
+rem    output: logs\v2_42_v2_mode_srgb.log    then run 43_v2_colour_ab.bat
+rem ============================================================================
+call "%~dp0_v2_ab_run.bat" 42_v2_mode_srgb 20 2

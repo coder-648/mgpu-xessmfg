@@ -1,0 +1,22 @@
+@echo off
+chcp 65001 >nul
+rem ============================================================================
+rem  61_v2_vrr.bat  —— VRR 实验：能否让显示器跟着我们的输出速率走
+rem
+rem    env: SYNC=1        -> Present(1, 0)，VRR 要求的提交方式
+rem         TEARING=0     -> 与 sync=1/VRR 互斥，必须关
+rem         OSD 关         -> 独立 layered OSD 会破坏 direct flip/MPO
+rem
+rem    判读（关键！）:
+rem      present 仍 ≈1~2ms 且 ps≈110 稳定  -> VRR 生效（sync=1 也没阻塞）
+rem      present 涨到 ≈8ms（一个 vblank）   -> VRR 未生效，固定 120Hz 在等 vblank
+rem    若未生效，再跑 62（只关 OSD）对比，确认是 OSD 还是窗口样式
+rem    输出:  logs\v2_61_v2_vrr.log
+rem ============================================================================
+set "MGPU_V2_SYNC=1"
+set "MGPU_V2_TEARING=0"
+set "MGPU_V2_CADENCE=1"
+set "MGPU_V2_LATENCY=0"
+set "MGPU_V2_WIN_FULL=1"
+set "MGPU_NO_OSD=1"
+call "%~dp0_v2_ab_run.bat" 61_v2_vrr 30 auto 0 0

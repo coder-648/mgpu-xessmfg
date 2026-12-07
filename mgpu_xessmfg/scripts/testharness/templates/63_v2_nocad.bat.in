@@ -1,0 +1,15 @@
+@echo off
+chcp 65001 >nul
+rem ============================================================================
+rem  63_v2_nocad.bat  —— 关掉分数批（对照 §26.20 的固定 k 路径）
+rem
+rem    期望（= 上一轮的"指标好看但画面抽帧"状态）:
+rem      n 恒为 3，rt = max(3*vblank, med) ≈ med
+rem      hit≈0 但每秒约 (rt/3/8.333-1)*ps*3 ≈ 9 帧被 vblank 量化扣住
+rem    用途: 证明"抽帧是 vblank 量化造成的、分数批能消掉它"
+rem    输出:  logs\v2_63_v2_nocad.log
+rem ============================================================================
+set "MGPU_V2_TEARING=1"
+set "MGPU_V2_CADENCE=0"
+set "MGPU_V2_LATENCY=0"
+call "%~dp0_v2_ab_run.bat" 63_v2_nocad 30 auto 0 0

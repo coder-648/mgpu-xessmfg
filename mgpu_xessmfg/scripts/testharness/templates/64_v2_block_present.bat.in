@@ -1,0 +1,18 @@
+@echo off
+chcp 65001 >nul
+rem ============================================================================
+rem  64_v2_block_present.bat  —— 复现"Present 阻塞 -> 正反馈崩塌"
+rem
+rem    env: TEARING=0（Present(0,0) 会阻塞）+ LATENCY=1（队列只有 1 格）
+rem
+rem    期望（复现 22:28 那轮）:
+rem      present 7~34ms, pmax 25~46ms, ps 掉到 30~35,
+rem      ring=2, pool=0~1/4, jmp≈37, stall=2, D 涨到 36
+rem      -> [v2] WARN present blocking ...
+rem    用途: 固化"我们的 A/B 架构不允许 Present 阻塞"这条结论（回归测试）
+rem    输出:  logs\v2_64_v2_block_present.log
+rem ============================================================================
+set "MGPU_V2_TEARING=0"
+set "MGPU_V2_CADENCE=1"
+set "MGPU_V2_LATENCY=1"
+call "%~dp0_v2_ab_run.bat" 64_v2_block_present 20 auto 0 0

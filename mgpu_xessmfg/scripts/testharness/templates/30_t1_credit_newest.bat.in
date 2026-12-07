@@ -1,0 +1,9 @@
+@echo off
+chcp 65001 >nul
+rem ============================================================================
+rem  T1  60x2  credit  +  acquire=newest          (P1 as shipped)
+rem      purpose: window invariant -> producer lead must stay <= inflight+1
+rem      expect : producer lead 2..4 (flat), stall<=4, [stall] pub+>=3 <=2,
+rem               acq ~46 vs pub ~61  (gap = v1 take-newest, known)
+rem ============================================================================
+call "%~dp0_scn_run.bat" t1_credit_newest 1 0 2 60

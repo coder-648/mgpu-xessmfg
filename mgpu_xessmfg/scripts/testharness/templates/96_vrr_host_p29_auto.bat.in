@@ -1,0 +1,60 @@
+@echo off
+rem ===========================================================================
+rem  96_vrr_host_p29_auto.bat -- auto three-state capture (no fixed k: 1X -> MEASURE -> RUN)
+rem    verify the "MEASURE decides k, then enable FG" lib path (fixed-k pre-limit experiments
+rem    hit 1X->FG enabling mid-way -> MV missing -4; here we validate real measure->run).
+rem    first: 03e/03d/03_run_game to start the game (in scene, DLSS FG on), then run this script.
+rem ===========================================================================
+setlocal EnableExtensions
+set "TEST=%~dp0"
+set "BIN=%TEST%bin"
+set "LOGS=%TEST%logs"
+set "LOG=%LOGS%\vrr_host_p29_auto.log"
+if not exist "%LOGS%" mkdir "%LOGS%"
+echo === 96 p29 auto(three-state) start %DATE% %TIME% === > "%LOG%"
+if not exist "%BIN%\mgpu_vrr_host.exe" goto no_exe
+taskkill /F /IM mgpu_vrr_host.exe >nul 2>&1
+timeout /t 1 /nobreak >nul
+
+set "MGPU_HOST_SOURCE=game"
+set "MGPU_GAME_EXE=Cyberpunk2077.exe"
+set "MGPU_HOST_SECS=86400"
+rem long-run: 86400s(24h) so it never auto-exits mid-session; real end = game window closed
+set "MGPU_HOST_FG=1"
+rem do NOT set MGPU_HOST_FG_K -> auto three-state (1X -> MEASURE -> RUN)
+set "MGPU_HOST_FG_MV=1"
+set "MGPU_HOST_FAKE_MV=0"
+set "MGPU_HOST_FG_LOG=1"
+set "MGPU_HOST_BUFFERS=3"
+set "MGPU_HOST_TEARING_FLAG=0"
+set "MGPU_HOST_WAITABLE=1"
+set "MGPU_VRR_PRESENT=3"
+set "MGPU_HOST_CLICK_THROUGH=0"
+set "MGPU_HOST_INPUT_FORWARD=0"
+set "MGPU_XEFG_PACING=observe"
+set "MGPU_FRAME_METER=1"
+rem ==== locked app-side best: inst(real batch interval/k) + Follow(median-offset re-anchor); auto k ====
+set "MGPU_METER_GRID=inst"
+set "MGPU_FOLLOW=1"
+set "MGPU_HOST_JSONL=%LOGS%\vrr_host_p29_auto.jsonl"
+
+echo ============================================================
+echo  P29 auto three-state: 1X - MEASURE - RUN  (k by measure)   (%MGPU_HOST_SECS%s)
+echo  watch: [host] ctl MEASURE/RUN lines, fg result (-4 = MV missing), out_decl
+echo ============================================================
+pushd "%BIN%"
+"%BIN%\mgpu_vrr_host.exe" >> "%LOG%" 2>&1
+set "RC=%errorlevel%"
+popd
+(echo exit=%RC%) >> "%LOG%"
+
+echo. & echo ---- log ---- & type "%LOG%"
+echo. & echo [saved] %LOG%
+pause
+exit /b 0
+
+:no_exe
+echo [FAIL] %BIN%\mgpu_vrr_host.exe missing - run 01_build.bat>>"%LOG%"
+type "%LOG%"
+pause
+exit /b 1

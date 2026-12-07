@@ -1,0 +1,9 @@
+@echo off
+chcp 65001 >nul
+rem ============================================================================
+rem  45_v2_k2_inflight2   (k=2 with a tighter credit window (less FPS swing))
+rem    k=2 inflight=2
+rem    game must already be running; only the consumer is restarted.
+rem    output: logs\v2_45_v2_k2_inflight2.log
+rem ============================================================================
+call "%~dp0_v2_ab_run.bat" 45_v2_k2_inflight2 20 auto 2 2

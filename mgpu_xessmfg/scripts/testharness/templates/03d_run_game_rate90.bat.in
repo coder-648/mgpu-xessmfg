@@ -1,0 +1,14 @@
+@echo off
+chcp 65001 >nul
+rem 03d_run_game_rate90.bat : launch game with producer rate-scale 0.90 (UNDERSUPPLY stress test)
+rem   Effect: input ~36fps, output ~108 (well below 120). Observe undersupply behavior:
+rem     - VRR active: vrr=active, flip ~108, rpp ~1.0 (panel follows down, smooth);
+rem     - VRR not engaging: vrr=novrr pinned at 120; undersupply shows as repeated frames / slight judder.
+rem   Launch game with this, then run 94_frame_meter to capture.
+setlocal EnableExtensions
+pushd "%~dp0"
+set "MGPU_PACE_RATE_SCALE=0.90"
+echo [03d] producer MGPU_PACE_RATE_SCALE=0.90 (undersupply stress test)
+if not exist "03_run_game.bat" (echo [03d] 03_run_game.bat not found in %CD% & pause & popd & exit /b 1)
+call "03_run_game.bat"
+popd

@@ -1,0 +1,14 @@
+@echo off
+chcp 65001 >nul
+rem 03e_run_game_auto.bat : launch game with producer AUTO headroom (OptiScaler VRR target).
+rem   Target = C * (1 - C/3600)  -> at 120Hz = 116fps (~3.3% under), just past the 3% "at refresh" dead zone.
+rem   This is the default: producer limits input to 116/k, output stays slightly under refresh,
+rem   small fps loss, no oversupply (which would break VRR). Override with MGPU_PACE_RATE_SCALE=<0.xx>.
+rem   Usage: double-click to launch game (load save, DLSS FG ON), then run 94_frame_meter / 95.
+setlocal EnableExtensions
+pushd "%~dp0"
+set "MGPU_PACE_RATE_SCALE=auto"
+echo [03e] producer AUTO headroom (OptiScaler 1 - C/3600; 120Hz ~116fps)
+if not exist "03_run_game.bat" (echo [03e] 03_run_game.bat not found in %CD% & pause & popd & exit /b 1)
+call "03_run_game.bat"
+popd

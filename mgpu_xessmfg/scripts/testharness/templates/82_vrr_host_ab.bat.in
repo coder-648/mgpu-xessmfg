@@ -1,0 +1,62 @@
+@echo off
+chcp 65001 >nul
+rem ============================================================================
+rem  82_vrr_host_ab.bat -- P0 A/B：三种呈现模式 + 无 VRR 基准（28_VRR_HOST §28.6）
+rem
+rem  先跑 81_vrr_host.bat（auto 判定，扫 4 个速率）。若 OSD 不跟随，用本脚本区分：
+rem    A) forced V1  : Present(1,0)              —— 驱动延长 vblank（VRR 的标准形态）
+rem    B) forced V2  : Present(0,ALLOW_TEARING)  —— Magpie 路线；无 VRR 时会撕
+rem    C) forced OFF : Present(0,0)              —— 无 VRR 基准（固定刷新时的回退形态）
+rem
+rem  每段都会请你记录 **显示器 OSD 的实时刷新率**（唯一可信真值）。
+rem  输出：logs\vrr_host_ab_*.log / .jsonl
+rem ============================================================================
+setlocal EnableExtensions
+set "BIN=%~dp0bin"
+set "LOGS=%~dp0logs"
+if not exist "%LOGS%" mkdir "%LOGS%"
+if not exist "%BIN%\mgpu_vrr_host.exe" (
+    echo [FAIL] %BIN%\mgpu_vrr_host.exe missing - run 01_build.bat
+    pause
+    exit /b 1
+)
+set "MGPU_VRR_MIN_HZ=48"
+set "MGPU_VRR_MAX_HZ=120"
+set "MGPU_VRR_RATES=111"
+set "MGPU_VRR_SECS=6"
+set "MGPU_HOST_LATENCY=0"
+set "MGPU_HOST_OSD=0"
+set "MGPU_HOST_BUFFERS=3"
+
+call :seg A_V1       1    0
+call :seg B_V2       2    0
+call :seg C_immediate 0   1
+
+echo ============================================================
+echo  A/B done. Compare the three OSD readings:
+echo    A(V1) follows 111Hz and B(V2) follows 111Hz  -^> VRR works; prefer V1 (no tearing)
+echo    only B follows                              -^> need V2 (chain must keep the tearing flag)
+echo    none follows, all read 120Hz                -^> no VRR at driver/monitor level
+echo        check: monitor Adaptive-Sync, driver FreeSync, other overlays (RTSS/recording)
+echo ============================================================
+pause
+exit /b 0
+
+:seg
+set "TAG=%~1"
+set "PRESENT=%~2"
+set "FORCEOFF=%~3"
+set "LOG=%LOGS%\vrr_host_ab_%TAG%.log"
+del "%LOG%" 2>nul
+set "MGPU_VRR_PRESENT=%PRESENT%"
+set "MGPU_VRR_FORCE_OFF=%FORCEOFF%"
+set "MGPU_HOST_JSONL=%LOGS%\vrr_host_ab_%TAG%.jsonl"
+echo.
+echo ============================================================
+echo  segment %TAG%  PRESENT=%PRESENT% FORCE_OFF=%FORCEOFF%
+echo  NOW WATCH THE MONITOR OSD for the next %MGPU_VRR_SECS%s (expect 111 if VRR works)
+echo ============================================================
+"%BIN%\mgpu_vrr_host.exe" > "%LOG%" 2>&1
+type "%LOG%"
+pause
+exit /b 0

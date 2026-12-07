@@ -1,0 +1,1 @@
+/usr/bin/c++ -O3 -DNDEBUG CMakeFiles/mgpu_camera_build_tests.dir/test_camera_build.cpp.o -o mgpu_camera_build_tests  ../libmgpu_core.a 

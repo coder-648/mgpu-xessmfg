@@ -1,0 +1,22 @@
+@echo off
+chcp 65001 >nul
+rem ============================================================================
+rem  68_v2_excl_fs.bat —— VRR 最后一张牌：独占全屏（DWM 退出合成）
+rem
+rem    env: EXCL_FS=1 + SYNC=1 + TEARING=0 + WIN_FULL=1 + 关 OSD
+rem    判读: 看日志里的
+rem            [v2] SetFullscreenState(TRUE) hr=0x00000000
+rem            [v2] fullscreen state now = 1
+rem          再看 present:
+rem            present<3ms  -> VRR/独占全屏生效（可以定稿走这条路）
+rem            present≈8ms+ -> 仍然是固定刷新，VRR 不可用（回去走 67 的 30x4）
+rem    注意: 独占全屏期间切桌面可能黑屏一瞬间，属正常。
+rem ============================================================================
+set "MGPU_V2_SYNC=1"
+set "MGPU_V2_TEARING=0"
+set "MGPU_V2_CADENCE=1"
+set "MGPU_V2_LATENCY=0"
+set "MGPU_V2_WIN_FULL=1"
+set "MGPU_V2_EXCL_FS=1"
+set "MGPU_NO_OSD=1"
+call "%~dp0_v2_ab_run.bat" 68_v2_excl_fs 30 auto 0 0

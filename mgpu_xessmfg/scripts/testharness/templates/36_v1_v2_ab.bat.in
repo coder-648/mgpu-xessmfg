@@ -1,0 +1,8 @@
+@echo off
+chcp 65001 >nul
+rem 36_v1_v2_ab.bat: compare v1 (23_run_credit) vs v2 (47_v2_k3) in one table
+setlocal EnableExtensions
+set "TEST=%~dp0"
+powershell -NoProfile -ExecutionPolicy Bypass -File "%TEST%v1v2_ab.ps1" -Logs "%TEST%logs"
+if errorlevel 1 echo [WARN] run 23_run_credit.bat and 47_v2_k3.bat first
+pause

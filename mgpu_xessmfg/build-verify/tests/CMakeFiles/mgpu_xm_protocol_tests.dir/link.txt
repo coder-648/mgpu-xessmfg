@@ -1,0 +1,1 @@
+/usr/bin/c++ -O3 -DNDEBUG CMakeFiles/mgpu_xm_protocol_tests.dir/test_xm_protocol.cpp.o -o mgpu_xm_protocol_tests  ../libmgpu_core.a 

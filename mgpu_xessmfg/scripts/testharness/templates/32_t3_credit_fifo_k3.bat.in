@@ -1,0 +1,9 @@
+@echo off
+chcp 65001 >nul
+rem ============================================================================
+rem  T3  40x3  credit  +  acquire=FIFO            (k change on top of T2)
+rem      purpose: switching k must keep FIFO clean and the window enforced
+rem      expect : ps ~40, D ~25ms, jmp ~0, lead <= inflight+1, stall<=4
+rem      note  : needs the in-game frame rate around 40 fps (heavy scene / 4K)
+rem ============================================================================
+call "%~dp0_scn_run.bat" t3_credit_fifo_k3 1 1 3 60

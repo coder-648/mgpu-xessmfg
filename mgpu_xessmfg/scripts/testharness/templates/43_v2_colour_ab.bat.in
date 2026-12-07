@@ -1,0 +1,18 @@
+@echo off
+chcp 65001 >nul
+rem ============================================================================
+rem  43_v2_colour_ab.bat: compare the 40 / 41 / 42 runs (colour mode A/B)
+rem    in : logs\v2_40_*.log / v2_41_*.log / v2_42_*.log
+rem    out: mode / ps / present / skip / drop / bb(spread) + verdict per row
+rem    bb spread < 8  -> backbuffer copy is not landing (pipeline broken)
+rem    bb spread large-> pipeline OK; choose the row whose COLOUR looks right
+rem ============================================================================
+setlocal EnableExtensions
+set "TEST=%~dp0"
+set "LOGS=%TEST%logs"
+echo ============================================================
+echo  consumer v2 colour A/B
+echo ============================================================
+powershell -NoProfile -ExecutionPolicy Bypass -File "%TEST%v2_colour_ab.ps1" -Logs "%LOGS%"
+if errorlevel 1 echo [WARN] nothing to compare - run 40 / 41 / 42 first
+pause

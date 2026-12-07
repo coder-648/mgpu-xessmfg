@@ -1,0 +1,1 @@
+/usr/bin/c++ -O3 -DNDEBUG CMakeFiles/mgpu_cap_loop_tests.dir/test_cap_loop.cpp.o -o mgpu_cap_loop_tests  ../libmgpu_core.a 

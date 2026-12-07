@@ -1,0 +1,1 @@
+/usr/bin/c++ -O3 -DNDEBUG CMakeFiles/mgpu_transport_tests.dir/test_transport.cpp.o -o mgpu_transport_tests  ../libmgpu_core.a 

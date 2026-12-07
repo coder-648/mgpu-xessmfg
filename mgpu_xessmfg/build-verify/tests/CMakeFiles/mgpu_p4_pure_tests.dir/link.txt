@@ -1,0 +1,1 @@
+/usr/bin/c++ -O3 -DNDEBUG CMakeFiles/mgpu_p4_pure_tests.dir/test_p4_pure.cpp.o -o mgpu_p4_pure_tests  ../libmgpu_core.a 

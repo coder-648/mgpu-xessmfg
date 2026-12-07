@@ -1,0 +1,16 @@
+@echo off
+chcp 65001 >nul
+rem ============================================================================
+rem  67_v2_k4_30fps.bat —— 固定 120Hz 的精确对齐配方（不依赖 VRR）
+rem
+rem    120 / 4 = 30.0fps -> 每批 4 帧正好 4 个 vblank（33.33ms）
+rem    游戏能跑 ~37fps（27ms）> 33.3ms，所以生产者 PaceLimiter **能真正生效**，
+rem    把游戏钉在 33.33ms -> 输入间隔 == 4*vblank -> 每帧正好占一格 = 严格 120Hz
+rem    代价: 基准 30fps（插 3 帧），输入延迟略增
+rem    期望: med≈33.3, rt≈33.33, n=4, present<5ms, ring=0, drop=0, stall=0, hit≈0
+rem ============================================================================
+set "MGPU_V2_TEARING=1"
+set "MGPU_V2_CADENCE=0"
+set "MGPU_V2_RETIME=0"
+set "MGPU_V2_LATENCY=0"
+call "%~dp0_v2_ab_run.bat" 67_v2_k4_30fps 30 auto 4 4

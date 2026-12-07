@@ -1,0 +1,13 @@
+@echo off
+chcp 65001 >nul
+rem ============================================================================
+rem  T2  60x2  credit  +  acquire=FIFO            (P2 acquire_next preview)
+rem      purpose: A/B record of "oldest-first" consumption on v1
+rem      MEASURED 2026-12-05: FIFO is WORSE on v1 -- present 5.0ms -> 13.9ms,
+rem               loop 20.7ms > 16.7ms input, link 283ms, gap unchanged (11.1/s).
+rem               Reason: stale colour/MV pairs make XeFG slower, so the loop can
+rem               no longer keep up. Do NOT enable FIFO on v1; the real fix is the
+rem               v2 split (thread A capture/prep + thread B present + ring depth 2).
+rem      expect : jmp ~= 11/s, gap ~= 11/s, ps ~48, present ~14ms  (worse than T1)
+rem ============================================================================
+call "%~dp0_scn_run.bat" t2_credit_fifo 1 1 2 60

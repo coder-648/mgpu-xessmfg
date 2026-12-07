@@ -1,0 +1,1 @@
+/usr/bin/c++ -O3 -DNDEBUG CMakeFiles/mgpu_runtime_tests.dir/test_runtime.cpp.o -o mgpu_runtime_tests  ../libmgpu_core.a 

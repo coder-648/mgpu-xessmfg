@@ -1,0 +1,15 @@
+@echo off
+rem ============================================================================
+rem  16_probe_report.bat: 12/13/14/15 四个 probe 的对比报告
+rem    自动收集 logs\probe_*_out.log（以及 c_grid / c_arrival，如果存在）
+rem    输出：dt p50/p95、>40ms 占比、Present 次数/秒、frames、约 Hz
+rem ============================================================================
+setlocal EnableExtensions
+set "TEST=%~dp0"
+set "LOGS=%TEST%logs"
+
+echo ============================================================
+echo  Present-budget probe report
+echo ============================================================
+powershell -NoProfile -ExecutionPolicy Bypass -File "%TEST%ab_pacing.ps1" -Logs "%LOGS%"
+pause

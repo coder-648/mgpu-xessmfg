@@ -1,0 +1,19 @@
+@echo off
+chcp 65001 >nul
+rem ============================================================================
+rem  60_v2_base.bat  —— 基线：对齐"三态 + 固定倍率 + 旧版控制方法"（§26.26）
+rem
+rem    env: TEARING=1    Present 非阻塞（A/B 双线程必需）
+rem         CADENCE=0    固定倍率（每批张数不变）——设计要求
+rem         RETIME=0     不做 B 侧网格（节奏交给 XeFG pacer + rt=max(k*vb,med)）
+rem         LATENCY=0    不钉 DXGI 队列
+rem         inflight=4   credit 只做防溢出，不与生产者限帧双重反压
+rem
+rem    期望: present 2~4ms, ps≈37, ring=0, drop=0, stall=0,
+rem           rt = max(k*vb, med) ≈ med, n=3 恒定
+rem ============================================================================
+set "MGPU_V2_TEARING=1"
+set "MGPU_V2_CADENCE=0"
+set "MGPU_V2_RETIME=0"
+set "MGPU_V2_LATENCY=0"
+call "%~dp0_v2_ab_run.bat" 60_v2_base 30 auto 0 4

@@ -1,0 +1,82 @@
+@echo off
+rem ===========================================================================
+rem  85_vrr_host_fg_mv.bat -- P2b: real MV/Depth from the xm ring, k=2, VRR
+rem
+rem  Chain:  WGC colour -> ColourBridge sink -> backbuffer
+rem          xm ring slot (67%) -> local copy -> MvDepthUpscale -> (4K) -> tag MV/Depth
+rem          tag backbuffer + constants -> XeFG present (k-1 interpolated frames)
+rem
+rem  Needs: game running via 03_run_game.bat (fakerFG + xess_mfg_producer live),
+rem         do NOT run 04_run_consumer at the same time.
+rem
+rem  Judge (28_VRR_HOST 28.11 P2b):
+rem    startup: "[host] MV/Depth from xm ring: slots=16 stream=..x.. -> upscale 3840x2160"
+rem    steady : in ~ 42  out_decl = k*in ~ 84  flip ~ 84  rpp ~ 1.00  fg=1/N/1/0
+rem    no "xefg/err" lines, no CRITICAL, exit=0
+rem ===========================================================================
+setlocal EnableExtensions
+set "TEST=%~dp0"
+set "BIN=%TEST%bin"
+set "LOGS=%TEST%logs"
+set "LOG=%LOGS%\vrr_host_fg_mv.log"
+if not exist "%LOGS%" mkdir "%LOGS%"
+echo === 85 fg_mv start %DATE% %TIME% === > "%LOG%"
+if not exist "%BIN%\mgpu_vrr_host.exe" goto no_exe
+taskkill /F /IM mgpu_vrr_host.exe >nul 2>&1
+timeout /t 1 /nobreak >nul
+
+set "RUNNING="
+for /f "delims=" %%a in ('tasklist /fi "imagename eq Cyberpunk2077.exe" 2^>nul ^| find /i "Cyberpunk2077.exe"') do set "RUNNING=1"
+if defined RUNNING goto run
+echo [WARN] the game is NOT running - start it with 03_run_game.bat first.>>"%LOG%"
+echo        host waits ~30s for the xm producer, then exits with code 9.>>"%LOG%"
+
+:run
+set "MGPU_HOST_SOURCE=game"
+set "MGPU_GAME_EXE=Cyberpunk2077.exe"
+set "MGPU_HOST_SECS=20"
+set "MGPU_HDR=0"
+set "MGPU_HOST_FG=1"
+rem k=2 keeps k/D inside [C_min,C_max] at ~42fps (42*2=84Hz).
+rem k=3 would be 126Hz > 120 -> OVER_SUPPLY (that is P3's job, not this test)
+set "MGPU_HOST_FG_K=2"
+set "MGPU_HOST_FG_MV=1"
+set "MGPU_HOST_FAKE_MV=0"
+set "MGPU_HOST_FG_LOG=1"
+set "MGPU_HOST_BUFFERS=3"
+set "MGPU_HOST_TEARING_FLAG=0"
+set "MGPU_HOST_DEBUG_LAYER=0"
+set "MGPU_HOST_TRACE=0"
+set "MGPU_HOST_OSD=0"
+set "MGPU_VRR_PRESENT=auto"
+set "MGPU_HOST_JSONL=%LOGS%\vrr_host_fg_mv.jsonl"
+
+echo ============================================================
+echo  P2b: real MV/Depth + XeFG k=2 + VRR   (%MGPU_HOST_SECS%s)
+echo  expect: out_decl ~ 84Hz, flip ~ 84Hz, rpp ~ 1.00, fg=1/N/1/0
+echo ============================================================
+pushd "%BIN%"
+"%BIN%\mgpu_vrr_host.exe" >> "%LOG%" 2>&1
+set "RC=%errorlevel%"
+popd
+(echo exit=%RC%) >> "%LOG%"
+
+echo.
+echo ---- log ----
+type "%LOG%"
+echo.
+echo [saved] %LOG%
+if not "%RC%"=="0" goto bad
+echo [OK] real MV/Depth + XeFG interpolation ran. compare picture vs 83 (k=1).
+goto end
+:bad
+echo [FAIL] exit=%RC%   9 = xm producer not ready / upscale init failed
+:end
+pause
+exit /b 0
+
+:no_exe
+echo [FAIL] %BIN%\mgpu_vrr_host.exe missing - run 01_build.bat>>"%LOG%"
+type "%LOG%"
+pause
+exit /b 1

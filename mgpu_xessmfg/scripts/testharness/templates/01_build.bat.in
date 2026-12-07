@@ -1,0 +1,90 @@
+@echo off
+chcp 65001 >nul
+setlocal EnableExtensions
+set "TEST=%~dp0"
+set "SRC=%TEST%src"
+set "BUILD=%TEST%build"
+set "BIN=%TEST%bin"
+set "LOG=%TEST%logs\build.log"
+
+echo ============================================================
+echo  mgpu Track B - 01 build (cmake + build + ctest + probe)
+echo  full log: %LOG%
+echo ============================================================
+if not exist "%TEST%logs" mkdir "%TEST%logs"
+call "%TEST%env_setup.bat"
+if errorlevel 1 (echo [FAIL] toolchain not found & pause & exit /b 1)
+echo === build start %DATE% %TIME% === > "%LOG%"
+where cmake >nul 2>&1 || (echo [FAIL] cmake not in PATH & pause & exit /b 1)
+
+echo.
+echo === [1/4] configure ===
+cmake -S "%SRC%" -B "%BUILD%" -G "Visual Studio 17 2022" -A x64 >> "%LOG%" 2>&1
+if errorlevel 1 (
+  echo [warn] VS2022 generator failed; retry with default generator
+  rmdir /s /q "%BUILD%" 2>nul
+  cmake -S "%SRC%" -B "%BUILD%" -DCMAKE_BUILD_TYPE=Release >> "%LOG%" 2>&1
+  if errorlevel 1 (echo [FAIL] configure & type "%LOG%" & pause & exit /b 1)
+  set "CMAKE_ONE_CFG=1"
+)
+
+echo.
+echo === [2/4] build ===
+if defined CMAKE_ONE_CFG (
+  cmake --build "%BUILD%" --parallel >> "%LOG%" 2>&1
+) else (
+  cmake --build "%BUILD%" --config Release --parallel >> "%LOG%" 2>&1
+)
+if errorlevel 1 (
+  echo [FAIL] build
+  echo.
+  echo   if the only error is in src\src\runtime\vrr_host_win.cpp (P0 VRR host),
+  echo   you can rebuild everything else without it:
+  echo     cmake -S "%SRC%" -B "%BUILD%" -DMGPU_BUILD_VRR_HOST=OFF
+  echo     cmake --build "%BUILD%" --config Release --parallel
+  echo   (then 81_vrr_host.bat / 82_vrr_host_ab.bat are unavailable, v3 is fine)
+  echo.
+  type "%LOG%" & pause & exit /b 1
+)
+
+echo.
+echo === [3/4] ctest ===
+if defined CMAKE_ONE_CFG (
+  ctest --test-dir "%BUILD%" --output-on-failure >> "%LOG%" 2>&1
+) else (
+  ctest --test-dir "%BUILD%" -C Release --output-on-failure >> "%LOG%" 2>&1
+)
+if errorlevel 1 (echo [FAIL] ctest & type "%LOG%" & pause & exit /b 1)
+
+echo.
+echo === [4/4] collect artifacts ===
+if not exist "%BIN%" mkdir "%BIN%"
+for /r "%BUILD%" %%f in (fakerFG.dll xess_mfg_producer.dll mgpu_consumer.exe mgpu_consumer_v3.exe mgpu_vrr_probe.exe mgpu_vrr_host.exe mgpu_cli.exe mgpu_probe.exe) do (
+  copy /y "%%f" "%BIN%\" >nul
+)
+if not exist "%BIN%\shaders" mkdir "%BIN%\shaders"
+if exist "%BUILD%\shaders" (
+  for /r "%BUILD%\shaders" %%f in (*.cso) do copy /y "%%f" "%BIN%\shaders\" >nul
+)
+copy /y "%SRC%\third_party\xess\bin\libxess_fg.dll" "%BIN%\" >nul 2>&1
+copy /y "%SRC%\third_party\xess\bin\libxell.dll"    "%BIN%\" >nul 2>&1
+copy /y "%SRC%\third_party\xess\bin\libxess.dll"    "%BIN%\" >nul 2>&1
+
+echo.
+echo [artifacts] %BIN%
+dir /b "%BIN%"
+echo.
+if not exist "%BIN%\mgpu_consumer.exe"     (echo [FAIL] mgpu_consumer.exe missing & pause & exit /b 1)
+if not exist "%BIN%\mgpu_consumer_v3.exe"  (echo [WARN] mgpu_consumer_v3.exe missing - v3 target not built)
+if not exist "%BIN%\mgpu_vrr_host.exe"     (echo [WARN] mgpu_vrr_host.exe missing - 28_VRR_HOST P0 target not built)
+if not exist "%BIN%\fakerFG.dll"           (echo [FAIL] fakerFG.dll missing & pause & exit /b 1)
+if not exist "%BIN%\xess_mfg_producer.dll" (echo [FAIL] xess_mfg_producer.dll missing & pause & exit /b 1)
+if not exist "%BIN%\shaders\colour_convert.cso" (
+  echo [WARN] shaders\*.cso missing - colour/HUDless/UI/marker will be disabled.
+  echo        install dxc.exe or fxc.exe and rebuild 01_build.bat
+)
+
+echo.
+echo [OK] build done.  (log: %LOG%)
+echo next: 02_deploy.bat  (backs up the game's dxgi.dll / nvngx_dlssg.dll first)
+pause

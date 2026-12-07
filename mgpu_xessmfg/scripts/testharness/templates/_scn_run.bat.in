@@ -1,0 +1,157 @@
+@echo off
+chcp 65001 >nul
+rem ============================================================================
+rem  _scn_run.bat  (internal runner, called by 29/30/31/32 wrappers - do not run)
+rem    args: %1=scenario name  %2=MGPU_CREDIT(0/1)  %3=MGPU_ACQUIRE_FIFO(0/1)
+rem          %4=k                 %5=seconds
+rem    what it does (one scenario, one game launch):
+rem      1) refuses to run if the game is already up (env is fixed at launch)
+rem      2) launches the game with the scenario env
+rem      3) waits for you: load a save, DLSS-G ON, stand still -> press a key
+rem      4) runs mgpu_consumer.exe for %5 s  -> logs\scn_<name>.log
+rem      5) kills the consumer, archives the producer log for this run
+rem      6) prints the P1 report -> logs\scn_<name>_summary.txt
+rem    dry run: set "MGPU_SCN_DRYRUN=1"  (nothing launches; the plan is echoed)
+rem  ref: docs/rewrite/23_TESTHARNESS.md 23.9 (test plan)
+rem ============================================================================
+setlocal EnableExtensions
+set "TEST=%~dp0"
+set "BIN=%TEST%bin"
+set "LOGS=%TEST%logs"
+set "GAME=E:\SteamLibrary\steamapps\common\Cyberpunk 2077\bin\x64"
+set "EXE=%GAME%\Cyberpunk2077.exe"
+
+set "SCN=%~1"
+set "CR=%~2"
+set "FIFO=%~3"
+set "K=%~4"
+set "SEC=%~5"
+set "DRY=%~6"
+if "%SCN%"==""  set "SCN=unnamed"
+if "%CR%"==""   set "CR=1"
+if "%FIFO%"=="" set "FIFO=0"
+if "%K%"==""    set "K=2"
+if "%SEC%"==""  set "SEC=60"
+set "CLOG=%LOGS%\scn_%SCN%.log"
+set "ELOG=%LOGS%\scn_%SCN%_err.log"
+set "PLOG=%LOGS%\scn_%SCN%_producer.log"
+set "SUM=%LOGS%\scn_%SCN%_summary.txt"
+
+echo ============================================================
+echo  scenario  %SCN%
+echo  credit=%CR%  acquire_fifo=%FIFO%  k=%K%  capture=%SEC%s
+echo ============================================================
+
+if /i "%DRY%"=="dry" set "MGPU_SCN_DRYRUN=1"
+if not "%MGPU_SCN_DRYRUN%"=="" (
+    echo [dry] game   : "%EXE%"
+    echo [dry] env    : MGPU_CREDIT=%CR% MGPU_ACQUIRE_FIFO=%FIFO% MGPU_K=%K% MGPU_RECORD_COPY=2
+    echo [dry] capture: "%BIN%\mgpu_consumer.exe" ^> "%CLOG%"
+    echo [dry] keep   : "%PLOG%"   report: "%SUM%"
+    exit /b 0
+)
+
+if not exist "%LOGS%" mkdir "%LOGS%"
+if not exist "%EXE%" (
+    echo [FAIL] game exe not found: %EXE%
+    pause
+    exit /b 1
+)
+if not exist "%BIN%\mgpu_consumer.exe" (
+    echo [FAIL] %BIN%\mgpu_consumer.exe missing - run 01_build.bat first
+    pause
+    exit /b 1
+)
+
+rem ---- optional: the game is ALREADY running with the right env -> skip launch ----
+if not "%MGPU_SCN_SKIP_GAME%"=="" (
+    echo [scn] MGPU_SCN_SKIP_GAME set - using the running game; env must match
+    goto scn_have_game
+)
+
+rem ---- the game must not be running: MGPU_* env is fixed when it starts ----
+set "RUNNING="
+for /f "delims=" %%a in ('tasklist /fi "imagename eq Cyberpunk2077.exe" 2^>nul ^| find /i "Cyberpunk2077.exe"') do set "RUNNING=1"
+if defined RUNNING (
+    echo [FAIL] Cyberpunk2077.exe is already running.
+    echo        Close the game first: this scenario needs its OWN
+    echo        MGPU_CREDIT=%CR% MGPU_ACQUIRE_FIFO=%FIFO% MGPU_K=%K% at launch.
+    pause
+    exit /b 1
+)
+
+rem ---- scenario env (game side) ----
+set "MGPU_LOG_DIR=%LOGS%"
+set "MGPU_PACE=1"
+set "MGPU_CODEC=0"
+set "MGPU_UI_PATCH=1"
+set "MGPU_MARKER=0"
+set "MGPU_RECORD_COPY=2"
+set "MGPU_CREDIT=%CR%"
+set "MGPU_INFLIGHT=0"
+set "MGPU_ACQUIRE_FIFO=%FIFO%"
+set "MGPU_REFRESH_HZ=120"
+set "MGPU_K=%K%"
+set "MGPU_ADVERTISE_FG=1"
+set "MGPU_PRESENT_DEDUPE=0"
+set "MGPU_OWN_CHAIN=1"
+set "MGPU_UNCAPPED_PRESENT=1"
+set "MGPU_XEFG_UI_MODE=0"
+set "MGPU_OUT_FOLLOW_RENDER=0"
+set "MGPU_TAG_HUDLESS=1"
+set "MGPU_RELAY_INPUT=0"
+set "MGPU_OVERLAY_LAYERED=0"
+set "MGPU_OVERLAY_HIDDEN=0"
+set "MGPU_OSD_CORNER=top"
+set "MGPU_WGC_PROBE=0"
+set "MGPU_NO_OSD=0"
+set "MGPU_OSD_MS=1000"
+set "MGPU_UNLOCK_MFG=1"
+set "MGPU_MFG_INTERP=3"
+
+echo.
+echo launching the game with MGPU_CREDIT=%CR% MGPU_ACQUIRE_FIFO=%FIFO% MGPU_K=%K% ...
+start "" /D "%GAME%" "%EXE%"
+echo.
+echo   1) wait for the main menu, then LOAD A SAVE
+echo   2) in-game settings: DLSS Frame Generation = ON, usual resolution/quality
+echo   3) stand still (no camera movement) so the sample is comparable
+echo   4) come back to this window and press any key to start the %SEC%s capture
+pause >nul
+
+:scn_have_game
+del "%CLOG%" 2>nul
+del "%ELOG%" 2>nul
+echo capturing %SEC%s ... (leave the game window alone; this window counts down)
+start "scn_%SCN%" /min cmd /c ""%BIN%\mgpu_consumer.exe" > "%CLOG%" 2>&1"
+set /a LEFT=%SEC%
+:scn_wait
+if %LEFT% LEQ 0 goto scn_capture_done
+set "STEP=10"
+if %LEFT% LSS 10 set "STEP=%LEFT%"
+powershell -NoProfile -Command "Start-Sleep -Seconds %STEP%"
+set /a LEFT=%LEFT%-STEP
+echo   ... %LEFT%s left
+goto scn_wait
+:scn_capture_done
+taskkill /f /im mgpu_consumer.exe >nul 2>&1
+powershell -NoProfile -Command "Start-Sleep -Seconds 2"
+
+copy /y "%LOGS%\xess_mfg_producer.log" "%PLOG%" >nul 2>&1
+if not exist "%CLOG%" (
+    echo [FAIL] consumer wrote no log: %CLOG%
+    pause
+    exit /b 1
+)
+
+echo.
+echo ============================================================
+echo  report  (%SCN%)
+echo ============================================================
+powershell -NoProfile -ExecutionPolicy Bypass -File "%TEST%credit_report.ps1" -Logs "%LOGS%" -ConsumerLog "scn_%SCN%.log" > "%SUM%" 2>&1
+type "%SUM%"
+echo.
+echo [saved] %SUM%
+echo [saved] %PLOG%
+echo next: close the game, then run the next scenario, then 33_credit_ab.bat
+pause

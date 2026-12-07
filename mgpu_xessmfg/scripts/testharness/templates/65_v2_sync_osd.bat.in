@@ -1,0 +1,18 @@
+@echo off
+chcp 65001 >nul
+rem ============================================================================
+rem  65_v2_sync_osd.bat  —— sync=1 但**保留 OSD**（隔离 OSD 对 MPO/VRR 的影响）
+rem
+rem    与 61 的唯一差别: 不设 MGPU_NO_OSD
+rem    判读:
+rem      61 的 present 小、65 的 present 大(≈8ms)  -> 就是 layered OSD 在破坏 direct flip
+rem      两者都小                                -> OSD 无罪，之前的阻塞纯属 tearing/latency 组合
+rem      两者都大                                -> 窗口样式本身让 DWM 不给 direct flip
+rem    输出:  logs\v2_65_v2_sync_osd.log
+rem ============================================================================
+set "MGPU_V2_SYNC=1"
+set "MGPU_V2_TEARING=0"
+set "MGPU_V2_CADENCE=1"
+set "MGPU_V2_WIN_FULL=1"
+set "MGPU_V2_LATENCY=0"
+call "%~dp0_v2_ab_run.bat" 65_v2_sync_osd 30 auto 0 0

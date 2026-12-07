@@ -1,0 +1,11 @@
+@echo off
+chcp 65001 >nul
+rem ============================================================================
+rem  49_v2_auto_k.bat   (K = AUTO: 1X / MEASURE / RUN, k decided in MEASURE)
+rem    MGPU_K=0 -> k_auto -> ConsumerControl 三态机：
+rem      1X -> MEASURE(k=1, credit 关, 采集 w) -> DECIDE(k_from_w) -> RUN
+rem    k_from_w = clamp(ceil(out_min * C * w_ms / 1000), 2, 6)，out_min=0.85
+rem    expect an early "[v2] ctl state=.. k=.. w=..ms" line, then steady state.
+rem    game must already be running; 30s so MEASURE(<=8s) + RUN both happen.
+rem ============================================================================
+call "%~dp0_v2_ab_run.bat" 49_v2_auto_k 30 auto 0 0

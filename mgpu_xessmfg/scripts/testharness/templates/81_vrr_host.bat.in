@@ -1,0 +1,66 @@
+@echo off
+chcp 65001 >nul
+rem ============================================================================
+rem  81_vrr_host.bat -- P0: VRR 宿主自证（窗口 + 自建链 + 测试图，无 XeFG/无抓取）
+rem
+rem  用途：回答**唯一**一个问题 —— "我按 R Hz 呈现时，面板真的跟着 R 走吗？"
+rem  判据（28_VRR_HOST §28.7）：**盯显示器 OSD**
+rem      OSD 跟随请求速率（如 111Hz）           -> 窗口层能 VRR
+rem      OSD 恒为 120Hz（固定）                -> 无 VRR（host 会打 novrr 并切 immediate）
+rem      本程序不跑游戏、不需要 producer，所以任何问题都能干净归因到"窗口层"。
+rem
+rem  输出：logs\vrr_host.log
+rem  参考：docs/rewrite/28_VRR_HOST.md §28.11（P0）
+rem ============================================================================
+setlocal EnableExtensions
+set "BIN=%~dp0bin"
+set "LOGS=%~dp0logs"
+if not exist "%LOGS%" mkdir "%LOGS%"
+if not exist "%BIN%\mgpu_vrr_host.exe" (
+    echo [FAIL] %BIN%\mgpu_vrr_host.exe missing - run 01_build.bat
+    pause
+    exit /b 1
+)
+set "LOG=%LOGS%\vrr_host.log"
+del "%LOG%" 2>nul
+
+rem ---- 面板参数：48/120 是常见 FreeSync 区间；不匹配时按显示器 OSD 改 ----
+set "MGPU_VRR_MIN_HZ=48"
+set "MGPU_VRR_MAX_HZ=120"
+rem ---- 速率扫描：每个速率停留 6 秒（首秒是建链/窗口稳定期，判定需要 ~3 个有效窗口）----
+set "MGPU_VRR_RATES=60,90,111,120"
+set "MGPU_VRR_SECS=6"
+rem ---- auto = 按判定切模式；A/B 时改 1（强制 V1）或 2（强制 V2，会撕）----
+set "MGPU_VRR_PRESENT=auto"
+rem ---- 默认关：历史失败路径（28_VRR_HOST §28.16）----
+set "MGPU_HOST_LATENCY=0"
+rem ---- 分层 OSD 会毁掉独立翻转；只在没有外部 OSD 可看时开 ----
+set "MGPU_HOST_OSD=0"
+set "MGPU_HOST_BUFFERS=3"
+rem ---- 诊断开关 ----
+rem   DEBUG_LAYER=1: 启用 D3D12 调试层，出错时打印确切的 API 违规（需"图形工具"可选功能）
+rem   NO_BAR=1     : 跳过亮条拷贝，只清屏（用来判断"拷贝路径是否有问题"）
+set "MGPU_HOST_DEBUG_LAYER=0"
+set "MGPU_HOST_NO_BAR=0"
+set "MGPU_HOST_JSONL=%LOGS%\vrr_host.jsonl"
+
+echo ============================================================
+echo  P0 VRR host: rates=%MGPU_VRR_RATES% secs=%MGPU_VRR_SECS%
+echo  WATCH THE MONITOR OSD: it must follow each requested rate.
+echo  120Hz stays fixed  -> no VRR (host will report vrr=novrr)
+echo.
+echo  NOTE: the window covers the whole monitor (that is the VRR premise),
+echo        so the console is hidden until the run ends (total = rates x secs).
+echo        to stop early: Task Manager -^> end mgpu_vrr_host.exe
+echo ============================================================
+rem 日志写成**纯文本**（之前用 PowerShell Tee 会产出 UTF-16，grep/分析都困难）；
+rem 控制台在运行期间被全屏窗口盖住，所以实时回显没有意义，跑完再 type。
+"%BIN%\mgpu_vrr_host.exe" > "%LOG%" 2>&1
+echo.
+echo ---- log ----
+type "%LOG%"
+echo.
+echo [saved] %LOG%
+echo next: if OSD followed -> P1 (1X passthrough). If not -> check
+echo       monitor Adaptive-Sync / driver FreeSync / other overlays (RTSS).
+pause

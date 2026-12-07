@@ -1,0 +1,2 @@
+/usr/bin/ar qc libmgpu_core.a CMakeFiles/mgpu_core.dir/src/fsm.cpp.o CMakeFiles/mgpu_core.dir/src/frame_ring.cpp.o
+/usr/bin/ranlib libmgpu_core.a

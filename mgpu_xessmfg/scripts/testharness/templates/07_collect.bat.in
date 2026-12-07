@@ -1,0 +1,22 @@
+@echo off
+chcp 65001 >nul
+setlocal EnableExtensions
+set "TEST=%~dp0"
+set "STAMP=%DATE:~0,4%%DATE:~5,2%%DATE:~8,2%_%TIME:~0,2%%TIME:~3,2%"
+set "STAMP=%STAMP: =0%"
+set "OUT=%TEST%diag_%STAMP%.zip"
+
+echo ============================================================
+echo  mgpu Track B - 07 collect diagnostics
+echo ============================================================
+powershell -NoProfile -ExecutionPolicy Bypass -Command ^
+  "$t='%TEST%'; $o='%OUT%'; $items=@(); if (Test-Path ($t+'logs')) { $items += Get-ChildItem ($t+'logs') -File };" ^
+  "foreach ($f in @('mgpu.ini','manifest.txt','deploy_log.txt')) { $p=Join-Path $t $f; if (Test-Path $p) { $items += Get-Item $p } };" ^
+  "if ($items.Count -eq 0) { Write-Host '[WARN] nothing to collect'; exit 1 };" ^
+  "Compress-Archive -Path $items.FullName -DestinationPath $o -Force; Write-Host ('[OK] ' + $o)"
+if errorlevel 1 (echo [FAIL] collect & pause & exit /b 1)
+
+echo.
+echo Send this zip back: %OUT%
+echo It should contain: fakerFG.log / xess_mfg_producer.log / *_metrics.jsonl / *_events.jsonl / mgpu.ini / manifest.txt
+pause

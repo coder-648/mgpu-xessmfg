@@ -1,0 +1,40 @@
+@echo off
+chcp 65001 >nul
+rem ============================================================================
+rem  34_run_consumer_v2.bat: run the P2 dual-thread consumer (mgpu_consumer_v2.exe)
+rem    - same env as 23_run_credit.bat (credit ON) so producer/v2 speak the same protocol
+rem    - log: logs\c_v2_out.log   ([v2] one line per second)
+rem    - arg1 = k (2 -> 60x2, 3 -> 40x3); MUST match the value the game was started with
+rem    - the game must already be running (started by 03b_run_game_credit.bat)
+rem  acceptance (26_CONSUMER_V2 26.1): 60x2 -> ps=60+-1, acq=pub+-1, stall=0, present<10ms
+rem ============================================================================
+setlocal EnableExtensions
+set "TEST=%~dp0"
+set "BIN=%TEST%bin"
+set "LOGS=%TEST%logs"
+if not exist "%LOGS%" mkdir "%LOGS%"
+if not exist "%BIN%\mgpu_consumer_v2.exe" (
+    echo [FAIL] %BIN%\mgpu_consumer_v2.exe missing - rebuild with 01_build.bat
+    pause
+    exit /b 1
+)
+
+set "MGPU_LOG_DIR=%LOGS%"
+set "MGPU_PACE=1"
+set "MGPU_CODEC=0"
+set "MGPU_UI_PATCH=1"
+set "MGPU_MARKER=0"
+set "MGPU_RECORD_COPY=2"
+set "MGPU_CREDIT=1"
+set "MGPU_INFLIGHT=0"
+set "MGPU_REFRESH_HZ=120"
+set "KARG=%~1"
+if "%KARG%"=="" set "KARG=2"
+set "MGPU_K=%KARG%"
+set "MGPU_OUT_FOLLOW_RENDER=0"
+
+echo [v2] k=%MGPU_K% credit=%MGPU_CREDIT%  logs -> %LOGS%\c_v2_out.log
+echo (game must be running with the SAME MGPU_K / MGPU_CREDIT; close this window to stop)
+"%BIN%\mgpu_consumer_v2.exe" > "%LOGS%\c_v2_out.log" 2> "%LOGS%\c_v2_err.log"
+echo [OK] v2 exited. run 35_v2_report.bat
+pause

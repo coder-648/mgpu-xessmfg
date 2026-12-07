@@ -1,0 +1,1 @@
+/usr/bin/c++ -O3 -DNDEBUG CMakeFiles/mgpu_fg_contract_tests.dir/test_fg_contract.cpp.o -o mgpu_fg_contract_tests  ../libmgpu_core.a 

@@ -1,0 +1,15 @@
+@echo off
+chcp 65001 >nul
+rem ============================================================================
+rem  62_v2_osd_off.bat  —— 只关 OSD（其余与基线相同）
+rem
+rem    目的: 单独量化"独立 layered OSD 窗口"对呈现路径的影响
+rem      · 若 present/p99 明显变化 -> OSD 在破坏 DWM direct flip（也压垮 VRR）
+rem      · 若基本不变            -> OSD 无罪，问题只在 present 模式
+rem    输出:  logs\v2_62_v2_osd_off.log
+rem ============================================================================
+set "MGPU_V2_TEARING=1"
+set "MGPU_V2_CADENCE=1"
+set "MGPU_V2_LATENCY=0"
+set "MGPU_NO_OSD=1"
+call "%~dp0_v2_ab_run.bat" 62_v2_osd_off 30 auto 0 0

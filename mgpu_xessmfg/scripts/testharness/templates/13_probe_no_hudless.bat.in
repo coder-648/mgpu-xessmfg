@@ -1,0 +1,37 @@
+@echo off
+rem ============================================================================
+rem  13_probe_no_hudless.bat
+rem  变体 2：MGPU_TAG_HUDLESS=0 —— 关掉 UI/HUDless 支撑域 patch
+rem  目的：看 UI patch 的 GPU 成本是否吃掉 Present 预算
+rem  日志：logs\probe_no_hudless_out.log
+rem ============================================================================
+setlocal EnableExtensions
+set "TEST=%~dp0"
+set "LOGS=%TEST%logs"
+if not exist "%LOGS%" mkdir "%LOGS%"
+set "MGPU_LOG_DIR=%LOGS%"
+set "MGPU_PACE=1"
+set "MGPU_CODEC=0"
+set "MGPU_UI_PATCH=1"
+set "MGPU_MARKER=0"
+set "MGPU_RECORD_COPY=2"
+set "MGPU_ADVERTISE_FG=1"
+set "MGPU_PRESENT_DEDUPE=0"
+set "MGPU_OWN_CHAIN=1"
+set "MGPU_REFRESH_HZ=120"
+set "MGPU_K=2"
+set "MGPU_XEFG_UI_MODE=0"
+set "MGPU_TAG_HUDLESS=1"
+set "MGPU_OVERLAY_LAYERED=0"
+set "MGPU_OVERLAY_HIDDEN=0"
+set "MGPU_OSD_MS=1000"
+set "MGPU_UNLOCK_MFG=1"
+set "MGPU_MFG_INTERP=3"
+
+rem ---- 变体开关 ----
+set "MGPU_TAG_HUDLESS=0"
+
+echo [probe] no_hudless  logs -> %LOGS%\probe_no_hudless_out.log
+"%TEST%bin\mgpu_consumer.exe" > "%LOGS%\probe_no_hudless_out.log" 2> "%LOGS%\probe_no_hudless_err.log"
+echo [OK] exited
+pause

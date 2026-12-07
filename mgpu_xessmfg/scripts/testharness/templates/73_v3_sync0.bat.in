@@ -1,0 +1,16 @@
+@echo off
+chcp 65001 >nul
+rem ============================================================================
+rem  73_v3_sync0.bat -- A/B: same as 71 but Present(0,0) (no vsync)
+rem
+rem  use it to tell whether sync=1 is actually paced by VRR:
+rem    71 (sync=1) present ~5ms  vs  73 (sync=0) present ~2ms
+rem    -> if 71 is much larger, sync=1 is waiting on a fixed refresh (no VRR)
+rem ============================================================================
+set "KARG=%~1"
+if "%KARG%"=="" set "KARG=3"
+set "MGPU_V3_WIN_FULL=1"
+set "MGPU_V3_SYNC=0"
+set "MGPU_V3_BUFFERS=0"
+set "MGPU_V3_OSD=0"
+call "%~dp0_v3_run.bat" 73_v3_sync0 30 auto %KARG% 4

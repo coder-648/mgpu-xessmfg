@@ -1,0 +1,27 @@
+@echo off
+rem ============================================================================
+rem  mgpu env setup: locate VS2022 (BuildTools/Community) + cmake + Windows Kits (fxc)
+rem  called by 01_build.bat / _build_once.bat (call "%~dp0env_setup.bat").
+rem ============================================================================
+set "VSWHERE=%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe"
+set "VSPATH="
+if exist "%VSWHERE%" (
+  for /f "usebackq delims=" %%i in (`"%VSWHERE%" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VSPATH=%%i"
+)
+if not defined VSPATH if exist "%ProgramFiles(x86)%\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat" set "VSPATH=%ProgramFiles(x86)%\Microsoft Visual Studio\2022\BuildTools"
+if not defined VSPATH if exist "%ProgramFiles%\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars64.bat" set "VSPATH=%ProgramFiles%\Microsoft Visual Studio\2022\Community"
+if not defined VSPATH (
+  echo [env] Visual Studio 2022 not found
+  exit /b 1
+)
+call "%VSPATH%\VC\Auxiliary\Build\vcvars64.bat" >nul
+set "PATH=%VSPATH%\Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin;%PATH%"
+
+set "WINKIT="
+for /d %%d in ("%ProgramFiles(x86)%\Windows Kits\10\bin\10.*") do set "WINKIT=%%~d"
+if defined WINKIT set "PATH=%WINKIT%\x64;%PATH%"
+
+echo [env] VS     = %VSPATH%
+where cmake >nul 2>&1 && (echo [env] cmake  = ok) || (echo [env] cmake  = MISSING)
+where fxc   >nul 2>&1 && (echo [env] fxc    = ok) || (echo [env] fxc    = MISSING)
+exit /b 0

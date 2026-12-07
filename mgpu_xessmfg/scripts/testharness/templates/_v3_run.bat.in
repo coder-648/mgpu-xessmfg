@@ -1,0 +1,93 @@
+@echo off
+chcp 65001 >nul
+rem ============================================================================
+rem  _v3_run.bat  (internal runner for 70/71 - run those instead)
+rem    args: %1 = name   %2 = seconds   %3 = MGPU_V2_COLOUR_MODE (empty = auto)
+rem          %4 = MGPU_K (0 = 三态自动)   %5 = MGPU_INFLIGHT (0 = auto)
+rem    requires: mgpu_consumer_v3.exe built, game ALREADY running (03b_...)
+rem    does: start v3 for N seconds -> kill -> archive logs\v3_<name>.log
+rem  ref: docs/rewrite/27_CONSUMER_V3.md (single thread + own swapchain + VRR)
+rem ============================================================================
+setlocal EnableExtensions
+set "TEST=%~dp0"
+set "BIN=%TEST%bin"
+set "LOGS=%TEST%logs"
+set "GAME=E:\SteamLibrary\steamapps\common\Cyberpunk 2077\bin\x64"
+set "NAME=%~1"
+set "SEC=%~2"
+set "CMODE=%~3"
+set "KARG=%~4"
+set "INFL=%~5"
+if "%NAME%"=="" set "NAME=auto"
+if "%SEC%"==""  set "SEC=20"
+if "%KARG%"=="" set "KARG=0"
+if not exist "%LOGS%" mkdir "%LOGS%"
+if not exist "%BIN%\mgpu_consumer_v3.exe" (
+    echo [FAIL] %BIN%\mgpu_consumer_v3.exe missing - run 01_build.bat
+    pause
+    exit /b 1
+)
+set "RUNNING="
+for /f "delims=" %%a in ('tasklist /fi "imagename eq Cyberpunk2077.exe" 2^>nul ^| find /i "Cyberpunk2077.exe"') do set "RUNNING=1"
+if not defined RUNNING (
+    echo [FAIL] the game is not running.
+    echo        run 03b_run_game_credit.bat first, load a save, then come back.
+    pause
+    exit /b 1
+)
+
+set "MGPU_LOG_DIR=%LOGS%"
+set "MGPU_PACE=1"
+rem kill stale consumer instances: they keep bin\mgpu_consumer_v3.exe locked,
+rem so 01_build copy fails silently and the old binary keeps running.
+taskkill /F /IM mgpu_consumer_v3.exe >nul 2>&1
+timeout /t 1 /nobreak >nul
+rem §27.17 when MV/depth are transmitted at reduced size, mirror lock_frame:
+rem copy the slot into a local pool texture first, then upsample from that copy
+rem (SRV straight on the shared-heap slot is not safe).
+set "MGPU_V2_RING_UPSCALE=0"
+set "MGPU_CODEC=0"
+set "MGPU_UI_PATCH=1"
+set "MGPU_MARKER=0"
+set "MGPU_RECORD_COPY=2"
+set "MGPU_CREDIT=1"
+set "MGPU_INFLIGHT=0"
+set "MGPU_REFRESH_HZ=120"
+set "MGPU_K=%KARG%"
+if not "%INFL%"=="" set "MGPU_INFLIGHT=%INFL%"
+set "MGPU_OUT_FOLLOW_RENDER=0"
+rem §27.11 typed decode variants have no prebuilt CSO -> allow dev compile
+set "MGPU_DEV_D3DCOMPILE=1"
+rem  JSONL metrics (same env name as v2 so old stats still work)
+set "MGPU_V2_JSONL=%LOGS%\%NAME%_metrics.jsonl"
+if not "%CMODE%"=="" set "MGPU_V2_COLOUR_MODE=%CMODE%"
+
+echo ============================================================
+echo  v3 run: name=%NAME%  %SEC%s  colour_mode=%CMODE%  k=%MGPU_K%  inflight=%INFL%
+echo  env: WIN_FULL=%MGPU_V3_WIN_FULL% SYNC=%MGPU_V3_SYNC% TEARING=%MGPU_V3_TEARING% BUFFERS=%MGPU_V3_BUFFERS% OSD=%MGPU_V3_OSD%
+if "%CMODE%"=="" echo  (colour mode = auto-detect)
+echo ============================================================
+del "%LOGS%\c_v3_out.log" 2>nul
+echo capturing %SEC%s ...
+start "v3_%NAME%" /min cmd /c ""%BIN%\mgpu_consumer_v3.exe" > "%LOGS%\c_v3_out.log" 2>&1"
+set /a LEFT=%SEC%
+:v3wait
+if %LEFT% LEQ 0 goto v3done
+set "STEP=10"
+if %LEFT% LSS 10 set "STEP=%LEFT%"
+powershell -NoProfile -Command "Start-Sleep -Seconds %STEP%"
+set /a LEFT=%LEFT%-STEP
+echo   ... %LEFT%s left
+goto v3wait
+:v3done
+taskkill /f /im mgpu_consumer_v3.exe >nul 2>&1
+powershell -NoProfile -Command "Start-Sleep -Seconds 1"
+if exist "%LOGS%\c_v3_out.log" copy /y "%LOGS%\c_v3_out.log" "%LOGS%\v3_%NAME%.log" >nul
+echo.
+echo ---- swapchain / sync line ----
+findstr /c:"[v3] swapchain=" /c:"[v3] CreateSwapChain" /c:"[v3] DirectComposition" "%LOGS%\c_v3_out.log" 2>nul
+echo ---- last [v3] lines (ps / present / bb / n) ----
+powershell -NoProfile -Command "Get-Content '%LOGS%\c_v3_out.log' -ErrorAction SilentlyContinue | Where-Object { $_ -like '[[]v3[]] k=*' } | Select-Object -Last 3"
+echo.
+echo [saved] %LOGS%\v3_%NAME%.log
+pause

@@ -1,0 +1,42 @@
+@echo off
+rem ============================================================================
+rem  _run_consumer_capture.bat: run the consumer with stdout/stderr redirected
+rem  to logs\c_out.log / c_err.log (so the run can be analysed afterwards).
+rem  Same env as 04_run_consumer.bat. Close this window to stop the consumer.
+rem ============================================================================
+setlocal EnableExtensions
+set "TEST=%~dp0"
+set "BIN=%TEST%bin"
+set "LOGS=%TEST%logs"
+if not exist "%LOGS%" mkdir "%LOGS%"
+
+set "MGPU_LOG_DIR=%LOGS%"
+set "MGPU_PACE=1"
+set "MGPU_CODEC=0"
+set "MGPU_UI_PATCH=1"
+set "MGPU_MARKER=0"
+set "MGPU_RECORD_COPY=2"
+set "MGPU_ADVERTISE_FG=1"
+set "MGPU_PRESENT_DEDUPE=0"
+set "MGPU_OWN_CHAIN=1"
+set "MGPU_UNCAPPED_PRESENT=1"
+set "MGPU_REFRESH_HZ=120"
+set "MGPU_K=2"
+set "MGPU_XEFG_UI_MODE=0"
+set "MGPU_OUT_FOLLOW_RENDER=0"
+set "MGPU_TAG_HUDLESS=1"
+set "MGPU_RELAY_INPUT=0"
+set "MGPU_OVERLAY_LAYERED=0"
+set "MGPU_OVERLAY_HIDDEN=0"
+set "MGPU_OSD_CORNER=top"
+set "MGPU_WGC_PROBE=0"
+set "MGPU_NO_OSD=0"
+set "MGPU_OSD_MS=1000"
+set "MGPU_UNLOCK_MFG=1"
+set "MGPU_MFG_INTERP=3"
+
+echo consumer capture: stdout -> %LOGS%\c_out.log ; close this window to stop
+echo (start the game first and load a save; OSD stays visible)
+"%BIN%\mgpu_consumer.exe" > "%LOGS%\c_out.log" 2> "%LOGS%\c_err.log"
+echo [OK] consumer exited. logs in %LOGS%
+pause

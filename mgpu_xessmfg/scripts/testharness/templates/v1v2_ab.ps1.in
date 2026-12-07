@@ -1,0 +1,39 @@
+# v1 vs v2 side-by-side (23_TESTHARNESS 23.10)  ASCII only
+param([string]$Logs = "$PSScriptRoot\logs", [string]$V1 = "c_credit_out.log", [string]$V2 = "v2_47_v2_k3.log")
+function Avg($l){ if($null -eq $l -or $l.Count -eq 0){return 0} else { return ($l | Measure-Object -Average).Average } }
+$rows=@()
+# ---- v1: [rate] + [perf] ----
+$p1=Join-Path $Logs $V1
+if(Test-Path $p1){
+  $acq=New-Object System.Collections.Generic.List[double]; $ps=New-Object System.Collections.Generic.List[double]
+  $pu=New-Object System.Collections.Generic.List[double]; $pr=New-Object System.Collections.Generic.List[double]
+  foreach($line in Get-Content $p1){
+    if($line -match "^\[rate\]"){ if($line -match " acq=(\d+)"){$acq.Add([double]$Matches[1])} if($line -match " ps=(\d+)"){$ps.Add([double]$Matches[1])} if($line -match " pub=(\d+)"){$pu.Add([double]$Matches[1])} }
+    if($line -match "^\[perf\]"){ if($line -match "present=([0-9.]+)ms"){$pr.Add([double]$Matches[1])} }
+  }
+  $sk=5
+  function SS($l){ if($l.Count -le $sk){ return $l } else { return $l.GetRange($sk, $l.Count-$sk) } }
+  $rows += [pscustomobject]@{ Version="v1"; Pub=[math]::Round((Avg (SS $pu)),1); Acq=[math]::Round((Avg (SS $acq)),1); Ps=[math]::Round((Avg (SS $ps)),1); PresentMs=[math]::Round((Avg (SS $pr)),2) }
+}
+# ---- v2: [v2] lines ----
+$p2=Join-Path $Logs $V2
+if(Test-Path $p2){
+  $acq=New-Object System.Collections.Generic.List[double]; $ps=New-Object System.Collections.Generic.List[double]
+  $pu=New-Object System.Collections.Generic.List[double]; $pr=New-Object System.Collections.Generic.List[double]
+  foreach($line in Get-Content $p2){
+    if($line -notmatch "^\[v2\] acq="){ continue }
+    if($line -match "acq=(\d+)"){$acq.Add([double]$Matches[1])}
+    if($line -match " pub=(\d+)"){$pu.Add([double]$Matches[1])}
+    if($line -match " ps=(\d+)"){$ps.Add([double]$Matches[1])}
+    if($line -match "present=([0-9.]+)ms"){$pr.Add([double]$Matches[1])}
+  }
+  $sk2=5
+  function SS2($l){ if($l.Count -le $sk2){ return $l } else { return $l.GetRange($sk2, $l.Count-$sk2) } }
+  $rows += [pscustomobject]@{ Version="v2"; Pub=[math]::Round((Avg (SS2 $pu)),1); Acq=[math]::Round((Avg (SS2 $acq)),1); Ps=[math]::Round((Avg (SS2 $ps)),1); PresentMs=[math]::Round((Avg (SS2 $pr)),2) }
+}
+if($rows.Count -eq 0){ Write-Host "[ab] no logs found ($V1 / $V2)"; exit 1 }
+Write-Host ""; Write-Host "=== v1 vs v2 ==="
+$rows | Format-Table -AutoSize | Out-String -Width 120 | Write-Host
+foreach($r in $rows){ Write-Host ("[ab] {0}: pub={1} acq={2} ps={3} present={4}ms" -f $r.Version,$r.Pub,$r.Acq,$r.Ps,$r.PresentMs) }
+Write-Host ""
+Write-Host "read: v2 at k=3 should show acq=pub=ps=40 and present<5ms (out=120)."

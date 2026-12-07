@@ -1,0 +1,183 @@
+# ============================================================================
+#  mgpu_xessmfg / scripts / testharness / templates / v2_report.ps1
+#  P2  logs\c_v2_out.log  `[v2]`  + producer  `credit:`
+#   ASCII only (PowerShell 5.1 reads BOM-less .ps1 as ANSI).
+#   called by 35_v2_report.bat
+# ============================================================================
+param(
+    [string]$Logs = "$PSScriptRoot\logs",
+    [string]$V2Log = "c_v2_out.log",
+    [string]$ProducerLog = "xess_mfg_producer.log"
+)
+
+function Avg($l) { if ($null -eq $l -or $l.Count -eq 0) { return 0 } else { return ($l | Measure-Object -Average).Average } }
+
+$p = Join-Path $Logs $V2Log
+if (-not (Test-Path $p)) {
+    Write-Host "[v2] missing log: $p  (run 34_run_consumer_v2.bat first)"
+    exit 1
+}
+$acq = New-Object System.Collections.Generic.List[double]
+$pub = New-Object System.Collections.Generic.List[double]
+$ps  = New-Object System.Collections.Generic.List[double]
+$ring = New-Object System.Collections.Generic.List[double]
+$pool = New-Object System.Collections.Generic.List[double]
+$pres = New-Object System.Collections.Generic.List[double]
+$pmax = New-Object System.Collections.Generic.List[double]
+$prep = New-Object System.Collections.Generic.List[double]
+$d    = New-Object System.Collections.Generic.List[double]
+$stall = New-Object System.Collections.Generic.List[double]
+$drop = New-Object System.Collections.Generic.List[double]
+$ackto = New-Object System.Collections.Generic.List[double]
+$jmp = New-Object System.Collections.Generic.List[double]
+$rt  = New-Object System.Collections.Generic.List[double]
+$med = New-Object System.Collections.Generic.List[double]
+$n   = New-Object System.Collections.Generic.List[double]
+$lines = 0
+foreach ($line in Get-Content $p) {
+    if ($line -notmatch '^\[v[23]\] k=') { continue }
+    $lines++
+    if ($line -match 'acq=(\d+)')      { $acq.Add([double]$Matches[1]) }
+    if ($line -match ' pub=(\d+)')     { $pub.Add([double]$Matches[1]) }
+    if ($line -match ' ps=(\d+)')      { $ps.Add([double]$Matches[1]) }
+    if ($line -match ' ring=(\d+)')    { $ring.Add([double]$Matches[1]) }
+    if ($line -match ' pool=(\d+)')    { $pool.Add([double]$Matches[1]) }
+    if ($line -match ' present=([0-9.]+)ms') { $pres.Add([double]$Matches[1]) }
+    if ($line -match ' pmax=([0-9.]+)ms')    { $pmax.Add([double]$Matches[1]) }
+    if ($line -match ' prep=(\d+)us')  { $prep.Add([double]$Matches[1]) }
+    if ($line -match ' D=([0-9.]+)')   { $d.Add([double]$Matches[1]) }
+    if ($line -match ' stall=(\d+)')   { $stall.Add([double]$Matches[1]) }
+    if ($line -match ' drop=(\d+)')    { $drop.Add([double]$Matches[1]) }
+    if ($line -match ' prepto=(\d+)')  { $ackto.Add([double]$Matches[1]) }
+    if ($line -match ' rt=([0-9.]+)')   { $rt.Add([double]$Matches[1]) }
+    if ($line -match ' med=([0-9.]+)')  { $med.Add([double]$Matches[1]) }
+    if ($line -match ' n=(\d+)')        { $n.Add([double]$Matches[1]) }
+    if ($line -match ' jmp=(\d+)')     { $jmp.Add([double]$Matches[1]) }
+}
+if ($lines -eq 0) {
+    Write-Host "[v2/v3] no '[v2] acq=' lines in $V2Log"
+    Write-Host "     -> v2 died early? check $V2Log and c_v2_err.log"
+    exit 1
+}
+$skip = [math]::Min($lines - 1, 5)
+$cnt = $lines - $skip
+function Steady($l) { if ($l.Count -le $skip) { return $l } else { return $l.GetRange($skip, [math]::Min($cnt, $l.Count - $skip)) } }
+
+$acqA = [math]::Round((Avg (Steady $acq)), 1)
+$pubA = [math]::Round((Avg (Steady $pub)), 1)
+$psA  = [math]::Round((Avg (Steady $ps)), 1)
+$gap  = [math]::Round($pubA - $acqA, 1)
+
+$pPath = Join-Path $Logs $ProducerLog
+$pLive = 0; $pLead = 0; $pStall = 0; $pInflight = 0
+if (Test-Path $pPath) {
+    $all = Get-Content $pPath
+    $st = 0
+    for ($i = $all.Count - 1; $i -ge 0; $i--) { if ($all[$i] -match '^start: ') { $st = $i; break } }
+    for ($i = $st; $i -lt $all.Count; $i++) {
+        $ln = $all[$i]
+        if ($ln -notmatch '^credit: live=1') { continue }
+        $pLive++
+        if ($ln -match ' lead=(\d+)')     { $v = [int]$Matches[1]; if ($v -gt $pLead) { $pLead = $v } }
+        if ($ln -match 'inflight=(\d+)')  { $v = [int]$Matches[1]; if ($v -gt $pInflight) { $pInflight = $v } }
+        if ($ln -match ' stall=(\d+) ')   { $pStall = [int]$Matches[1] }
+    }
+}
+
+Write-Host ""
+# ---- 平滑度（[v2] smt 行，§26.19）----
+$s_p50 = New-Object System.Collections.Generic.List[double]
+$s_p99 = New-Object System.Collections.Generic.List[double]
+$s_max = New-Object System.Collections.Generic.List[double]
+$s_jit = New-Object System.Collections.Generic.List[double]
+$s_cv  = New-Object System.Collections.Generic.List[double]
+$s_sc  = New-Object System.Collections.Generic.List[double]
+$s_hit = 0
+$s_n   = 0
+foreach ($line in Get-Content $p) {
+    if ($line -notmatch '^\[v[23]\] smt ') { continue }
+    $s_n++
+    if ($line -match ' p50=([0-9.]+)') { $s_p50.Add([double]$Matches[1]) }
+    if ($line -match ' p99=([0-9.]+)') { $s_p99.Add([double]$Matches[1]) }
+    if ($line -match ' max=([0-9.]+)') { $s_max.Add([double]$Matches[1]) }
+    if ($line -match ' jit=([0-9.]+)') { $s_jit.Add([double]$Matches[1]) }
+    if ($line -match ' cv=([0-9.]+)')  { $s_cv.Add([double]$Matches[1]) }
+    if ($line -match ' sc=([0-9.]+)')  { $s_sc.Add([double]$Matches[1]) }
+    if ($line -match ' hit=(\d+)')     { $s_hit += [int]$Matches[1] }
+}
+
+Write-Host ""
+Write-Host "=== P2 (consumer v2) report ==="
+Write-Host ("  seconds                 : {0}  (steady = last {1})" -f $lines, $cnt)
+Write-Host ("  pub  /s                 : {0}" -f $pubA)
+Write-Host ("  acq  /s                 : {0}" -f $acqA)
+Write-Host ("  ps   /s (present)       : {0}      <- target 60 (k=2) / 40 (k=3)" -f $psA)
+Write-Host ("  acq - pub               : {0}      <- target |gap| <= 1" -f $gap)
+Write-Host ("  ring depth (avg/max)    : {0} / {1}" -f ([math]::Round((Avg $ring), 2)), $(if ($ring.Count) { ($ring | Measure-Object -Maximum).Maximum } else { 0 }))
+Write-Host ("  free pools (avg/min)    : {0} / {1}" -f ([math]::Round((Avg $pool), 2)), $(if ($pool.Count) { ($pool | Measure-Object -Minimum).Minimum } else { 0 }))
+Write-Host ("  present avg / pmax      : {0}ms / {1}ms   <- target < 10ms" -f ([math]::Round((Avg $pres), 2)), $(if ($pmax.Count) { ($pmax | Measure-Object -Maximum).Maximum } else { 0 }))
+Write-Host ("  prep wait avg us        : {0}      (A: producer fence + copy + upscale)" -f ([math]::Round((Avg $prep), 0)))
+Write-Host ("  D ms                    : {0}" -f ([math]::Round((Avg $d), 2)))
+Write-Host ("  drop / prepto / jmp     : {0} / {1} / {2}   <- all should be ~0" -f ([math]::Round((Avg $drop), 1)), ([math]::Round((Avg $ackto), 1)), ([math]::Round((Avg $jmp), 1)))
+# ---- 平滑度判定（§26.19）----
+$smoothOk = $false
+if ($s_n -gt 0) {
+    $p50A = [math]::Round((Avg $s_p50), 2)
+    $p99A = [math]::Round((Avg $s_p99), 2)
+    $maxM = if ($s_max.Count) { ($s_max | Measure-Object -Maximum).Maximum } else { 0 }
+    $jitA = [math]::Round((Avg $s_jit), 2)
+    $cvA  = [math]::Round((Avg $s_cv), 3)
+    $scA  = [math]::Round((Avg $s_sc), 2)
+    $hitRate = if ($s_n -gt 0) { [math]::Round($s_hit / $s_n, 2) } else { 0 }
+    Write-Host ""
+    Write-Host "--- smoothness (presentation interval) ---"
+    Write-Host ("  interval p50 / p99 / max: {0}ms / {1}ms / {2}ms" -f $p50A, $p99A, $maxM)
+    Write-Host ("  jitter / cv             : {0}ms / {1}   <- cv<=0.05 平滑" -f $jitA, $cvA)
+    Write-Host ("  score p99/p50           : {0}            <- <=1.15 平滑 / >1.5 顿挫" -f $scA)
+    Write-Host ("  hitch total / per-sec   : {0} / {1}      <- <=1/sec is smooth" -f $s_hit, $hitRate)
+    $smoothOk = ($scA -le 1.15) -and ($cvA -le 0.05) -and ($hitRate -le 1.0)
+    if ($smoothOk) { Write-Host "  [PASS] smooth: tail interval stable" }
+    else { Write-Host "  [WARN] not smooth: see ring/drop/skip/prepto and smt max" }
+} else {
+    Write-Host "[v2/v3] no '[v2] smt' lines -> old binary or run shorter than 2s"
+}
+# ---- feed budget / fractional batch (26.20 / 26.21) ----
+$budgetOk = $false
+if ($rt.Count -gt 0) {
+    $rtA  = [math]::Round((Avg $rt), 2)
+    $medA = [math]::Round((Avg $med), 2)
+    $nMin = if ($n.Count) { ($n | Measure-Object -Minimum).Minimum } else { 0 }
+    $nMax = if ($n.Count) { ($n | Measure-Object -Maximum).Maximum } else { 0 }
+    $nA   = [math]::Round((Avg $n), 2)
+    $presA = [math]::Round((Avg $pres), 2)
+    $presentBlocking = ($presA -gt 5.0)
+    Write-Host ""
+    Write-Host "--- feed budget / fractional batch ---"
+    Write-Host ("  rt (fed budget)         : {0}ms    med (game clock): {1}ms" -f $rtA, $medA)
+    Write-Host ("  n per batch min/max/avg : {0} / {1} / {2}   <- mixing (e.g. 3..4) = cadence active" -f $nMin, $nMax, $nA)
+    Write-Host ("  present avg             : {0}ms    <- >5ms means Present is blocking" -f $presA)
+    if ($presentBlocking) {
+        Write-Host "  [FAIL] Present blocks: the A/B design cannot tolerate it (ring/pool starve -> credit throttles the game)"
+    } elseif (($nMax - $nMin) -ge 1) {
+        Write-Host "  [PASS] budget fed + fractional batch mixing (vblank quantization thinning removed)"
+        $budgetOk = $true
+    } elseif ($nMax -le 1) {
+        Write-Host "  [INFO] no n column (old binary)"
+        $budgetOk = $true
+    } else {
+        Write-Host "  [WARN] n constant: fine only if med is close to k*vblank"
+        $budgetOk = $true
+    }
+} else {
+    Write-Host "[v2/v3] no rt=/med= columns -> old binary"
+}
+if ($pLive -gt 0) {
+    Write-Host ("[producer] credit live secs: {0}  lead(max)={1} inflight(max)={2} stall(last)={3}" -f $pLive, $pLead, $pInflight, $pStall)
+} else {
+    Write-Host "[producer] no 'credit: live=1' -> MGPU_CREDIT mismatch (producer side)"
+}
+
+Write-Host ""
+$ok = ([math]::Abs($gap) -le 1.5) -and ($pLive -gt 0) -and $smoothOk -and $budgetOk
+if ($ok) { Write-Host "[PASS] acq~=pub with credit live, smoothness OK" }
+else { Write-Host "[WARN] gap too big / credit not live / not smooth -> see drops/prepto/jmp and smt" }

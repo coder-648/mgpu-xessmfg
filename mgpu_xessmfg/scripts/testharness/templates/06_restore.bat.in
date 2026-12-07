@@ -1,0 +1,54 @@
+@echo off
+chcp 65001 >nul
+setlocal EnableExtensions
+set "TEST=%~dp0"
+set "GAME=E:\SteamLibrary\steamapps\common\Cyberpunk 2077\bin\x64"
+set "BAK=%TEST%backup\game"
+
+echo ============================================================
+echo  mgpu Track B - 06 restore (game dir -> before 02_deploy)
+echo ============================================================
+tasklist /fi "imagename eq Cyberpunk2077.exe" 2>nul | find /i "Cyberpunk2077.exe" >nul && (
+  echo [FAIL] close Cyberpunk2077.exe first & pause & exit /b 1
+)
+if not exist "%BAK%" (echo [FAIL] no backup dir: %BAK% & pause & exit /b 1)
+
+echo === restore backed-up files ===
+for %%f in (dxgi.dll nvngx_dlssg.dll fakerFG.dll xess_mfg_producer.dll) do (
+  if exist "%BAK%\%%f" (
+    copy /y "%BAK%\%%f" "%GAME%\%%f" >nul && echo [restore] %%f
+  )
+)
+
+echo === remove files we added that had no backup ===
+for %%f in (dxgi.dll nvngx_dlssg.dll fakerFG.dll xess_mfg_producer.dll) do (
+  if not exist "%BAK%\%%f" (
+    if exist "%GAME%\%%f" ( del /q "%GAME%\%%f" && echo [remove] %%f )
+  )
+)
+if exist "%GAME%\shaders\colour_convert.cso" (
+  del /q "%GAME%\shaders\colour_convert.cso" 2>nul
+  del /q "%GAME%\shaders\hudless_reconstruct.cso" 2>nul
+  del /q "%GAME%\shaders\codec_encode.cso" 2>nul
+  del /q "%GAME%\shaders\codec_decode.cso" 2>nul
+  del /q "%GAME%\shaders\xm_marker.cso" 2>nul
+  del /q "%GAME%\shaders\ui_synth.cso" 2>nul
+  rd "%GAME%\shaders" 2>nul
+  echo [remove] shaders\*.cso
+)
+
+echo === xess runtime (plan A artifacts) ===
+for %%x in (libxess_fg.dll libxell.dll libxess.dll) do (
+  if exist "%BAK%\%%x" ( copy /y "%BAK%\%%x" "%GAME%\%%x" >nul ) else ( if exist "%GAME%\%%x" del /q "%GAME%\%%x" )
+)
+
+echo === verify (SHA256) ===
+for %%f in (dxgi.dll nvngx_dlssg.dll) do (
+  if exist "%GAME%\%%f" (
+    echo -- %%f
+    certutil -hashfile "%GAME%\%%f" SHA256 | find /v ":"
+  )
+)
+echo.
+echo [OK] restore done. If the game still fails to start, use Steam "verify integrity".
+pause

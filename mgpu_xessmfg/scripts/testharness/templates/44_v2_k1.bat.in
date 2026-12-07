@@ -1,0 +1,9 @@
+@echo off
+chcp 65001 >nul
+rem ============================================================================
+rem  44_v2_k1   (k=1 (no interpolation, output=input) - proves the GPU ceiling)
+rem    k=1 inflight=auto
+rem    game must already be running; only the consumer is restarted.
+rem    output: logs\v2_44_v2_k1.log
+rem ============================================================================
+call "%~dp0_v2_ab_run.bat" 44_v2_k1 20 auto 1 0

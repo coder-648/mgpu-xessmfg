@@ -1,0 +1,159 @@
+// ============================================================================
+//  mgpu_xessmfg / transport / xm_consumer.h  （Windows，Track B 消费端）
+//
+//  读自有协议 v1：按名打开 producer 的共享纹理/跨卡 fence；配对(12-bit frame_id)；
+//  wait_ready(fence→published) + copy_to_local（D7 唯一接口）；相机由 view_to_clip 分解。
+//  接口与 DfConsumer 一致，便于 consumer_main 直接替换。
+// ============================================================================
+#pragma once
+#ifdef _WIN32
+#include <windows.h>
+#include <d3d12.h>
+#include <wrl/client.h>
+#include <vector>
+#include "mgpu/proto/camera.h"
+#include "mgpu/transport/pair_source.h"
+#include "mgpu/transport/xm_protocol.h"
+
+namespace mgpu::fg {
+
+class XmConsumer : public IPairSource {
+public:
+    bool init(ID3D12Device* device, const wchar_t* name = nullptr);
+    void shutdown();
+
+    bool acquire(uint32_t& out_slot, uint64_t& out_seq, uint32_t& out_frame_id);
+    // 预取用：不要求槽 fence 已完成（Present 前再 wait_ready）。
+    // acquire() 会跳过未完成的槽；用它做 pending 会在 due 时“看起来没数据”，
+    // 造成 present 比输入少 ~10%（实测 35 vs 39）。
+    bool acquire_any(uint32_t& out_slot, uint64_t& out_seq, uint32_t& out_frame_id);
+    // 26_CONSUMER_V2 §26.12 `acquire_next()`：**严格 FIFO**（key 递增）。
+    // 与 acquire_any(fifo=true) 的差别：这是 v2 的正式接口，不做“取最新”回退，
+    // 跳跃量记进 jumped()（v2 的 INV-8：稳态必须是 0）。
+    bool acquire_next(uint32_t& out_slot, uint64_t& out_seq, uint32_t& out_frame_id);
+    // 26_CONSUMER_V2 §26.12 的 `acquire_next()` 语义（FIFO）：
+    //   false（默认）= 取**最新** publication（v1 行为，延迟最低但会跳过中间帧）；
+    //   true         = 取**最旧**的未消费 publication（key 递增，跳过数降到 0）。
+    // 由 `MGPU_ACQUIRE_FIFO=1` 打开；v1 默认路径完全不变。
+    void set_fifo(bool on) { fifo_ = on; }
+    bool fifo() const { return fifo_; }
+    // 累计“被跳过”的 publication 数（best_key - last_ - 1 之和）。
+    // fifo 模式下应停在 0（除会话重置/槽被覆盖之外）。
+    uint64_t jumped() const { return jumped_; }
+    void ack(uint64_t seq) override;
+    PairHit pair(const PairQuery& q) const override;
+
+    ID3D12Resource* mv(uint32_t slot) const {
+        return (slot < mv_.size()) ? mv_[slot].Get() : nullptr;
+    }
+    // 标题提供的 UI 颜色（RGBA8）与干净 HUDless（R10）；没有则为 nullptr。
+    ID3D12Resource* ui(uint32_t slot) const {
+        return (ui_.empty()) ? nullptr : ui_[slot % ui_.size()].Get();
+    }
+    // 只有 producer 真的拷贝了 UI（frame flags 带 kFrameHasUi）才可信。
+    bool ui_valid(uint32_t slot) const {
+        if (c_ == nullptr || ui_.empty() || slot >= xm::kMaxSlots) { return false; }
+        return (c_->frames[slot].flags & xm::kFrameHasUi) != 0u;
+    }
+    ID3D12Resource* hudless(uint32_t slot) const {
+        return (dh_.empty()) ? nullptr : dh_[slot % dh_.size()].Get();
+    }
+    uint32_t ui_slots() const { return static_cast<uint32_t>(ui_.size()); }
+    uint32_t hudless_slots() const { return static_cast<uint32_t>(dh_.size()); }
+
+    ID3D12Resource* depth(uint32_t slot) const {
+        return (slot < dp_.size()) ? dp_[slot].Get() : nullptr;
+    }
+    ID3D12Resource* mv_local() const { return mv_local_.Get(); }
+    ID3D12Resource* depth_local() const { return depth_local_.Get(); }
+    CameraFrame camera(uint32_t slot) const;
+
+    uint32_t slots() const { return slots_; }
+    uint64_t head() const { return last_; }
+    // P1-7：本次 consumer 写入的会话 token（producer 据此判断“新会话”）。
+    uint64_t session() const { return session_; }
+
+    ID3D12Fence* fence(uint32_t slot) const;
+    uint64_t fence_value(uint32_t slot) const;
+    uint64_t frame_qpc_ms(uint32_t slot) const {
+        return (c_ != nullptr && slot < xm::kMaxSlots) ? c_->frames[slot].qpc_ms : 0ull;
+    }
+    uint64_t frame_qpc_us(uint32_t slot) const {
+        return (c_ != nullptr && slot < xm::kMaxSlots) ? c_->frames[slot].qpc_us : 0ull;
+    }
+    bool frame_meta(uint32_t slot, xm::XmFrameShared* out) const {
+        if (c_ == nullptr || slot >= xm::kMaxSlots || out == nullptr) { return false; }
+        *out = c_->frames[slot];
+        return true;
+    }
+    // 按 publication key 取真实 QPC 微秒（用于“相邻 publication 真实间隔”）
+    uint64_t frame_qpc_us_by_key(uint64_t key) const {
+        if (c_ == nullptr || slots_ == 0u) { return 0ull; }
+        const uint32_t s = static_cast<uint32_t>(key % slots_);
+        if (s >= xm::kMaxSlots) { return 0ull; }
+        return (c_->frames[s].frame_key == key) ? c_->frames[s].qpc_us : 0ull;
+    }
+    // producer 累计发布数（输入速率用它做差分，不依赖我们自己的 acquire 频率）
+    uint64_t published() const { return (c_ != nullptr) ? c_->frames_published : 0ull; }
+    uint64_t max_key() const { return max_key_; }
+    uint32_t generation() const { return gen_; }
+    const char* data_name() const { return (anchor_ != nullptr) ? anchor_->data_name : "?"; }
+    bool wait_ready(uint32_t slot) const;
+    bool copy_to_local(uint32_t slot, ID3D12GraphicsCommandList* cl);
+    // §27.7 该流是否走「无损码流（buffer）」而不是像素槽（texture）
+    bool stream_codec(uint32_t stream) const {
+        return (c_ != nullptr && stream < xm::kMaxStreams && c_->streams[stream].codec != 0u);
+    }
+    // 槽资源本身（codec 时是 BUFFER；否则是 TEXTURE2D）
+    ID3D12Resource* slot_mv(uint32_t s) const { return (s < mv_.size()) ? mv_[s].Get() : nullptr; }
+    ID3D12Resource* slot_depth(uint32_t s) const { return (s < dp_.size()) ? dp_[s].Get() : nullptr; }
+    // 流的逻辑宽高（码流时槽本身是 BUFFER，不能拿 GetDesc() 当尺寸）
+    uint32_t stream_width(uint32_t stream) const {
+        return (c_ != nullptr && stream < xm::kMaxStreams) ? c_->streams[stream].width : 0u;
+    }
+    uint32_t stream_height(uint32_t stream) const {
+        return (c_ != nullptr && stream < xm::kMaxStreams) ? c_->streams[stream].height : 0u;
+    }
+    // 档位切换：producer 通过 anchor 的 generation 宣告新数据映射；这里重开。
+    bool poll_reinit(ID3D12Device* device);
+
+    // §27.16 方案A：把「池纹理」以共享句柄形式交给生产者，生产者直接把 MV/Depth
+    //   拷进池；消费者因此**零拷贝**，且 tag 给 XeFG 的仍是它认可的池资源。
+    //   失败返回 false（则回退到"生产者写槽 + 消费者拷贝"的老路径）。
+    bool publish_pools(ID3D12Device* device, ID3D12Resource* const* mv, ID3D12Resource* const* dp,
+                       uint32_t count, uint32_t w, uint32_t h);
+    uint32_t pool_count() const { return (c_ != nullptr) ? c_->pool_count : 0u; }
+    // 生产者是否已经把该池填到了 seq（相等 -> 可直接用，无需拷贝）
+    uint64_t pool_filled(uint32_t i) const {
+        return (c_ != nullptr && i < xm::kMaxPools) ? c_->pool_filled_seq[i] : 0ull;
+    }
+
+private:
+    bool open_slots();
+    bool make_local(DXGI_FORMAT fmt, uint32_t w, uint32_t h,
+                    Microsoft::WRL::ComPtr<ID3D12Resource>& out);
+
+    HANDLE                        map_ = nullptr;
+    HANDLE                        anchor_map_ = nullptr;
+    xm::XmAnchor*                 anchor_ = nullptr;
+    uint32_t                      gen_ = 0;
+    char                          cur_name_[96]{};
+    Microsoft::WRL::ComPtr<ID3D12Heap> heap_;
+    xm::XmControl*                c_ = nullptr;
+    ID3D12Device*                 dev_ = nullptr;
+    std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>> mv_, dp_;
+    std::vector<Microsoft::WRL::ComPtr<ID3D12Fence>>    fwd_;
+    std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>> ui_, dh_;
+    Microsoft::WRL::ComPtr<ID3D12Resource> mv_local_, depth_local_;
+    DXGI_FORMAT                   mvf_ = DXGI_FORMAT_UNKNOWN, df_ = DXGI_FORMAT_UNKNOWN;
+    uint32_t                      rend_w_ = 0, rend_h_ = 0;
+    uint32_t                      slots_ = 0;
+    uint64_t                      session_ = 0;   // 我们写入的 consumer_session
+    mutable uint64_t              last_ = 0;
+    mutable uint64_t              max_key_ = 0;
+    bool                          fifo_ = false;     // MGPU_ACQUIRE_FIFO（默认关 = v1）
+    mutable uint64_t              jumped_ = 0;       // 被跳过的 publication 累计
+};
+
+}  // namespace mgpu::fg
+#endif  // _WIN32

@@ -1,0 +1,44 @@
+@echo off
+setlocal EnableExtensions
+rem ===========================================================================
+rem  98_check_session.bat -- read-only summary for the 33 session-framework test.
+rem    Run 03e_run_game_auto.bat (game), load a save (DLSS FG ON), then
+rem    96_vrr_host_p29_auto.bat (host ~30s). Afterwards double-click THIS.
+rem   Pure ASCII only (cmd safety).
+rem ===========================================================================
+set "TEST=%~dp0"
+set "LOGS=%TEST%logs"
+set "HOST=%LOGS%\vrr_host_p29_auto.log"
+set "PROD=%LOGS%\xess_mfg_producer.log"
+set "PJSON=%LOGS%\xess_mfg_producer_metrics.jsonl"
+echo ============================================================
+echo  SESSION TEST SUMMARY  (role / session / action-table)
+echo  logs: %LOGS%
+echo ============================================================
+if not exist "%HOST%" (
+  echo [FAIL] host log missing: %HOST%
+  echo        run 03e_run_game_auto.bat then 96_vrr_host_p29_auto.bat first.
+  pause
+  exit /b 1
+)
+echo.
+echo ---- [host] handshake / session transitions ----
+findstr /C:"handshake" /C:"session:" "%HOST%"
+echo.
+echo ---- [host] session-shadow mismatch (expect shadow_mismatch=0) ----
+findstr /C:"shadow mismatch" "%HOST%" >nul && (echo mismatch PRESENT - inspect log) || (echo shadow_mismatch=0)
+echo.
+echo ---- [host] last rate windows (sess=.. conn=.. healthy=..) ----
+powershell -NoProfile -Command "Get-Content -LiteralPath '%HOST%' | Select-String 'rate=' | Select-Object -Last 6 | ForEach-Object { $_.Line }"
+echo.
+echo ---- [producer] session transitions (sess:) ----
+if exist "%PROD%" (findstr /C:"sess:" "%PROD%") else (echo producer log missing: %PROD%)
+echo.
+echo ---- [producer] last per-second samples (sess_phase / settling / engage) ----
+if exist "%PJSON%" (powershell -NoProfile -Command "Get-Content -LiteralPath '%PJSON%' | Select-Object -Last 6")
+echo ============================================================
+echo  EXPECT host : Searching - Handshaking - ConnectedRun ; steady sess=ConnectedRun conn=1 healthy=1 ; mismatch=0
+echo  EXPECT prod : Standalone - Attached - ConnectedRun (detached on disconnect)
+echo ============================================================
+pause
+exit /b 0

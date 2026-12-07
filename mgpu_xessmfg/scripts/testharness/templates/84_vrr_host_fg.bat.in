@@ -1,0 +1,74 @@
+@echo off
+rem ===========================================================================
+rem  84_vrr_host_fg.bat -- P2a: XeFG owns the swapchain, host presents through
+rem                        the proxy chain (k=1 passthrough, no MV/Depth yet)
+rem
+rem  What this proves (28_VRR_HOST 28.11 P2a):
+rem    - the self-built chain can be handed to XeFG (InitFromSwapChain)
+rem    - rendering/GetCurrentBackBufferIndex/Present all work on the proxy chain
+rem    - VRR still follows 1:1 through the proxy (flip ~= requested)
+rem  It does NOT interpolate yet: k>=2 needs MV/Depth tags (P2b, from the xm ring).
+rem
+rem  No game and no producer needed: the synthetic test pattern is used.
+rem  See logs\vrr_host_fg.log ; xefg/... lines are XeFG's own log (via callback).
+rem ===========================================================================
+setlocal EnableExtensions
+set "TEST=%~dp0"
+set "BIN=%TEST%bin"
+set "LOGS=%TEST%logs"
+set "LOG=%LOGS%\vrr_host_fg.log"
+if not exist "%LOGS%" mkdir "%LOGS%"
+echo === 84 vrr_host_fg start %DATE% %TIME% === > "%LOG%"
+if not exist "%BIN%\mgpu_vrr_host.exe" goto no_exe
+if not exist "%BIN%\libxess_fg.dll" echo [WARN] libxess_fg.dll missing - XeFG init will fail>>"%LOG%"
+taskkill /F /IM mgpu_vrr_host.exe >nul 2>&1
+timeout /t 1 /nobreak >nul
+
+rem ---- frame source: test pattern. set to game to try the real picture ----
+rem     (game mode also needs the game running and 03_run_game done)
+set "MGPU_HOST_SOURCE=test"
+set "MGPU_HOST_FG=1"
+rem k=1 = XeFG holds the chain but does NOT interpolate (MV/Depth are required
+rem for k>=2 and are not wired yet)
+set "MGPU_HOST_FG_K=1"
+rem XeFG's own log to stdout - this is how -4/-14/-17 get explained
+set "MGPU_HOST_FG_LOG=1"
+set "MGPU_VRR_RATES=60,90,111,120"
+set "MGPU_VRR_SECS=5"
+set "MGPU_VRR_PRESENT=auto"
+set "MGPU_HOST_BUFFERS=2"
+set "MGPU_HOST_TEARING_FLAG=0"
+set "MGPU_HOST_DEBUG_LAYER=0"
+set "MGPU_HOST_TRACE=0"
+set "MGPU_HOST_OSD=0"
+set "MGPU_HOST_JSONL=%LOGS%\vrr_host_fg.jsonl"
+
+echo ============================================================
+echo  P2a: XeFG proxy present, k=1, rates=%MGPU_VRR_RATES%
+echo  expect per rate: flip ~= rate, rpp ~= 1.00, FLIP_VRR, fg=1/1/0/0
+echo ============================================================
+pushd "%BIN%"
+"%BIN%\mgpu_vrr_host.exe" >> "%LOG%" 2>&1
+set "RC=%errorlevel%"
+popd
+(echo exit=%RC%) >> "%LOG%"
+
+echo.
+echo ---- log ----
+type "%LOG%"
+echo.
+echo [saved] %LOG%
+if not "%RC%"=="0" goto bad
+echo [OK] XeFG proxy chain works and VRR follows through it.
+goto end
+:bad
+echo [FAIL] exit=%RC%   7 = fg.init / proxy failed (check libxess_fg.dll + xefg/ lines)
+:end
+pause
+exit /b 0
+
+:no_exe
+echo [FAIL] %BIN%\mgpu_vrr_host.exe missing - run 01_build.bat>>"%LOG%"
+type "%LOG%"
+pause
+exit /b 1

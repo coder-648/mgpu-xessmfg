@@ -1,0 +1,11 @@
+@echo off
+chcp 65001 >nul
+rem ============================================================================
+rem  47_v2_k3   (k=3 (40x3) -> output target 120Hz)
+rem    k=3 inflight=auto
+rem    why: 4K + XeFG on this GPU needs ~21ms per present; 40x3 budgets 25ms
+rem         (ps=40 x 3 = 120Hz output), while 60x2 would need 16.7ms.
+rem    game must already be running; only the consumer is restarted.
+rem    output: logs\v2_47_v2_k3.log
+rem ============================================================================
+call "%~dp0_v2_ab_run.bat" 47_v2_k3 20 auto 3 0

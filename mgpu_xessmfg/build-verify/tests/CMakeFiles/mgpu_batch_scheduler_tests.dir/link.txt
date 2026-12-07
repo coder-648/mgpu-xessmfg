@@ -1,0 +1,1 @@
+/usr/bin/c++ -O3 -DNDEBUG CMakeFiles/mgpu_batch_scheduler_tests.dir/test_batch_scheduler.cpp.o -o mgpu_batch_scheduler_tests  ../libmgpu_core.a 

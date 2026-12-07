@@ -1,0 +1,24 @@
+@echo off
+chcp 65001 >nul
+rem ============================================================================
+rem  24_credit_report.bat: P1 acceptance report (parses what 23 just wrote)
+rem    in : logs\c_credit_out.log       (consumer: [rate] acq=/pub=, [stall])
+rem         logs\xess_mfg_producer.log  (producer: "credit:" line once a second)
+rem    out: acq/pub/ps/D, acq-pub gap, [stall] pub+>=3 count, inflight/link/stall
+rem         + PASS/FAIL verdict
+rem    optional: pass another log name to compare, e.g.
+rem         24_credit_report.bat c_grid_out.log     (baseline, no credit)
+rem  ref: docs/rewrite/26_CONSUMER_V2.md (26.11 P1), 23_TESTHARNESS.md (23.8)
+rem ============================================================================
+setlocal EnableExtensions
+set "TEST=%~dp0"
+set "LOGS=%TEST%logs"
+set "CONS=%~1"
+if "%CONS%"=="" set "CONS=c_credit_out.log"
+
+echo ============================================================
+echo  P1 credit report  (consumer log: %CONS%)
+echo ============================================================
+powershell -NoProfile -ExecutionPolicy Bypass -File "%TEST%credit_report.ps1" -Logs "%LOGS%" -ConsumerLog "%CONS%"
+if errorlevel 1 echo [WARN] report failed (missing logs? run 23_run_credit.bat first)
+pause

@@ -1,0 +1,23 @@
+@echo off
+chcp 65001 >nul
+rem ============================================================================
+rem  33_credit_ab.bat: P1 scenario A/B table (run 29/30/31/32 first)
+rem    in : logs\scn_t0_baseline_newest.log / scn_t1_credit_newest.log
+rem         logs\scn_t2_credit_fifo.log / scn_t3_credit_fifo_k3.log
+rem         + logs\scn_<name>_producer.log (archived per scenario)
+rem    out: one row per scenario (pub/acq/gap/jmp/ps/D/stallBig/lead/inflight)
+rem         + per-row verdict
+rem  ref: docs/rewrite/23_TESTHARNESS.md 23.9
+rem ============================================================================
+setlocal EnableExtensions
+set "TEST=%~dp0"
+set "LOGS=%TEST%logs"
+
+echo ============================================================
+echo  P1 scenario A/B
+echo ============================================================
+powershell -NoProfile -ExecutionPolicy Bypass -File "%TEST%credit_ab.ps1" -Logs "%LOGS%"
+if errorlevel 1 echo [WARN] nothing to compare - run 29/30/31/32 first
+echo.
+echo (full per-scenario reports: logs\scn_*_summary.txt)
+pause

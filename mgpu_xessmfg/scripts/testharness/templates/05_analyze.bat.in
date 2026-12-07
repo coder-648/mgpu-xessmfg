@@ -1,0 +1,27 @@
+@echo off
+chcp 65001 >nul
+setlocal EnableExtensions
+set "TEST=%~dp0"
+set "SRC=%TEST%src"
+set "LOGS=%TEST%logs"
+
+echo ============================================================
+echo  mgpu Track B - 05 analyze (JSONL -> report)
+echo ============================================================
+set "PY="
+where py >nul 2>&1 && set "PY=py -3"
+if not defined PY (where python >nul 2>&1 && set "PY=python")
+if not defined PY (
+  echo [WARN] python not found - open the JSONL manually:
+  dir /b "%LOGS%\*.jsonl"
+  pause & exit /b 0
+)
+
+echo --- consumer ---
+%PY% "%SRC%\tools\metrics\analyze.py" "%LOGS%\mgpu_consumer_metrics.jsonl"
+echo.
+echo --- producer ---
+%PY% "%SRC%\tools\metrics\analyze.py" "%LOGS%\xess_mfg_producer_metrics.jsonl"
+echo.
+echo (events files: mgpu_consumer_events.jsonl / xess_mfg_producer_events.jsonl)
+pause

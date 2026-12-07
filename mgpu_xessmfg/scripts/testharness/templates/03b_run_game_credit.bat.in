@@ -1,0 +1,23 @@
+@echo off
+chcp 65001 >nul
+rem ============================================================================
+rem  03b_run_game_credit.bat: P1 acceptance launcher (= 03 + producer credit)
+rem    - sets MGPU_CREDIT=1, then calls 03_run_game.bat unchanged
+rem      (03 only sets it via "if not defined", so this value wins)
+rem    - afterwards start the consumer with 23_run_credit.bat (same MGPU_CREDIT=1)
+rem    - one side only => the gate free-runs (producer log "credit: live=0");
+rem      nothing breaks, but backpressure is not exercised
+rem    - MGPU_INFLIGHT=0 => in_flight_max derived from link latency (clamp 2..6);
+rem      set 2/3/4 to pin the window for an A/B run
+rem  ref: docs/rewrite/26_CONSUMER_V2.md (26.5), 23_TESTHARNESS.md (23.8)
+rem ============================================================================
+setlocal EnableExtensions
+set "MGPU_CREDIT=1"
+if not defined MGPU_INFLIGHT set "MGPU_INFLIGHT=0"
+rem optional arg1 = k (2 -> 60x2, 3 -> 40x3); forwarded to 03 via MGPU_K
+set "KARG=%~1"
+if not "%KARG%"=="" set "MGPU_K=%KARG%"
+if not defined MGPU_K set "MGPU_K=2"
+echo [credit] MGPU_CREDIT=1 MGPU_INFLIGHT=%MGPU_INFLIGHT% MGPU_K=%MGPU_K%
+echo [credit] tip: use the same k for 23_run_credit.bat (e.g. 23_run_credit.bat %MGPU_K%)
+call "%~dp003_run_game.bat"

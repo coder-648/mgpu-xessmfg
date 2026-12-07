@@ -1,0 +1,61 @@
+@echo off
+rem ===========================================================================
+rem  90_vrr_host_p29_meter.bat -- P29 DPL-Pacer（双卡 flip metering）
+rem    present thunk 里把每张输出钉到显示卡真实 vblank（GetFrameStatistics 相位）。
+rem  先 03_run_game（进场景、DLSS FG 开），再双击。可选传 k（默认 3）。
+rem ===========================================================================
+setlocal EnableExtensions
+set "TEST=%~dp0"
+set "BIN=%TEST%bin"
+set "LOGS=%TEST%logs"
+set "LOG=%LOGS%\vrr_host_p29_meter.log"
+set "K=%~1"
+if "%K%"=="" set "K=3"
+if not exist "%LOGS%" mkdir "%LOGS%"
+echo === 90 p29 meter start %DATE% %TIME% === > "%LOG%"
+if not exist "%BIN%\mgpu_vrr_host.exe" goto no_exe
+taskkill /F /IM mgpu_vrr_host.exe >nul 2>&1
+timeout /t 1 /nobreak >nul
+
+set "MGPU_HOST_SOURCE=game"
+set "MGPU_GAME_EXE=Cyberpunk2077.exe"
+set "MGPU_HOST_SECS=30"
+set "MGPU_HOST_FG=1"
+set "MGPU_HOST_FG_K=%K%"
+set "MGPU_HOST_FG_MV=1"
+set "MGPU_HOST_FAKE_MV=0"
+set "MGPU_HOST_FG_LOG=1"
+set "MGPU_HOST_BUFFERS=3"
+set "MGPU_HOST_TEARING_FLAG=0"
+rem 输入 = Magpie 模型（NOACTIVATE 覆盖层 + 游戏根窗口前台）
+set "MGPU_HOST_CLICK_THROUGH=0"
+set "MGPU_HOST_INPUT_FORWARD=0"
+rem sync=1(Present(1,0))：MeterPace 等到 vblank 前 ~1ms，再 Present 落到该 vblank
+set "MGPU_VRR_PRESENT=1"
+rem 完整 DPL-Pacer（不装 sched/ts，避免与 provider 调度/deadline 双控）
+set "MGPU_XEFG_PACING=takeover"
+set "MGPU_XEFG_PACING_METER=1"
+set "MGPU_XEFG_PACING_SCHED=0"
+set "MGPU_XEFG_PACING_TS=0"
+set "MGPU_HOST_JSONL=%LOGS%\vrr_host_p29_meter.jsonl"
+
+echo ============================================================
+echo  P29 DPL-Pacer(METER): k=%K% + sync=1   (%MGPU_HOST_SECS%s)
+echo  judge: dup/gap 趋 0、ipmax≈1vblank、flip≈120、extra≈k*vblank/批
+echo ============================================================
+pushd "%BIN%"
+"%BIN%\mgpu_vrr_host.exe" >> "%LOG%" 2>&1
+set "RC=%errorlevel%"
+popd
+(echo exit=%RC%) >> "%LOG%"
+
+echo. & echo ---- log ---- & type "%LOG%"
+echo. & echo [saved] %LOG%
+pause
+exit /b 0
+
+:no_exe
+echo [FAIL] %BIN%\mgpu_vrr_host.exe missing - run 01_build.bat>>"%LOG%"
+type "%LOG%"
+pause
+exit /b 1

@@ -1,0 +1,62 @@
+@echo off
+rem ===========================================================================
+rem  94_vrr_host_p29_frame_meter.bat -- P29 帧级 meter（正确做法：逐帧对齐 vblank 时间网格）
+rem    Detour 对**每张输出帧**用 QPC + flip 锚定的 vblank 网格把它延到下一个 vblank 槽再提交
+rem    -> 批内 k 帧摊到真实显示周期（VRR 跟随），输出率被网格钳到显示率 => over-supply 自消。
+rem    （waitable 是计数型、只适合批级；做逐帧会因批内连等 k 次超时而 15fps——已弃用该路径。）
+rem  先 03_run_game（进场景、DLSS FG 开），再双击。可选传 k（默认 3）。
+rem ===========================================================================
+setlocal EnableExtensions
+set "TEST=%~dp0"
+set "BIN=%TEST%bin"
+set "LOGS=%TEST%logs"
+set "LOG=%LOGS%\vrr_host_p29_frame_meter.log"
+set "K=%~1"
+if "%K%"=="" set "K=3"
+if not exist "%LOGS%" mkdir "%LOGS%"
+echo === 94 p29 frame_meter start %DATE% %TIME% === > "%LOG%"
+if not exist "%BIN%\mgpu_vrr_host.exe" goto no_exe
+taskkill /F /IM mgpu_vrr_host.exe >nul 2>&1
+timeout /t 1 /nobreak >nul
+
+set "MGPU_HOST_SOURCE=game"
+set "MGPU_GAME_EXE=Cyberpunk2077.exe"
+set "MGPU_HOST_SECS=30"
+set "MGPU_HOST_FG=1"
+set "MGPU_HOST_FG_K=%K%"
+set "MGPU_HOST_FG_MV=1"
+set "MGPU_HOST_FAKE_MV=0"
+set "MGPU_HOST_FG_LOG=1"
+set "MGPU_HOST_BUFFERS=3"
+set "MGPU_HOST_TEARING_FLAG=0"
+rem ★ 链带 waitable flag（帧级 meter 必需：GetFrameLatencyWaitableObject 才有句柄）
+set "MGPU_HOST_WAITABLE=1"
+set "MGPU_VRR_PRESENT=3"
+rem 输入 = Magpie 模型
+set "MGPU_HOST_CLICK_THROUGH=0"
+set "MGPU_HOST_INPUT_FORWARD=0"
+rem pacing=observe（装 Present thunk 供 Detour 逐帧 wait）+ 帧级 meter 开关
+set "MGPU_XEFG_PACING=observe"
+set "MGPU_FRAME_METER=1"
+set "MGPU_HOST_JSONL=%LOGS%\vrr_host_p29_frame_meter.jsonl"
+
+echo ============================================================
+echo  P29 frame-meter: k=%K% + Present(0,0) + per-frame waitable   (%MGPU_HOST_SECS%s)
+echo  judge: over-supply->0、dup/gap->0、ipmax~1vblank、flip=C、rpp~1.0、inband=1
+echo ============================================================
+pushd "%BIN%"
+"%BIN%\mgpu_vrr_host.exe" >> "%LOG%" 2>&1
+set "RC=%errorlevel%"
+popd
+(echo exit=%RC%) >> "%LOG%"
+
+echo. & echo ---- log ---- & type "%LOG%"
+echo. & echo [saved] %LOG%
+pause
+exit /b 0
+
+:no_exe
+echo [FAIL] %BIN%\mgpu_vrr_host.exe missing - run 01_build.bat>>"%LOG%"
+type "%LOG%"
+pause
+exit /b 1
