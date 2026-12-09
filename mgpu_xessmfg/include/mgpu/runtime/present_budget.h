@@ -47,6 +47,20 @@ public:
     uint32_t samples() const { return n_; }
     double   last() const { return last_; }
 
+    // 相对抖动 (p90-p10)/median：给"下探决策"判断输入是否稳定用（0=样本不足）。
+    //   ★ 2026-12-10：只在输入明显稳定时才允许降 k（一次高峰不算数）。
+    double spread() const {
+        if (n_ < 4u) { return 0.0; }
+        double t[kN];
+        for (uint32_t x = 0; x < n_; ++x) { t[x] = v_[x]; }
+        std::sort(t, t + n_);
+        const double p10 = t[n_ / 10u];
+        const double p90 = t[(n_ * 9u) / 10u];
+        const double med = t[n_ / 2u];
+        if (!(med > 0.01)) { return 0.0; }
+        return (p90 - p10) / med;
+    }
+
     double median() const {
         if (n_ == 0u) { return 0.0; }
         double t[kN];

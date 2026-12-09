@@ -194,6 +194,24 @@ bool WgcCapture::next(FrameArrival& out) {
     auto& dst = impl_->ring[impl_->ring_i];
     impl_->ctx->CopyResource(dst.Get(), tex.Get());
 
+    // ★ 2026-12-10（平滑度关键）：读 marker 要做 patch->staging 再 **Map(READ)**，
+    //   而 Map 会让 CPU 等到前面那个 4K CopyResource 全部完成 —— 真机实测 5~10ms/帧，
+    //   整个消费循环的预算就是被它吃掉的（loop: other 的 dr）。
+    //   marker 只是诊断（无 marker 时本来就退回"抓取时刻"配对），因此**默认关**：
+    //     MGPU_MARKER_READ=0/未设  → 不读（零 stall）
+    //     MGPU_MARKER_READ=1      → 每帧读（老的诊断行为）
+    //     MGPU_MARKER_READ=N      → 每 N 帧读一次（采样诊断）
+    static const int s_marker_every = []() {
+        const char* e = std::getenv("MGPU_MARKER_READ");
+        if (e == nullptr || e[0] == '\0') { return 0; }
+        const int v = std::atoi(e);
+        return (v > 0) ? v : 0;
+    }();
+    static uint32_t s_marker_n = 0u;
+    const bool want_marker = (s_marker_every > 0) &&
+                             ((s_marker_n++ % static_cast<uint32_t>(s_marker_every)) == 0u);
+    MarkerReadResult mr{};
+    if (want_marker) {
     // 读 marker：源左上 4x4 -> patch -> staging -> map 首像素 4 字节
     const D3D11_BOX box{ kMarkerRect.x, kMarkerRect.y, 0,
                          kMarkerRect.x + kMarkerRect.w, kMarkerRect.y + kMarkerRect.h, 1 };
@@ -201,7 +219,6 @@ bool WgcCapture::next(FrameArrival& out) {
     impl_->ctx->CopyResource(impl_->staging.Get(), impl_->patch.Get());
 
     // P3-6：读整块 4x4 并多数票（个别像素可能被驱动/量化破坏）。
-    MarkerReadResult mr{};
     D3D11_MAPPED_SUBRESOURCE m{};
     if (SUCCEEDED(impl_->ctx->Map(impl_->staging.Get(), 0, D3D11_MAP_READ, 0, &m))) {
         uint32_t codes[16]{};
@@ -225,6 +242,7 @@ bool WgcCapture::next(FrameArrival& out) {
             }
         }
     }
+    }   // end if (want_marker)
 
     D3D11_TEXTURE2D_DESC td{};
     tex->GetDesc(&td);

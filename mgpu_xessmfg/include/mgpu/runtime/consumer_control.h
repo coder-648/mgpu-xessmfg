@@ -141,6 +141,14 @@ public:
         dirty_ = true;
     }
 
+    // ★ S4（2026-12-08）：把发布态退回 **1X**，于是 `publish()` 写 `k=1` ⇒ 生产端不做限帧
+    //   （consumer_control.h 的注释：\"1X / MEASURE 发布 k=1（生产者自由）\"）。
+    //   用于弱反压 lane 且**未超供**时：那里我们要的是\"输入自由\"，只在 k·in > VRR_max 时才限帧。
+    void set_pace_free() {
+        if (state_ != FgState::OneX) { state_ = FgState::OneX; ++gen_; }
+        dirty_ = true;
+    }
+
 private:
     ConsumerConfig cfg_;
     FsmState  fsm_;

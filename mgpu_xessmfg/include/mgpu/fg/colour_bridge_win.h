@@ -262,10 +262,23 @@ struct ColourBridge {
         frame->GetDesc(&fd);
         if (!ensure(fd.Width, fd.Height, fd.Format)) { return false; }
         if (!tex) return false;
+        // ★ 2026-12-10：把 update() 拆三段计时（跨设备 keyed mutex / 4K 拷贝 / Flush）。
+        //   真机 loop 显示 other 的真活 5~16ms 全在这里：怀疑是 AcquireSync 的 CPU 阻塞。
+        static double s_acq_ms = 0.0, s_copy_ms = 0.0, s_flush_ms = 0.0;
+        static uint32_t s_n = 0u;
+        auto nowms = []() {
+            LARGE_INTEGER f{}, t{};
+            QueryPerformanceFrequency(&f); QueryPerformanceCounter(&t);
+            return (f.QuadPart > 0) ? (static_cast<double>(t.QuadPart) * 1000.0 /
+                                       static_cast<double>(f.QuadPart)) : 0.0;
+        };
         // 与老消费者 140_frame.inc:784-826 完全同序：Acquire → CopyResource → Release →
         // D3D11 Signal → D3D12 Wait（**只有这一向**；老代码没有回向 fence）。
+        const double t_a = nowms();
         if (mutex) { mutex->AcquireSync(0, 20); }
+        const double t_c = nowms();
         ctx->CopyResource(tex.Get(), frame);
+        const double t_r = nowms();
         if (mutex) { mutex->ReleaseSync(0); }
         if (f11 && ctx4) {
             ++fv;
@@ -273,6 +286,14 @@ struct ColourBridge {
             fv_written = fv;
         }
         ctx->Flush();   // 立刻把 D3D11 的写入提交，D3D12 侧随后才读
+        const double t_f = nowms();
+        s_acq_ms += (t_c - t_a); s_copy_ms += (t_r - t_c); s_flush_ms += (t_f - t_r);
+        if ((++s_n % 60u) == 0u) {
+            std::printf("[colour] update p50-ish: acq=%.2fms copy=%.2fms flush=%.2fms (n=%u)\n",
+                        s_acq_ms / 60.0, s_copy_ms / 60.0, s_flush_ms / 60.0, s_n);
+            std::fflush(stdout);
+            s_acq_ms = s_copy_ms = s_flush_ms = 0.0;
+        }
         // 静默失败是黑屏的头号来源：用一次读回确认源纹理真的有内容。
         if ((++copy_check_n % 120u) == 1u) {
             D3D11_TEXTURE2D_DESC cd{};

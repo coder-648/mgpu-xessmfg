@@ -1,0 +1,102 @@
+================================================================
+ flip queue 测试手册（2026-12-08 新增；MFG-Unlocker V1.7.3 方案）
+================================================================
+测试目录：E:\mgpu_trackb_test
+游戏目录：E:\SteamLibrary\steamapps\common\Cyberpunk 2077\bin\x64
+（游戏目录只在 02_deploy.bat 里被改动；06_restore.bat 全量还原）
+
+本轮把"呈现"换成了 MFG-Unlocker 的 flip queue：
+  每张输出帧在 native Present 之前，往 XeFG 的 presentation queue 上排
+  Signal(ready)+Wait(gate)；一个 TIME_CRITICAL meter 线程按抖动缓冲时钟开闸。
+  present 线程不再为显示时序睡，flip 时刻 = later(拷贝就绪, 槽位)，由 GPU 队列顺序保证。
+  链的 maximum frame latency 只在真有批在出时抬（V1.7.3 idlelatency.1）。
+
+----------------------------------------------------------------
+ 0) 一次性准备（每次代码有改动都要重做 1 和 2）
+----------------------------------------------------------------
+  1) 01_build.bat      -> 配置 + 编译 + ctest（应看到 49/49 通过）
+                          产物在 bin\mgpu_vrr_host.exe 等
+  2) 02_deploy.bat     -> 把 fakerFG.dll / xess_mfg_producer.dll /
+                          mgpu_consumer.exe 放进游戏目录（自动备份，可 06_restore 还原）
+
+----------------------------------------------------------------
+ 1) 起游戏（每个 A/B 组都要重来）
+----------------------------------------------------------------
+  3) 03e_run_game_auto.bat
+     - 等游戏起来，"继续/加载存档"进到**场景里**（不要停在主菜单）
+     - 设置里把 DLSS Frame Generation 打开，分辨率/画质保持日常
+     - 回到桌面（游戏继续跑，不要最小化到后台被暂停）
+
+----------------------------------------------------------------
+ 2) 三组 A/B（同一个场景、同一个存档、每组 ~60s）
+----------------------------------------------------------------
+  4) 96c_vrr_host_flipq.bat     <== 本轮主角：flip queue（M2 起 = **上游 sdk_pacing**）
+     期望日志（logs\vrr_host_flipq.log）：
+       [host] chain route=desc bufs=8 (range 2..16)
+       [host] chain desc bufs=8 (capacity=7)
+       [mfg] Install(0x...) -> 1
+       [mfg] Register(handle=.. gen=1) -> 1
+       [mfg] flip_queue_config ... enabled=true
+       [mfg] flip_queue ... outputs=3/4 index=..      <== 三站点识别到批
+       [mfg] flip_queue_latency ... base=.. capacity=..   <== 进 RUN 后抬/降
+       [host] upstream pacing: out=.. (+116/s) vsync=..ms gen=..
+       [host] latency pacing: mode=0 take=.. slept=..ms
+       [host] rate=... out_meas≈116
+     看完按 Ctrl+C 停 host（游戏别关）
+
+  4b) 96d_vrr_host_flipq_self.bat <== 同一套 env，只换 pacing 拥有者（自研回退）
+      期望换成：[fg] flip queue live / [host] flip queue: live=1 ... refuse=0 wd=0
+      （96c 走上游时这几行**不会**出现，出现就说明退回自研了）
+
+  5) 96_vrr_host_p29_auto.bat   <== 对照 A：inst + Follow（上一轮的结论）
+  6) 96b_vrr_host_buf.bat       <== 对照 B：app 侧抖动缓冲时钟
+
+  每次跑完可以立刻双击：
+     99_check_flipq.bat        （flip queue 那组的判定：PASS/CHECK + dup/gap 走势）
+     98_check_session.bat      （会话/握手摘要；只读 96 的日志）
+     05_analyze.bat / 07_collect.bat （汇总/打包 logs）
+
+----------------------------------------------------------------
+ 3) 判据（同一场景对比三组）
+----------------------------------------------------------------
+  - [host] flip queue 行：refuse / wd / ready_to 必须是 0；interval 的变化率越小越"匀速"
+  - [host] P29 行：dup= / gap= / ip p50,p95,p99 / min,max
+  - [host] rate=... out_decl=... out_meas=...：输出要贴住 116（VRR 带内）
+  - 体感：匀速感、有无隔几帧"顿一下"、菜单/加载是否变跟手（idlelatency 的效果）
+
+----------------------------------------------------------------
+ 4) 常见信号怎么读
+----------------------------------------------------------------
+  [fg] flip queue install failed: <原因>
+      -> 没装上，host 会自动退回 app 侧 meter（行为等同 96）。
+         原因多为 queue_layout（SDK 结构对不上）/ queue_type / fence。
+  [fg] flip queue: SDK queue ... differs from host queue ...
+      -> 闸门管的是 XeFG 那条队列，宿主自己的拷贝在另一条；功能正常，
+         但如果卡顿先排查宿主那条队列是否被别的东西占住。
+  refuse>0（native_chain_too_small）
+      -> 链太浅装不下整批：确认 96c 里 MGPU_HOST_BUFFERS=8 生效
+         （日志 [host] chain desc bufs=8 (capacity=7)）。
+  ready_to>0（等拷贝就绪 250ms 超时）
+      -> 生产侧太慢（WGC/convert/MV 拷贝），不是闸门的问题。
+  wd>0（看门狗触发）
+      -> meter 线程被饿死（CPU 抢占）：关掉别的重负载程序再试。
+  live=1 但 out=0
+      -> 一次都没 gate：看 [fg] 前面有没有 "first-output ungated"，
+         以及游戏里 FG 是否真的开着（k>=3 才有中间帧可 gate；2X 不 gate）。
+  [host] fg: init ... failed / result=-4（96c 起不来 FG）
+      -> 先看 [host] chain route= 是 desc 还是 handover。
+         desc（M1 起的默认）：链由 XeFG 按我们的 desc 自建，8 buffers 是正常路径；
+           失败看 [host] chain desc (XeFG builds it) bufs=.. 与 [fg] 首行原因。
+         handover（老路径）：自建链只接受到 4 buffers（实测 5/6/8 会在 init 后
+           立刻 device removed 0x887A0005）—— 那条路必须 MGPU_HOST_BUFFERS<=4，
+           这也是 M1 要切到 desc 的原因。
+  出现 0x887A0005 / DEVICE_REMOVED
+      -> M1 的硬红线：desc 路线不应该再出这个。先确认 [host] chain route=desc、
+         [host] chain desc bufs=8；若真的复现，用 MGPU_HOST_CHAIN=handover +
+         MGPU_HOST_BUFFERS=4 临时回到老路径并记进 docs/findings/ROUTE_A_UPSTREAM.md。
+
+----------------------------------------------------------------
+ 5) 还原
+----------------------------------------------------------------
+  06_restore.bat  -> 把游戏目录里被替换的文件还原（备份在 backup\game）
+================================================================

@@ -21,5 +21,25 @@ if not "%SKIP_TESTS%"=="1" (
   ctest --test-dir "%TEST%build" -C Release --output-on-failure >> "%LOG%" 2>&1
   if errorlevel 1 (echo [FAIL] ctest & exit /b 1)
 )
-echo [OK] build_once done
+
+rem publish artifacts into bin\ -- ONLY from Release config dirs.
+rem (a recursive "for /r %TEST%build" also picks a stale build\RelWithDebInfo
+rem  copy of the same exe, which wins the loop and deploys an OLD binary.)
+set "BIN=%TEST%bin"
+if not exist "%BIN%" mkdir "%BIN%"
+for %%f in (fakerFG.dll xess_mfg_producer.dll mgpu_consumer.exe mgpu_consumer_v3.exe mgpu_vrr_probe.exe mgpu_vrr_host.exe mgpu_mfg_pacing_check.exe) do (
+  if exist "%TEST%build\Release\%%f" copy /y "%TEST%build\Release\%%f" "%BIN%\" >nul
+)
+for %%f in (mgpu_cli.exe mgpu_probe.exe) do (
+  if exist "%TEST%build\tools\Release\%%f" copy /y "%TEST%build\tools\Release\%%f" "%BIN%\" >nul
+)
+if not exist "%BIN%\shaders" mkdir "%BIN%\shaders"
+if exist "%TEST%build\shaders\*.cso" (
+  for %%f in ("%TEST%build\shaders\*.cso") do copy /y "%%~ff" "%BIN%\shaders\" >nul
+)
+copy /y "%TEST%src\third_party\xess\bin\libxess_fg.dll" "%BIN%\" >nul 2>&1
+copy /y "%TEST%src\third_party\xess\bin\libxell.dll"    "%BIN%\" >nul 2>&1
+copy /y "%TEST%src\third_party\xess\bin\libxess.dll"    "%BIN%\" >nul 2>&1
+
+echo [OK] build_once done (bin published)
 exit /b 0

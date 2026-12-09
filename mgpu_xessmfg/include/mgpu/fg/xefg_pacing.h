@@ -72,6 +72,51 @@ void      set_frame_meter(bool on);
 void      set_frame_waitable(void* handle);
 // trend 模式：MeterPace 改为**相位累加**(不再每次按真实 flip 重锚)，配合低频趋势周期，消除变量场景拍频。
 void      set_meter_accumulate(bool on);
+// ★ 抖动缓冲时钟（`mgpu/runtime/flip_buffer_clock.h`，2026-12-08；见
+//   docs/findings/FLIP_QUEUE_MFG_UNLOCKER.md §4/§6A）：MeterPace 不再把每张输出"钉到网格槽"，
+//   而是用 **率(批间隔/k) + 相位(±4%) + 目标缓冲** 三件套算出该帧的 release 时刻 ——
+//   游戏/生产的抖动被存进缓冲深度，而不是原样传到屏上。host 每批喂一次 set_buffer_batch()。
+//   - buffered=true  : 允许缓冲（SetFirstAtReadiness(false)），批首也按槽位放；
+//   - buffered=false : 批首就绪即放、只保证 0.9×interval 间隔（flip queue 默认形态）。
+//   开关：`MGPU_METER_GRID=buf`（host 侧解析），默认关闭 ⇒ 行为与 96 完全一致。
+void      set_buffer_clock(bool on, uint32_t buffers, bool buffered);
+void      set_buffer_batch(int64_t submit_ns, uint32_t outputs);
+bool      buffer_clock_live();
+void      buffer_clock_reset();
+// 诊断（buf 模式）：每输出间隔/目标缓冲/相位修正(ppm)/批首迟到/深缓冲衰减（host 每窗取差分）。
+int64_t   buffer_clock_interval_ns();
+int64_t   buffer_clock_target_ns();
+int32_t   buffer_clock_correction_ppm();
+uint64_t  buffer_clock_late_firsts();
+uint64_t  buffer_clock_deep();
+int64_t   buffer_clock_last_wait_ns();
+int64_t   buffer_clock_wait_margin_ns();
+
+// ★ flip queue（MFG-Unlocker V1.7.1 的呈现方案，见 include/mgpu/fg/flip_queue.h）：
+//   每张输出在 native Present **之前**往 XeFG 的 presentation queue 上排
+//   `Signal(ready)+Wait(gate)`，由独立 TIME_CRITICAL meter 线程按抖动缓冲时钟开闸。
+//   present 线程不再为显示时序睡；flip 时刻 = later(拷贝就绪, 槽位)，由 GPU 队列顺序保证。
+//   buffers = native 链 back buffers（容量上限；8 才装得下 5X/6X 整批）。
+void      set_flip_queue(bool on, uint32_t buffers);
+// device/queue: 建 fence 用；swapchain: XeFG 的 proxy 链（idlelatency.1 按批次抬/降 frame latency）。
+void      set_flip_queue_owner(void* device, void* queue, void* swapchain);
+bool      flip_queue_live();
+void      flip_queue_reset();
+// ★ flip meter 分模块（2026-12-08）：当前生效的实现线，供 host 做 lane 感知决策。
+//   0 = off，1 = software(fsr3)，2 = optiscaler，3 = driver(unlocker)，4 = legacy-flip-queue
+int       flip_meter_lane();
+// ★ k 变更后重锚计划网格（sw/os lane 生效）。
+void      flip_meter_reanchor();
+// ★ 固定呈现节拍 T（ns，0=自适应）；目前只有 software(fsr3) lane 有实际动作。
+void      flip_meter_set_fixed_interval(int64_t ns);
+struct FlipQueueStats {
+    bool     live = false;
+    uint64_t outputs = 0, batches = 0, refused = 0, ready_timeouts = 0;
+    uint64_t late_firsts = 0, deep = 0, late_outputs = 0, watchdog = 0, pass_samples = 0;
+    int64_t  interval_ns = 0, target_ns = 0, latency_ns = 0;
+    int64_t  lead_ns = 0, pass_p50_ns = 0, margin_ns = 0, last_wait_ns = 0;
+};
+FlipQueueStats flip_queue_stats();
 bool      frame_meter_live();                  // 是否在帧级 meter 模式（后端 present 据此跳过批级 wait）
 bool      installed();                        // hook 是否已装（observe 或 takeover 都算）
 Mode      mode();

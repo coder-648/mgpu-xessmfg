@@ -101,6 +101,15 @@ struct VrrWindowSample {
     //   注意：只有"请求速率明显低于 C_max"时才有区分力（120/120 时恒为 1）。
     double   flip_hz             = 0.0;
     double   refresh_per_present = 0.0;
+    // ★ 路线 A / D4（2026-12-08）：判据整改需要的两个输入
+    //   `out_acq_hz` = **实际交付**率（acq×k）。原来的 `out_decl_hz` 是 `in×k`（抓帧率），
+    //     宿主被 credit 顶住时它比真实交付高 → `flip ≈ out_decl` 的 ±10% 判据落进灰区，
+    //     面板明明在跟随却被判 novrr（真机：out_decl=115 但真实 80）。
+    //   `gated` = 有 GPU 侧门控在起作用（上游 flip queue 或我们的 gate）。
+    //     有门控时 `present_p50` 变成"gate 让我们等多久"，**不能再当"面板是否跟随"的证据**
+    //     （真机：present 4.3~18.6ms 全都会超过 6ms 的 slow 阈值）。
+    double   out_acq_hz          = 0.0;
+    bool     gated               = false;
     uint32_t k              = 1u;
     uint32_t presents       = 0u;    // 本秒成功 Present 次数
     uint32_t skipped        = 0u;    // 本秒跳过/失败次数
@@ -267,15 +276,19 @@ inline VrrWindowResult VrrPolicy::on_window(const VrrWindowSample& s) {
     //   ★ 判据窗口放宽到 0.97·C：生产端 auto 目标 = C·(1−C/3600)（120→116，3.3% 下方），正好落在
     //     旧 0.95·C=114 之外而被误判 novrr；放宽后 116 才进 flip 判据。pinned 容差 5%→2%：116（3.3% 下方）
     //     不再算"贴 120"，才能判成 flip_vrr（面板已跟随降频）。
-    const bool below_max = (s.out_decl_hz > 1.0) && (s.out_decl_hz < cfg_.c_max_hz * 0.97);
+    // ★ 路线 A / D4：优先用**实际交付率**（acq×k）。宿主被 credit 顶住时 out_decl(=in×k)
+    //   会比真实交付高 → `flip ≈ out_decl` 的 ±10% 判据落进灰区（真机 out_decl=115 / 真实 80）。
+    const double delivered = (s.out_acq_hz > 1.0) ? s.out_acq_hz : s.out_decl_hz;
+    const bool below_max = (delivered > 1.0) && (delivered < cfg_.c_max_hz * 0.97);
     if (below_max) {
         const double cmax = (cfg_.c_max_hz > 1.0) ? cfg_.c_max_hz : 120.0;
         if (s.flip_hz > 1.0) {
-            const bool pinned = (std::fabs(s.flip_hz - cmax) <= 0.02 * cmax);
-            const bool equal  = (std::fabs(s.flip_hz - s.out_decl_hz) <= 0.10 * s.out_decl_hz);
+            // pinned 容差 2% → **3%**：117.8 vs 120 只差 1.8%，原来的 2% 会把它判成"钉死刷新"
+            const bool pinned = (std::fabs(s.flip_hz - cmax) <= 0.03 * cmax);
+            const bool equal  = (std::fabs(s.flip_hz - delivered) <= 0.10 * delivered);
             r.flip_vrr   = equal && !pinned;
             r.flip_fixed = pinned;
-            r.flip_lfc   = !equal && !pinned && (s.flip_hz > s.out_decl_hz * 1.15);
+            r.flip_lfc   = !equal && !pinned && (s.flip_hz > delivered * 1.15);
         } else if (s.refresh_per_present > 1e-6) {
             const double rpp = s.refresh_per_present;
             r.flip_vrr   = (std::fabs(rpp - 1.0) <= 0.10);
@@ -288,8 +301,14 @@ inline VrrWindowResult VrrPolicy::on_window(const VrrWindowSample& s) {
         state_ = VrrState::NoVrr;
     } else {
         // 时间证据（弱）先算，翻转证据（强）**覆盖**它：两者矛盾时以真实翻转为准。
-        bool fast = (s.present_p50_ms > 0.0) && (s.present_p50_ms < cfg_.present_active_ms);
-        bool slow = (s.present_p50_ms > 0.0) && (s.present_p50_ms > cfg_.present_fixed_ms);
+        bool fast = false, slow = false;
+        if (!s.gated) {
+            // ★ D4：**有 GPU 侧门控时，present_p50 是"gate 让我们等多久"，不是"面板是否跟随"**。
+            //   真机 β：present 4.3ms（< 6ms 但仍 > 3ms）、α：18.6ms —— 都会把 slow/fast 判错。
+            //   门控期间只信翻转证据；翻转证据也不成立时保持原状态（不推进、不误降级）。
+            fast = (s.present_p50_ms > 0.0) && (s.present_p50_ms < cfg_.present_active_ms);
+            slow = (s.present_p50_ms > 0.0) && (s.present_p50_ms > cfg_.present_fixed_ms);
+        }
         // ★ 超供时 Present 阻塞是**我们自己的错**（k/D > C_max，队列满），不能当成"VRR 没了"。
         //   实测：k=3 @42.9fps -> out_decl=128.8 > 120，present=17.7ms，旧逻辑直接切 immediate。
         if (r.over_supply) { fast = false; slow = false; }

@@ -31,7 +31,11 @@
   `30_DUALGPU_FLIP_METERING`（DPL-Pacer→帧级 meter→OptiScaler 目标→全状态 cap→握手；§30.9–30.14 真机结论）→
   `32_HANDOFF_VRR_METERING`（双卡 VRR 输出节拍 P29 的交接：已达标/未解/弯路/下一步）→
   `33_ROLE_SESSION_CONTROL_PLANE`（角色/会话/动作表：生产者自治 vs 消费者连接运行、租约判活、
-  多卡多任务扩展位；纯核 `session.h` + 离线单测）。
+  多卡多任务扩展位；纯核 `session.h` + 离线单测）→
+  `34_FSR_LANE_REGULATOR`（FSR-lane 专线：H 固定 → cap=H/k 派生 → 窗口级 k 搜索；
+  固定 T 断掉 credit 反馈环，消掉 30×3 棘轮；纯核 `k_gear_sw.h` + 离线单测）→
+  `35_PROBE_POLICY_AND_PRESENTER`（下探策略修正：余量+长驻留+逐档退避；以及
+  presenter/interpolation 双线程结构项的可行性判定 —— v2 失败教训与 FSR3 官方对照）。
 10. [`99_ROADMAP.md`](99_ROADMAP.md) —— 里程碑、验收、本次落地清单与风险回退。
 
 ## 每块文档的固定结构

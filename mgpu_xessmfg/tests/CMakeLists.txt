@@ -179,3 +179,33 @@ add_test(NAME mgpu_session_e2e_tests COMMAND mgpu_session_e2e_tests)
 add_executable(mgpu_k_planner_tests test_k_planner.cpp)
 target_link_libraries(mgpu_k_planner_tests PRIVATE mgpu_core)
 add_test(NAME mgpu_k_planner_tests COMMAND mgpu_k_planner_tests)
+
+# 块 34：抖动缓冲时钟（flip_buffer_clock.h）——率/相位/目标缓冲 + 反自锁（纯核）
+# 用例与 MFG-Unlocker V1.7.1 的 flip_queue_tests 对应；纯核、Linux 可跑。
+add_executable(mgpu_flip_buffer_clock_tests test_flip_buffer_clock.cpp)
+target_link_libraries(mgpu_flip_buffer_clock_tests PRIVATE mgpu_core)
+add_test(NAME mgpu_flip_buffer_clock_tests COMMAND mgpu_flip_buffer_clock_tests)
+
+# 块 38：cap 的 AIMD 能力跟踪器（cap_aimd.h）—— 小步探针替代"全量放开采样"
+add_executable(mgpu_cap_aimd_tests test_cap_aimd.cpp)
+target_link_libraries(mgpu_cap_aimd_tests PRIVATE mgpu_core)
+add_test(NAME mgpu_cap_aimd_tests COMMAND mgpu_cap_aimd_tests)
+
+# 块 37：OptiScaler flip meter 纯核（flip_os_plan.h）——绝对网格 + 闭环跟随
+add_executable(mgpu_flip_os_plan_tests test_flip_os_plan.cpp)
+target_link_libraries(mgpu_flip_os_plan_tests PRIVATE mgpu_core)
+add_test(NAME mgpu_flip_os_plan_tests COMMAND mgpu_flip_os_plan_tests)
+
+add_executable(mgpu_flip_meter_cadence_tests test_flip_meter_cadence.cpp)
+target_link_libraries(mgpu_flip_meter_cadence_tests PRIVATE mgpu_core)
+add_test(NAME mgpu_flip_meter_cadence_tests COMMAND mgpu_flip_meter_cadence_tests)
+
+# 块 34：flip queue 的批次身份判定（flip_batch.h）——只有认得出同一批的输出才挂闸门
+add_executable(mgpu_flip_batch_tests test_flip_batch.cpp)
+target_link_libraries(mgpu_flip_batch_tests PRIVATE mgpu_core)
+add_test(NAME mgpu_flip_batch_tests COMMAND mgpu_flip_batch_tests)
+
+# 块 34：FSR-lane 倍率调节器（k_gear_sw.h）—— 固定 H + cap=H/k + 窗口级 k 搜索
+add_executable(mgpu_k_gear_sw_tests test_k_gear_sw.cpp)
+target_link_libraries(mgpu_k_gear_sw_tests PRIVATE mgpu_core)
+add_test(NAME mgpu_k_gear_sw_tests COMMAND mgpu_k_gear_sw_tests)

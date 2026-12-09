@@ -51,6 +51,73 @@ if (WIN32)
         ${CMAKE_CURRENT_SOURCE_DIR}/third_party/minhook/include
         ${CMAKE_CURRENT_SOURCE_DIR}/third_party/minhook/src)
 
+    # ---- mfg_pacing：MFG-Unlocker 上游 pacing 层**原样编入**（路线 A §3-D1 / M0）----
+    #   只加"胶水" mfg_compat_win.cpp 实现上游缺的 5 个链接符号；sdk_pacing.cpp 一字不改，
+    #   升级 = rsync third_party/MFG-Unlocker-main + 重编 + 回归（见 docs/design/
+    #   ROUTE_A_MFG_NATIVE_COMPAT_PLAN.md §6）。M0 只做"能编、能链、测试仍绿"：
+    #   真正 Install/Register 是 M2。
+    option(MGPU_MFG_PACING "Link the MFG-Unlocker upstream pacing layer (route A)" ON)
+    set(MGPU_MFG_NATIVE_ROOT "" CACHE PATH
+        "MFG-Unlocker 'source/native' tree (route A upstream; empty = auto-detect)")
+    set(MGPU_HAVE_MFG_PACING FALSE)
+    if (MGPU_MFG_PACING)
+        if (NOT MGPU_MFG_NATIVE_ROOT)
+            foreach(candidate
+                    ${CMAKE_CURRENT_SOURCE_DIR}/third_party/MFG-Unlocker-main/source/native
+                    ${CMAKE_CURRENT_SOURCE_DIR}/../third_party/MFG-Unlocker-main/source/native)
+                if (EXISTS ${candidate}/xess/sdk_pacing.cpp)
+                    set(MGPU_MFG_NATIVE_ROOT ${candidate})
+                    break()
+                endif()
+            endforeach()
+        endif()
+        if (MGPU_MFG_NATIVE_ROOT AND EXISTS ${MGPU_MFG_NATIVE_ROOT}/xess/sdk_pacing.cpp)
+            set(MGPU_HAVE_MFG_PACING TRUE)
+            add_library(mfg_pacing STATIC
+                ${MGPU_MFG_NATIVE_ROOT}/xess/sdk_pacing.cpp   # ← 上游源码，不改一行
+                src/fg/mfg_compat_win.cpp)                    # ← 我们的 5 个符号 + 门面
+            # 上游 xess_mod.h 用 std::span（<span> 在 MSVC 的 C++17 模式下是硬错误）。
+            set_target_properties(mfg_pacing PROPERTIES
+                CXX_STANDARD 20
+                CXX_STANDARD_REQUIRED ON)
+            # ★ 必须是 NOMINMAX：`sdk_pacing.h` 先包含 <windows.h>（无 NOMINMAX），
+            #   windows.h 的 min/max 函数式宏会吃掉 `latency_pacing.h` 里
+            #   `std::min({a,b,c})` 的 3 个参数（C4002）→ 花括号失配（C1075）→ 全文件崩。
+            #   上游自己的 source/native/CMakeLists.txt 也是 NOMINMAX + WIN32_LEAN_AND_MEAN。
+            target_compile_definitions(mfg_pacing PRIVATE NOMINMAX)
+            target_include_directories(mfg_pacing PRIVATE
+                ${MGPU_MFG_NATIVE_ROOT}                       # overlay_native.h / port/… / vulkan/…
+                ${MGPU_MFG_NATIVE_ROOT}/xess                  # sdk_pacing.h / xess_policy.h / xess_mod.h
+                # 上游 port_support.h 用**裸名**包含 <xefg_swapchain_d3d12.h> / <xell_d3d12.h>，
+                # 而我们的 Intel 头在 inc/xess_fg/ 与 inc/xell/ 下（其余代码用 <xess_fg/…>）。
+                ${CMAKE_CURRENT_SOURCE_DIR}/third_party/xess/inc
+                ${CMAKE_CURRENT_SOURCE_DIR}/third_party/xess/inc/xess_fg
+                ${CMAKE_CURRENT_SOURCE_DIR}/third_party/xess/inc/xell)
+            # third_party/minhook 的 MinHook.h 只差注释，结构布局与上游逐字一致 → 直接复用 mgpu_minhook。
+            target_link_libraries(mfg_pacing PUBLIC mgpu_core)
+            target_link_libraries(mfg_pacing PRIVATE mgpu_minhook d3d12 dxgi bcrypt)
+            message(STATUS "mgpu: mfg_pacing (route A) <- ${MGPU_MFG_NATIVE_ROOT}")
+
+            # M0 的链接验收目标（不部署、不跑逻辑）：取上游 + 适配层每个入口的地址。
+            add_executable(mgpu_mfg_pacing_check src/fg/mfg_pacing_check_win.cpp)
+            # 本目标直接 include 上游 xess_mod.h（<span>），同样需要 C++20。
+            set_target_properties(mgpu_mfg_pacing_check PROPERTIES
+                CXX_STANDARD 20
+                CXX_STANDARD_REQUIRED ON)
+            target_compile_definitions(mgpu_mfg_pacing_check PRIVATE NOMINMAX)
+            target_include_directories(mgpu_mfg_pacing_check PRIVATE
+                ${MGPU_MFG_NATIVE_ROOT}
+                ${MGPU_MFG_NATIVE_ROOT}/xess)
+            target_link_libraries(mgpu_mfg_pacing_check PRIVATE mfg_pacing)
+        else()
+            message(WARNING
+                "mgpu: MGPU_MFG_PACING=ON 但找不到 MFG-Unlocker 的 source/native "
+                "（已试 third_party/MFG-Unlocker-main 与 ../third_party/MFG-Unlocker-main）；"
+                "路线 A 的上游 pacing 层本次不编译，宿主回落自研 flip queue（MGPU_XEFG_PACING=self）。"
+                "可用 -DMGPU_MFG_NATIVE_ROOT=<path> 指定。")
+        endif()
+    endif()
+
     # ---- 构建期 CSO（P3-1/P3-3，KICKOFF 约束 5）----------------------------
     # 颜色/HUDless/码流/marker 的 HLSL 在构建期编译成 .cso；发布运行时不 D3DCompile。
     # 没有 dxc/fxc 的机器只拷贝 .hlsl（仅当 MGPU_DEV_D3DCOMPILE=1 时运行期回退）。
@@ -94,8 +161,13 @@ if (WIN32)
     add_library(mgpu_win_fg STATIC
         src/fg/xess_fg_backend_win.cpp
         src/fg/xefg_pacing_win.cpp
+        src/fg/flip_queue_win.cpp
+        src/fg/flip_meter_win.cpp          # ★ flip meter 选择器（软件级/驱动级分模块，2026-12-08）
+        src/fg/flip_meter_sw_win.cpp       # ★ 软件级：FSR3 式 presenter（纯 CPU，无驱动依赖）
+        src/fg/flip_meter_os_win.cpp       # ★ OptiScaler 式（绝对网格 + 闭环跟随）
         src/fg/amd_flip_meter_win.cpp
-        src/fg/antilag2_meter_win.cpp)
+        src/fg/antilag2_meter_win.cpp
+        src/fg/mfg_pacing_host_win.cpp)   # 路线 A/M2：上游 sdk_pacing 门面（无上游树时全空操作）
     target_link_libraries(mgpu_win_fg PUBLIC mgpu_core)
     target_include_directories(mgpu_win_fg PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/third_party/xess/inc)
     target_link_libraries(mgpu_win_fg PRIVATE d3d12 dxgi bcrypt)
@@ -148,6 +220,11 @@ if (WIN32)
         src/transport/xm_consumer_win.cpp
         src/fg/xess_fg_backend_win.cpp
         src/fg/xefg_pacing_win.cpp
+        src/fg/flip_queue_win.cpp          # flip queue（GPU 侧闸门，xefg_pacing 的 Detour 依赖它）
+        src/fg/flip_meter_win.cpp          # ★ flip meter 选择器（分模块：软件级 / 驱动级）
+        src/fg/flip_meter_sw_win.cpp       # ★ 软件级：FSR3 式 presenter
+        src/fg/flip_meter_os_win.cpp       # ★ OptiScaler 式（绝对网格 + 闭环跟随）
+        src/fg/mfg_pacing_host_win.cpp      # 路线 A/M2：上游 sdk_pacing 门面
         src/fg/shader_cso_win.cpp)
     add_dependencies(mgpu_consumer mgpu_shaders)
     target_link_libraries(mgpu_consumer PRIVATE mgpu_core)
@@ -162,6 +239,11 @@ if (WIN32)
         src/transport/xm_consumer_win.cpp
         src/fg/xess_fg_backend_win.cpp
         src/fg/xefg_pacing_win.cpp
+        src/fg/flip_queue_win.cpp          # flip queue（同上；v3 也直接编译 fg 源，不链 mgpu_win_fg）
+        src/fg/flip_meter_win.cpp          # ★ flip meter 选择器（分模块：软件级 / 驱动级）
+        src/fg/flip_meter_sw_win.cpp       # ★ 软件级：FSR3 式 presenter
+        src/fg/flip_meter_os_win.cpp       # ★ OptiScaler 式（绝对网格 + 闭环跟随）
+        src/fg/mfg_pacing_host_win.cpp      # 路线 A/M2：上游 sdk_pacing 门面
         src/fg/shader_cso_win.cpp)
     add_dependencies(mgpu_consumer_v3 mgpu_shaders)
     target_link_libraries(mgpu_consumer_v3 PRIVATE mgpu_core)
@@ -228,6 +310,26 @@ if (WIN32)
         target_link_libraries(mgpu_fakerfg PRIVATE mgpu_win_mvring)
     endif ()
     set_target_properties(mgpu_fakerfg PROPERTIES OUTPUT_NAME fakerFG PREFIX "")
+
+    # ---- 路线 A（M0/M2）：上游 pacing 层接进宿主 ----
+    #   M0 只是把库放进链接行（符号解析由 mgpu_mfg_pacing_check 证明）；
+    #   M2 起 `mfg_pacing_host_win.cpp` 真的转发 Install/Register/SetFlipQueue。
+    #   没有上游树时 MGPU_HAVE_MFG_PACING 未定义 → 门面编译成空操作，行为回到 M1。
+    if (MGPU_HAVE_MFG_PACING)
+        foreach(target mgpu_consumer mgpu_consumer_v3 mgpu_win_fg)
+            target_compile_definitions(${target} PRIVATE MGPU_HAVE_MFG_PACING=1)
+            # 只有 mfg_pacing_host_win.cpp 需要 sdk_pacing.h
+            target_include_directories(${target} PRIVATE ${MGPU_MFG_NATIVE_ROOT}/xess)
+        endforeach()
+        # mgpu_win_fg 里的后端要调门面 → 让它自己把 mfg_pacing 传下去（fakerFG 也走它）
+        target_link_libraries(mgpu_win_fg PUBLIC mfg_pacing)
+        foreach(target mgpu_consumer mgpu_consumer_v3)
+            target_link_libraries(${target} PRIVATE mfg_pacing)
+        endforeach()
+        if (TARGET mgpu_vrr_host)
+            target_link_libraries(mgpu_vrr_host PRIVATE mfg_pacing)
+        endif()
+    endif()
 endif()
 
 # ---- 测试 -------------------------------------------------------------

@@ -16,6 +16,8 @@
 #include <xell/xell_d3d12.h>
 #include "mgpu/fg/xefg_unlock_win.h"   // MFG(>2x) 字节补丁（原版 xefg_unlock.h 的移植）
 #include "mgpu/fg/xefg_pacing.h"       // P29：批内节奏接管（present/sched/timestamp thunk）
+#include "mgpu/fg/flip_meter.h"        // k 调节器视图：outputs/batches/interval（块 34）
+#include "mgpu/fg/mfg_pacing_host.h"   // 路线 A / M2：上游 sdk_pacing 门面（无上游树时全空操作）
 
 namespace mgpu::fg {
 namespace {
@@ -116,6 +118,10 @@ struct XessFgBackend::Impl {
     FnSetLog  setlog  = nullptr;
     xefg_swapchain_handle_t h = nullptr;
     IDXGISwapChain* proxy = nullptr;
+    ID3D12Device* dev = nullptr;      // 非持有：只在 init..shutdown 之间有效（上游 Register 用）
+    uint64_t generation = 1ull;       // 路线 A：owner 世代号（k 变化 / 重连时 ++）
+    bool upstream_live = false;       // 上游 sdk_pacing 已 Register（shutdown 要 Unregister）
+    uint32_t chain_bufs = 8u;         // 路线 A / S1：native 链实际要到的后缓冲数（maxlat 与预算都用它）
     HANDLE frameWaitable = nullptr;   // FRAME_LATENCY_WAITABLE_OBJECT（DPL meter 门控）
     unsigned unlocked_interp = 0;   // >0 = MFG 解锁成功，用它作为 maxInterpolatedFrames
 };
@@ -127,8 +133,14 @@ void XessFgBackend::shutdown() {
     if (!impl_) return;
     // 先关插值：避免 destroy 时库内工作线程还在用命令队列。
     if (impl_->h && impl_->enable) { (void)impl_->enable(impl_->h, 0u); }
+    // ★ 路线 A / M2：上游 owner 必须在 destroy **之前**解绑（上游注释的顺序：
+    //   Unregister -> destroy；它会在 Unregister 里 join 自己的 presenter 线程）。
+    if (impl_->upstream_live && impl_->h != nullptr) {
+        mfg_pacing_host::unregister(impl_->h, impl_->generation);
+        impl_->upstream_live = false;
+    }
     // ★ P29：在 destroy **之前**还原节奏 thunk（present 线程已停 → workers_stopped=true）。
-    //   顺序：enable(0) -> release pacing -> 放代理链 -> destroy。
+    //   顺序：enable(0) -> Unregister(上游) -> release pacing(self) -> 放代理链 -> destroy。
     xefg_pacing::release(true);
     // ★ 必须在 destroy **之前**放掉代理链引用：GetSwapChainPtr 给调用方的是 AddRef 过的，
     //   库在 xefgSwapChainDestroy 里检查引用计数，残留会打
@@ -142,6 +154,7 @@ void XessFgBackend::shutdown() {
     }
     if (impl_->h && impl_->destroy) { (void)impl_->destroy(impl_->h); }
     impl_->h = nullptr;
+    impl_->dev = nullptr;
     // ★ 不 FreeLibrary(libxess_fg)：进程退出时在 DllMain detach 里会访问越界
     //   （WER: "libxess_fg.dll_unloaded" 0xc0000005 @ +0x220894）。进程马上结束，
     //   保持库加载态最安全；init() 只在启动时调用一次，不会重复泄漏。
@@ -166,6 +179,9 @@ bool XessFgBackend::init(const XessFgInitDesc& d) {
         return false;
     }
     shutdown();
+    // 路线 A / M2：上游 Register 需要 device；非持有指针，shutdown 清掉。
+    impl_->dev = d.device;
+    impl_->generation = 1ull;
 
     impl_->dll = LoadLibraryA("libxess_fg.dll");
     if (!impl_->dll) { std::printf("fg: LoadLibrary(libxess_fg) failed err=%lu\n", GetLastError()); std::fflush(stdout); return false; }
@@ -189,6 +205,36 @@ bool XessFgBackend::init(const XessFgInitDesc& d) {
         std::fflush(stdout);
         shutdown();
         return false;
+    }
+    // 路线 A / M1：宿主给了 desc 就必须走 InitFromSwapChainDesc（pApplicationSwapChain=NULL）。
+    //   若这个导出不存在（很旧的 libxess_fg），回退到 handover 分支只会拿到空指针而失败 ——
+    //   这里直接说清楚原因，别让 `fg: InitFromSwapChain result=-4` 变成谜。
+    if (d.swapchain_desc != nullptr && d.hwnd != nullptr && d.factory != nullptr &&
+        impl_->initdesc == nullptr) {
+        std::printf("fg: desc route requested but xefgSwapChainD3D12InitFromSwapChainDesc missing "
+                    "(libxess_fg too old) -> set MGPU_HOST_CHAIN=handover\n");
+        std::fflush(stdout);
+        shutdown();
+        return false;
+    }
+
+    // ---- 路线 A / M2：上游 hook 必须在这里装 —— 在下面的 MFG 解锁字节补丁**之前** ----
+    //   上游 `sdk_pacing::Install` 用 fg78 profile 的 witness 字节去匹配**已加载镜像**，
+    //   而 witness#0 覆盖 0x1A5DE0..0x1A5DF2，正好包含我们 unlock 改写的 0x1A5DE4
+    //   （fg_keep_2x_model: je +9 -> jmp +6）。先解锁再 Install 必然失配，
+    //   真机报 `fg_layout_not_supported`（2026-12-08 已复现并定因）。
+    //   Install 是幂等的；后面的 enable_pacing_upstream() 只会走到 Register。
+    if (want_upstream_ && mfg_pacing_host::available()) {
+        std::string perr;
+        if (!mfg_pacing_host::install(impl_->dll, perr)) {
+            std::printf("[mfg] early Install FAILED (%s) -> upstream pacing unavailable this run\n",
+                        perr.c_str());
+            std::fflush(stdout);
+            upstream_err_ = perr;
+        } else {
+            std::printf("[mfg] early Install ok (before the MFG unlock patch)\n");
+            std::fflush(stdout);
+        }
     }
 
     // ---- MFG(>2x) 解锁（等价原版 --unlock-mfg） ----------------------------
@@ -269,6 +315,36 @@ bool XessFgBackend::init(const XessFgInitDesc& d) {
         // 0x887A0005 DEVICE_REMOVED，先在 0/0 上把链路跑通再回来看这条。
         p.creationNodeMask = 0;
         p.visibleNodeMask  = 0;
+        // ★ 路线 A / M1b（2026-12-08 真机证据）：XeFG 的 proxy `GetDesc1` 报的是**我们请求的**
+        //   count（日志 `chain desc bufs=8`），它内部真正的 native 链只有 **3** 个
+        //   （上游 flip queue 读到 `buffers=3, max_latency=3`）。
+        //   flip queue 容量 = buffers-1，所以 5X/6X 整批被 small_chain 拒、批首大量迟到。
+        //   上游的 NativeBuffersScope 正好解决这件事：在**这一次** InitFromSwapChainDesc 里
+        //   把 provider 的 CreateSwapChainForHwnd 改道成 `buffers` 个后缓冲（返回后自动恢复）。
+        // ★ 路线 A / S1：buffers 不再写死 8 ——
+        //   上游的深度目标 = `production_p90 + 2ms`（毫秒量纲），而链预算是 `buffers × vblank`。
+        //   要让"目标可达/在飞够用"，链必须能容纳**两批**：`buffers ≥ 2k + 4`。
+        //   k 由宿主通过 `d.preferred_outputs` 告知（0 = 未知，按 8 处理）。
+        //   env：MGPU_NATIVE_BUFFERS 显式覆盖（2..16；0/1 = 关掉 scope）。
+        uint32_t native_bufs = 8u;
+        bool     scope_on = false;
+        if (d.preferred_outputs >= 2u) {
+            // ★ 2026-12-08 真机：`buffers > 8` 会让"自研 gate + 上游 gate"双双 0xC0000005
+            //   （cdb 栈：detour → libxess_fg native present → d3d11 AV）。12 已复现，
+            //   8 一直稳定 → **先硬顶在 8**，等把 >8 的崩溃查清再放开。
+            const uint32_t want = 2u * d.preferred_outputs + 4u;
+            native_bufs = (want < 8u) ? 8u : ((want > 8u) ? 8u : want);
+            scope_on = true;
+        }
+        if (const char* nb_env = std::getenv("MGPU_NATIVE_BUFFERS")) {
+            const int v = std::atoi(nb_env);
+            if (v >= 2 && v <= 16) { native_bufs = static_cast<uint32_t>(v); scope_on = true; }
+            else { scope_on = false; }   // 0/1 = 显式关掉（链保持 XeFG 自己的数）
+        }
+        // scope 关掉时 chain_bufs=0 → maxlat 回到旧的 1（不改变 96/96b 这类没有 flip queue 的路径）
+        impl_->chain_bufs = scope_on ? native_bufs : 0u;
+        mgpu::fg::mfg_pacing_host::NativeBuffersScope nb_scope(
+            scope_on ? d.factory : nullptr, impl_->dll, native_bufs);
         ri = impl_->initdesc(impl_->h, d.hwnd, d.swapchain_desc, d.fullscreen_desc,
                              d.command_queue, d.factory, &p);
         // 某些库版本只接受 1 / USE_MAX_SUPPORTED；显式数字可能返回 -4(INVALID_ARGUMENT)。
@@ -282,6 +358,9 @@ bool XessFgBackend::init(const XessFgInitDesc& d) {
             ri = impl_->initdesc(impl_->h, d.hwnd, d.swapchain_desc, d.fullscreen_desc,
                                  d.command_queue, d.factory, &p);
         }
+        std::printf("[mfg] native_buffers: requested=%u applied=%d via=%s reason=%s\n",
+                    native_bufs, nb_scope.active() ? 1 : 0, nb_scope.via(), nb_scope.reason());
+        std::fflush(stdout);
         std::printf("fg: InitFromSwapChainDesc result=%d\n", static_cast<int>(ri));
         std::fflush(stdout);
     } else {
@@ -311,14 +390,74 @@ bool XessFgBackend::init(const XessFgInitDesc& d) {
         ComPtr<IDXGISwapChain2> sc2;
         if (SUCCEEDED(impl_->proxy->QueryInterface(IID_PPV_ARGS(&sc2))) && sc2 != nullptr) {
             // B1：waitable-present 模式下 MaxFrameLatency 须 ≥ k（否则批内 k 帧令牌不够 → 超时/欠供）。
-            //   默认 1 = 现状不变（QPC 网格模式靠 MeterPace，不依赖此值）；B1 测试用 MGPU_FG_MAXLAT=3。
+            //   历史：flip queue 模式这里只取 1（链的 maximum frame latency 交给 flip queue 按批抬、
+            //   闲时降）。★ 路线 A / S1 改成 `chain_bufs-1`：
+            //   上游的深度目标（≈ production_p90+2ms）会超过 `outputs+1`，在飞上限不够时
+            //   每一次 handoff 都被链反压（真机：present_p50 24.3ms、coupled_full 100%）。
+            //   要"在飞上限 ≥ 深度目标"，就得先把初始值抬到链容量。
+            //   代价：1X（FG 关）时更容易堆帧 —— 上游 `RestoreIdleLatency` 16 个非批 Present 后会降，
+            //   需要回旧行为时用 `MGPU_FG_MAXLAT=1`。
+            // ★ 路线 A / S1 修正（2026-12-08 真机崩溃）：`maxlat` 必须 ≤ **proxy 链**的 buffers-1。
+            //   这里 QueryInterface 拿到的是 **proxy** 链（我们 handoff 的对象），它的 GetDesc1
+            //   报的是 desc 的 count（MGPU_HOST_BUFFERS，通常 8），而 NativeBuffersScope 抬的是
+            //   **native** 链（12）。若把 maxlat 设成 12-1=11，自研 gate 会
+            //   `chain_capacity(buffers=8, base=11)=11` → 数组按 8 建、索引到 11 →
+            //   **0xC0000005 ACCESS_VIOLATION**（真机 20:54 复现）。
+            const uint32_t proxy_bufs = (d.swapchain_desc != nullptr && d.swapchain_desc->BufferCount >= 2u)
+                ? d.swapchain_desc->BufferCount
+                : ((impl_->chain_bufs >= 2u) ? impl_->chain_bufs : 8u);
             uint32_t maxlat = 1u;
+            if (impl_->chain_bufs >= 2u) {
+                // 注意：本 TU 含 <windows.h> 且没有 NOMINMAX → 不能用 std::min（会被 min 宏吃掉）
+                maxlat = (impl_->chain_bufs < proxy_bufs ? impl_->chain_bufs : proxy_bufs) - 1u;
+            } else {
+                maxlat = (proxy_bufs >= 2u) ? (proxy_bufs - 1u) : 1u;
+            }
+            // ★ 2026-12-10（平滑度）：上面的 `min(chain_bufs, proxy_bufs)-1` 是为了躲开
+            //   **自研 legacy flip queue** 的 `chain_capacity(buffers,base)` 数组越界
+            //   （见上面的崩溃注释）。sw/os 两条 lane 用的是 fence gate、没有按 buffers 建的数组，
+            //   可以安全用到 proxy 链的上限 —— 而 `2k=8 > maxlat=7` 正是 present p99
+            //   23ms（队列满阻塞）的来源；提到 proxy_bufs-1 后 p99 → 9ms。
+            {
+                const char* fm = std::getenv("MGPU_FLIP_METER");
+                const bool fence_lane = (fm != nullptr) &&
+                    (fm[0] == 's' || fm[0] == 'S' || fm[0] == 'o' || fm[0] == 'O');
+                if (fence_lane && proxy_bufs >= 2u) {
+                    const uint32_t hi = proxy_bufs - 1u;
+                    if (maxlat < hi) { maxlat = hi; }
+                }
+            }
+            // S1 的目的（在飞上限 ≥ 深度目标）只在 proxy 能容纳的范围内才有意义 —— 因此不再
+            // 强抬到 native 的 count；这条由 `[mfg] chain budget` 行如实反映。
+            if (maxlat < 1u) { maxlat = 1u; }
+            if (maxlat > 16u) { maxlat = 16u; }
             if (const char* ml = std::getenv("MGPU_FG_MAXLAT")) {
                 const int v = std::atoi(ml);
-                if (v >= 1 && v <= 8) { maxlat = static_cast<uint32_t>(v); }
+                if (v >= 1 && v <= 16) { maxlat = static_cast<uint32_t>(v); }
             }
             if (SUCCEEDED(sc2->SetMaximumFrameLatency(maxlat))) {
                 impl_->frameWaitable = sc2->GetFrameLatencyWaitableObject();
+            }
+            // 路线 A / S1：把"链预算"变成可读的一等量。
+            //   budget = buffers × vblank，是能容纳的**显示时间总量**；
+            //   上游的深度目标必须 ≤ budget/2（要容纳两批），否则必然永久饱和。
+            {
+                double max_hz = 120.0;
+                if (const char* mh = std::getenv("MGPU_VRR_MAX_HZ")) {
+                    const double v = std::atof(mh);
+                    if (v > 20.0 && v < 500.0) { max_hz = v; }
+                }
+                const double vblank_ms = 1000.0 / max_hz;
+                if (impl_->chain_bufs >= 2u) {
+                    const double budget_ms = vblank_ms * static_cast<double>(impl_->chain_bufs);
+                    std::printf("[mfg] chain budget: buffers=%u vblank=%.3fms(%.0fHz nominal) "
+                                "budget=%.1fms maxlat=%u (target depth must be <= %.1fms)\n",
+                                impl_->chain_bufs, vblank_ms, max_hz, budget_ms, maxlat,
+                                budget_ms / 2.0);
+                } else {
+                    std::printf("[mfg] chain budget: NativeBuffersScope OFF (XeFG's own count), "
+                                "maxlat=%u\n", maxlat);
+                }
             }
             std::printf("fg: frame-latency waitable=%p (SetMaximumFrameLatency(%u))\n",
                         static_cast<void*>(impl_->frameWaitable), maxlat);
@@ -326,6 +465,10 @@ bool XessFgBackend::init(const XessFgInitDesc& d) {
         std::fflush(stdout);
         // 把句柄交给 pacing：帧级 meter 在 Detour 里对每张输出帧等它（正确做法 vs 批级）。
         xefg_pacing::set_frame_waitable(reinterpret_cast<void*>(impl_->frameWaitable));
+        // flip queue 需要宿主的 device/queue（建 fence）与 proxy 链（按批次抬/降 frame latency）；
+        // ctx 在第一次 Present 时才有。impl_->proxy 是裸 IDXGISwapChain*（不是 ComPtr）。
+        xefg_pacing::set_flip_queue_owner(d.device, d.command_queue,
+                                          reinterpret_cast<void*>(impl_->proxy));
     }
     return true;
 }
@@ -375,7 +518,11 @@ bool XessFgBackend::set_enabled(bool on) {
 }
 
 bool XessFgBackend::set_interp(uint32_t interpolated_frames) {
-    return impl_ && impl_->setint && okr(impl_->setint(impl_->h, interpolated_frames));
+    const bool ok = impl_ && impl_->setint && okr(impl_->setint(impl_->h, interpolated_frames));
+    // 路线 A / M2：k（=插帧数）变化 = 上游 owner 的一个新世代 → 重开 flip queue 时钟。
+    //   init 阶段本函数会被调用一次（那时还没 Register，upstream_live=false，不会空转）。
+    if (ok && impl_ != nullptr && impl_->upstream_live) { pacing_bump_generation(); }
+    return ok;
 }
 
 bool XessFgBackend::set_present_id(uint64_t present_id) {
@@ -387,7 +534,10 @@ bool XessFgBackend::present(uint32_t sync_interval) {
     // ★ P29 DPL meter：waitable 门控——每帧先等"显示端又空出一个提交额度"再 Present，
     //   把批内 k 帧按真实显示周期摊开（VRR 下 waitable 随面板可变刷新信号化，天然跟随）。
     //   取不到 waitable（链没带 flag）就跳过，行为回退到原样（A/B 安全）。
-    if (impl_->frameWaitable != nullptr && !xefg_pacing::frame_meter_live()) {
+    //   ★ 路线 A / M2：上游 sdk_pacing 接管时**必须**关掉这道闸 —— 上游的 flip queue 自己
+    //     在 presentation queue 上排 gate，两个门控叠在一起就是"双门控"（计划 §5 明令禁止）。
+    if (impl_->frameWaitable != nullptr && !impl_->upstream_live &&
+        !xefg_pacing::frame_meter_live()) {
         (void)WaitForSingleObject(impl_->frameWaitable, 200u);
     }
     // §26.20：**只有 swapchain 真的带 ALLOW_TEARING 时才传该 flag**（否则 DXGI 直接
@@ -419,6 +569,71 @@ FgPresentStatus XessFgBackend::last_status() {
     return s;
 }
 
+// -------------------------------------------------------- 路线 A / M2 ----
+void* XessFgBackend::xefg_handle() const {
+    return impl_ ? static_cast<void*>(impl_->h) : nullptr;
+}
+
+uint64_t XessFgBackend::pacing_generation() const { return impl_ ? impl_->generation : 0ull; }
+
+bool XessFgBackend::upstream_pacing_live() const { return impl_ && impl_->upstream_live; }
+
+// 上游 sdk_pacing：Install(native Present/Pace hook) -> Register(owner=我们的 handle)。
+//   ⚠ 这一步之后批内呈现就由上游决定（我们的 FSM 只决定 k 与输入速率）。
+bool XessFgBackend::enable_pacing_upstream(bool flip_queue, bool diagnostics) {
+    upstream_err_.clear();
+    if (!impl_ || impl_->h == nullptr || impl_->dll == nullptr || impl_->dev == nullptr) {
+        upstream_err_ = "backend not initialized (need handle/dll/device)";
+        std::printf("[mfg] upstream pacing: %s\n", upstream_err_.c_str());
+        std::fflush(stdout);
+        return false;
+    }
+    if (!mfg_pacing_host::available()) {
+        upstream_err_ = "upstream pacing not linked (built without MGPU_MFG_PACING)";
+        std::printf("[mfg] upstream pacing: %s\n", upstream_err_.c_str());
+        std::fflush(stdout);
+        return false;
+    }
+    std::string err;
+    if (!mfg_pacing_host::install(impl_->dll, err)) {
+        upstream_err_ = err.empty() ? "Install failed" : err;
+        std::printf("[mfg] upstream pacing: Install failed (%s)\n", upstream_err_.c_str());
+        std::fflush(stdout);
+        return false;
+    }
+    // 开关必须在 Register 之前设（上游文档：对"注册时生效"的项要求如此）。
+    mfg_pacing_host::set_flip_queue(flip_queue);
+    mfg_pacing_host::set_diagnostics(diagnostics);
+    // 低延迟 pacing（latency_pacing.h）：0 auto / 1 on / 2 off，MGPU_LATENCY_PACING 覆盖。
+    uint32_t lp_mode = 0u;
+    if (const char* e = std::getenv("MGPU_LATENCY_PACING")) {
+        if (e[0] >= '0' && e[0] <= '2') { lp_mode = static_cast<uint32_t>(e[0] - '0'); }
+    }
+    mfg_pacing_host::set_latency_pacing(lp_mode);
+    if (!mfg_pacing_host::register_owner(impl_->h, impl_->generation, impl_->dev, err)) {
+        upstream_err_ = err.empty() ? "Register failed" : err;
+        std::printf("[mfg] upstream pacing: Register failed (%s)\n", upstream_err_.c_str());
+        std::fflush(stdout);
+        return false;
+    }
+    impl_->upstream_live = true;
+    std::printf("[mfg] upstream pacing live: flip_queue=%d diag=%d gen=%llu handle=%p\n",
+                flip_queue ? 1 : 0, diagnostics ? 1 : 0,
+                static_cast<unsigned long long>(impl_->generation),
+                static_cast<void*>(impl_->h));
+    std::fflush(stdout);
+    return true;
+}
+
+// k 变化 / 重连：世代 ++ 并让上游把 flip queue 的时钟重开（不 Unregister）。
+void XessFgBackend::pacing_bump_generation() {
+    if (!impl_) { return; }
+    ++impl_->generation;
+    if (impl_->upstream_live && impl_->h != nullptr) {
+        mfg_pacing_host::reset(impl_->h, impl_->generation);
+    }
+}
+
 // ------------------------------------------------------------------ P29 ----
 bool XessFgBackend::enable_pacing(bool observe_only, uint32_t interpolated) {
     if (!impl_ || !impl_->dll) { pacing_err_ = "backend not initialized"; return false; }
@@ -447,9 +662,67 @@ void XessFgBackend::pacing_set_flip_anchor(uint64_t count, int64_t qpc_ns, int64
 void XessFgBackend::pacing_set_meter_accumulate(bool on) {
     xefg_pacing::set_meter_accumulate(on);
 }
+void XessFgBackend::pacing_set_buffer_clock(bool on, uint32_t buffers, bool buffered) {
+    xefg_pacing::set_buffer_clock(on, buffers, buffered);
+}
+void XessFgBackend::pacing_set_buffer_batch(int64_t submit_ns, uint32_t outputs) {
+    xefg_pacing::set_buffer_batch(submit_ns, outputs);
+}
+int64_t XessFgBackend::pacing_buffer_interval_ns() const {
+    return xefg_pacing::buffer_clock_interval_ns();
+}
+int32_t XessFgBackend::pacing_buffer_correction_ppm() const {
+    return xefg_pacing::buffer_clock_correction_ppm();
+}
+int64_t XessFgBackend::pacing_buffer_wait_ns() const {
+    return xefg_pacing::buffer_clock_last_wait_ns();
+}
+int64_t XessFgBackend::pacing_buffer_target_ns() const {
+    return xefg_pacing::buffer_clock_target_ns();
+}
+uint64_t XessFgBackend::pacing_buffer_late_firsts() const {
+    return xefg_pacing::buffer_clock_late_firsts();
+}
+uint64_t XessFgBackend::pacing_buffer_deep() const {
+    return xefg_pacing::buffer_clock_deep();
+}
+void XessFgBackend::pacing_set_flip_queue(bool on, uint32_t buffers) {
+    xefg_pacing::set_flip_queue(on, buffers);
+}
+XessFgBackend::FlipQueueView XessFgBackend::pacing_flip_queue() const {
+    const auto s = xefg_pacing::flip_queue_stats();
+    FlipQueueView v;
+    v.live = s.live;
+    v.outputs = s.outputs; v.batches = s.batches; v.refused = s.refused;
+    v.ready_timeouts = s.ready_timeouts; v.late_firsts = s.late_firsts;
+    v.deep = s.deep; v.late_outputs = s.late_outputs; v.watchdog = s.watchdog;
+    v.pass_samples = s.pass_samples;
+    v.interval_ns = s.interval_ns; v.target_ns = s.target_ns; v.latency_ns = s.latency_ns;
+    v.lead_ns = s.lead_ns; v.pass_p50_ns = s.pass_p50_ns;
+    v.margin_ns = s.margin_ns; v.last_wait_ns = s.last_wait_ns;
+    return v;
+}
 bool XessFgBackend::pacing_installed() const { return xefg_pacing::installed(); }
 uint32_t XessFgBackend::pacing_mode() const { return static_cast<uint32_t>(xefg_pacing::mode()); }
 void XessFgBackend::pacing_release(bool workers_stopped) { xefg_pacing::release(workers_stopped); }
+
+// ★ flip meter 中立视图：k 调节器（k_gear_sw）用 outputs/batches 做温度门与 COMMISSION 就绪判定。
+XessFgBackend::FlipMeterView XessFgBackend::pacing_meter() const {
+    const auto s = mgpu::fg::flip_meter::stats();
+    FlipMeterView v;
+    v.live = s.live;
+    v.lane = xefg_pacing::flip_meter_lane();
+    v.outputs = s.outputs;
+    v.batches = s.batches;
+    v.interval_ns = s.interval_ns;
+    v.last_wait_ns = s.last_wait_ns;
+    v.ready_timeouts = s.ready_timeouts;
+    return v;
+}
+void XessFgBackend::pacing_reanchor() { xefg_pacing::flip_meter_reanchor(); }
+void XessFgBackend::pacing_set_fixed_interval_ns(int64_t ns) {
+    xefg_pacing::flip_meter_set_fixed_interval(ns);
+}
 
 XessFgBackend::PacingView XessFgBackend::pacing_stats(double vblank_ms) {
     xefg_pacing::BatchStats s = xefg_pacing::stats(vblank_ms);

@@ -21,6 +21,10 @@
 #include <cstdio>
 #include <cstdint>
 #include <iterator>
+#include <mutex>
+#include "mgpu/fg/flip_queue.h"                 // flip queue（GPU 侧闸门，MFG-Unlocker 方案）
+#include "mgpu/fg/flip_meter.h"                 // ★ 分模块后的中立接口（软件级 FSR3 / 驱动级 unlocker）
+#include "mgpu/runtime/flip_buffer_clock.h"   // 抖动缓冲时钟（buf 模式；纯头文件）
 #include <bcrypt.h>
 #pragma comment(lib, "bcrypt.lib")
 
@@ -126,6 +130,32 @@ std::atomic<int64_t>  g_flipPeriodNs{0};      // vblank 周期（ns）
 std::atomic<uint64_t> g_flipCount{0};         // 翻转计数（SyncRefreshCount）
 std::atomic<uint64_t> g_resetEpoch{1};
 std::atomic<uint32_t> g_activeCallbacks{0};
+
+// ---- 抖动缓冲时钟（buf 模式，MGPU_METER_GRID=buf；见 flip_buffer_clock.h）----
+// 与网格模式的区别：不再把每张输出钉到 QPC 槽位，而是让时钟给出每张的 release 时刻
+//   （率=批间隔/k、相位最多 ±4%、目标=生产延迟 p90+2ms）。开关默认关 ⇒ 96 行为不变。
+std::atomic<bool>     g_bufOn{false};
+std::atomic<uint32_t> g_bufBuffers{8};        // native 链 back buffers（容量上限来源）
+std::atomic<int64_t>  g_bufSubmitNs{0};       // 本批交付时刻（host 每批喂）
+std::atomic<uint32_t> g_bufOutputs{0};        // 本批输出帧数 = k
+std::atomic<uint64_t> g_bufEpoch{0};          // 每喂一批 +1（用来识别"批首"）
+std::atomic<int64_t>  g_bufFeedNs{0};         // 最近一次喂批的 QPC(ns)：host 停喂 ⇒ 不接管
+std::atomic<uint64_t> g_bufLateFirsts{0}, g_bufDeep{0};
+std::atomic<int64_t>  g_bufLastWaitNs{0};
+std::mutex            g_bufMutex;             // Plan() 不是线程安全的（XeFG 可能多线程 present）
+mgpu::runtime::FlipBufferClock g_bufClock{};
+uint64_t              g_bufSeenEpoch = 0;     // 受 g_bufMutex 保护
+
+// ---- flip queue（GPU 侧闸门）开关与 owner 信息（backend 在 init 后喂）----
+std::atomic<bool>     g_fqOn{false};
+std::atomic<uint32_t> g_fqBuffers{8};
+std::atomic<bool>     g_fqTried{false};       // 只尝试 install 一次（失败也不反复试）
+std::atomic<void*>    g_fqDevice{nullptr};
+std::atomic<void*>    g_fqQueue{nullptr};
+std::atomic<void*>    g_fqSwapchain{nullptr};  // XeFG 的 proxy 链（frame latency 的抬/降对象）
+char                  g_fqErr[96]{};          // install 失败原因（日志用，只写一次）
+
+
 
 struct CallbackScope {
     CallbackScope() noexcept { g_activeCallbacks.fetch_add(1, std::memory_order_acq_rel); }
@@ -315,9 +345,107 @@ inline void TryPace(void* ctx, void* arg5, void* arg6, uint64_t arg7, bool isLas
 }
 
 
+// ---------------------------------------------- 精确等待（高精度 timer + 自适应 margin）----
+// 旧实现是 Sleep(0)/YieldProcessor 自旋到目标（最多一整个批时长，白烧 CPU）。
+// 现在：高精度 waitable timer 睡到 target-margin，只自旋最后 margin；margin 由唤醒迟到量
+// 学习（WaitMargin：均值 + 2σ，钳 100µs–1.5ms），见 flip_buffer_clock.h。
+#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+#define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
+#endif
+struct PreciseWaiter {
+    HANDLE timer = nullptr;
+    bool inited = false;
+    std::mutex marginMutex;                       // 两个 present 线程可能同时等
+    mgpu::runtime::WaitMargin margin{};
+    int64_t Margin() noexcept {
+        std::lock_guard<std::mutex> lock(marginMutex);
+        return margin.Margin();
+    }
+    void Note(int64_t late_ns) noexcept {
+        std::lock_guard<std::mutex> lock(marginMutex);
+        margin.Add(late_ns);
+    }
+    HANDLE Timer() noexcept {
+        if (!inited) {
+            inited = true;
+            timer = CreateWaitableTimerExW(nullptr, nullptr,
+                                           CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+        }
+        return timer;
+    }
+    // 返回时不早于 targetNs；醒来后把"迟到多少"喂给 margin（早到按 0 计）。
+    void WaitUntilNs(int64_t targetNs) noexcept {
+        const HANDLE t = Timer();
+        for (;;) {
+            LARGE_INTEGER now{}; QueryPerformanceCounter(&now);
+            const int64_t nowNs = NsFromQpc(now.QuadPart);
+            if (nowNs >= targetNs) {
+                if (nowNs - targetNs <= 2000000) Note(nowNs - targetNs);
+                return;
+            }
+            const int64_t left = targetNs - nowNs;
+            const int64_t guard = Margin();
+            if (t != nullptr && left > guard + 50000) {
+                const int64_t sleepNs = left - guard;
+                LARGE_INTEGER due{}; due.QuadPart = -LONGLONG(sleepNs / 100);
+                if (SetWaitableTimerEx(t, &due, 0, nullptr, nullptr, nullptr, 0) &&
+                    WaitForSingleObject(t, INFINITE) == WAIT_OBJECT_0) {
+                    LARGE_INTEGER woke{}; QueryPerformanceCounter(&woke);
+                    Note(NsFromQpc(woke.QuadPart) - (nowNs + sleepNs));
+                    continue;
+                }
+                if (left > 1500000) { Sleep(1); continue; }
+            } else if (t == nullptr && left > 1500000) { Sleep(1); continue; }
+            for (int i = 0; i < 8; ++i) YieldProcessor();
+        }
+    }
+};
+PreciseWaiter g_waiter;
+
+// ------------------------------------------------ 抖动缓冲时钟（buf 模式）----
+// 与网格模式的根本区别（见 docs/findings/FLIP_QUEUE_MFG_UNLOCKER.md）：
+//   网格 = 每张输出都钉到等距槽位（每帧必须落格）⇒ 游戏/生产抖动原样上屏；
+//   时钟 = 率(批间隔/k) + 相位(±4%) + 目标缓冲 ⇒ 抖动被存进缓冲深度。
+// "批首"靠 host 每批 set_buffer_batch() 推进的 epoch 识别（第一张 = 批首，带 submit/k）。
+inline void BufferClockPace() noexcept {
+    LARGE_INTEGER now{}; QueryPerformanceCounter(&now);
+    const int64_t nowNs = NsFromQpc(now.QuadPart);
+    const uint32_t outputs = g_bufOutputs.load(std::memory_order_acquire);
+    if (outputs < 2u) return;                 // host 还没喂（1X / 未进 RUN）：不接管
+    // host 停喂超过 100 ms（切场景/菜单/退出）：时钟状态已无意义，别再压帧。
+    const int64_t fed = g_bufFeedNs.load(std::memory_order_acquire);
+    if (fed <= 0 || nowNs - fed > 100000000) return;
+    const uint64_t epoch = g_bufEpoch.load(std::memory_order_acquire);
+    int64_t releaseNs = nowNs;
+    bool late = false, deep = false;
+    {
+        std::lock_guard<std::mutex> lock(g_bufMutex);
+        const bool first = (epoch != g_bufSeenEpoch);
+        if (first) g_bufSeenEpoch = epoch;
+        const int64_t submit = g_bufSubmitNs.load(std::memory_order_acquire);
+        const auto r = g_bufClock.Plan(nowNs, first ? submit : 0, first, outputs);
+        releaseNs = r.ns;
+        late = r.late;
+        deep = r.deep;
+    }
+    if (late) g_bufLateFirsts.fetch_add(1, std::memory_order_relaxed);
+    if (deep) g_bufDeep.fetch_add(1, std::memory_order_relaxed);
+    g_meterCalls.fetch_add(1, std::memory_order_relaxed);
+    if (releaseNs > nowNs + 50000) {           // 差不到 50µs 就不等了
+        const int64_t waitNs = releaseNs - nowNs;
+        g_waiter.WaitUntilNs(releaseNs);
+        g_bufLastWaitNs.store(waitNs, std::memory_order_relaxed);
+        g_meterWaits.fetch_add(1, std::memory_order_relaxed);
+        g_extraWaitNs.fetch_add(waitNs, std::memory_order_relaxed);
+    } else {
+        g_bufLastWaitNs.store(0, std::memory_order_relaxed);
+    }
+}
+
 // ------------------------------------------------ DPL-Pacer（双卡 flip metering）----
 // 在 present thunk 里把每张输出钉到显示卡的真实 vblank 槽位（见 docs/rewrite/30）。
 inline void MeterPace() noexcept {
+    if (g_bufOn.load(std::memory_order_relaxed)) { BufferClockPace(); return; }
     LARGE_INTEGER now{}; QueryPerformanceCounter(&now);
     const int64_t nowNs = NsFromQpc(now.QuadPart);
     const int64_t period = g_flipPeriodNs.load(std::memory_order_relaxed);
@@ -336,10 +464,11 @@ inline void MeterPace() noexcept {
         const int64_t steps = (nowNs >= base) ? ((nowNs - base) / period + 1) : 1;
         target = base + steps * period;
     }
-    const int64_t marginNs = 1000000;              // 1ms：等到"恰在 vblank 前"，让 Present(1,0) 落到该 vblank
+    // 1 ms：等到"恰在 vblank 前"，让 Present(1,0) 落到该 vblank。
+    // 目标时刻与旧实现完全一致（96 的行为不变），只是改用高精度 timer 等，不再 Sleep(0) 自旋。
+    const int64_t marginNs = 1000000;
     if (nowNs + marginNs < target) {
-        const int64_t waitTicks = QpcFromNs(target - marginNs - nowNs);
-        WaitUntil(now.QuadPart + waitTicks);
+        g_waiter.WaitUntilNs(target - marginNs);
         g_meterWaits.fetch_add(1, std::memory_order_relaxed);
         g_extraWaitNs.fetch_add(target - marginNs - nowNs, std::memory_order_relaxed);
     }
@@ -348,34 +477,168 @@ inline void MeterPace() noexcept {
     if (g_meterNextQpcNs <= nowNs) g_meterNextQpcNs = nowNs + period;
 }
 
+
+// ------------------------------------------- flip queue：批身份解析 + 懒安装 ----
+// 与 TryPace 共用同一套 burst 解析：burst = arg5-0x38；burst[8] = 本批插帧数；
+// 输出的序号 = (arg6 - frames)/8（0=第一张生成帧，1..count-1=中间帧，count=真帧）。
+//
+// ⚠ 我们装的是 **present thunk**（0x25C0），不是 native Present：所有 Present 的
+//   `_ReturnAddress()` 都是同一个（实测 0x220A57），拿不到 mfg 那三个站点
+//   （0x220db2/0x2202ed/0x220467），arg7 也恒为 0。所以批身份**只靠 burst + 资源指针**：
+//   序号 0..count 连续，`index == count` 即真帧（真帧的资源就在 frames[count]）。
+#ifdef _MSC_VER
+#define PQ_TRY __try
+#define PQ_EXCEPT __except (EXCEPTION_EXECUTE_HANDLER)
+#else
+#define PQ_TRY if (true)
+#define PQ_EXCEPT if (false)
+#endif
+
+inline bool ParseOutput(const void* arg5, const void* arg6,
+                        uint32_t& generated, uint32_t& index) noexcept {
+    if (arg5 == nullptr || arg6 == nullptr) return false;
+    const auto* burst = reinterpret_cast<const uint8_t*>(arg5) - 0x38;
+    bool ok = false;
+    PQ_TRY {
+        const uint64_t count = *reinterpret_cast<const uint64_t*>(burst + 8);
+        if (count >= 1 && count <= 5) {
+            const auto* frames = *reinterpret_cast<uint8_t* const*>(burst);
+            if (frames != nullptr) {
+                const auto* at = static_cast<const uint8_t*>(arg6);
+                if (at >= frames) {
+                    const uint64_t off = static_cast<uint64_t>(at - frames);
+                    if ((off % 8u) == 0u) {
+                        const uint64_t idx = off / 8u;
+                        if (idx <= count) {
+                            generated = static_cast<uint32_t>(count);
+                            index = static_cast<uint32_t>(idx);
+                            ok = true;
+                        }
+                    }
+                }
+            }
+        }
+    } PQ_EXCEPT { ok = false; }
+    return ok;
+}
+
+// bundle 里的 Present 参数：sync @+0x28，flags @+0x2c，frame @+0x30（与 mfg Prepare 一致）。
+inline bool BundleArgs(const void* arg5, uint32_t& sync, uint32_t& flags, uint64_t& frame) noexcept {
+    if (arg5 == nullptr) return false;
+    const auto* bundle = static_cast<const uint8_t*>(arg5);
+    bool ok = false;
+    PQ_TRY {
+        sync  = *reinterpret_cast<const uint32_t*>(bundle + 0x28);
+        flags = *reinterpret_cast<const uint32_t*>(bundle + 0x2c);
+        frame = *reinterpret_cast<const uint64_t*>(bundle + 0x30);
+        ok = true;
+    } PQ_EXCEPT { ok = false; }
+    return ok;
+}
+
+// 第一次真正需要 gate 时安装（此时 ctx 有效）；失败只记一次，之后回退到 meter。
+// ★ 分模块（2026-12-08）：先让 `flip_meter::select()` 决定走哪条线
+//   （`MGPU_FLIP_METER=auto` 时探测驱动级，没有就自动回退到纯软件 FSR3）。
+inline void EnsureFlipQueue(void* ctx) noexcept {
+    if (g_fqTried.exchange(true, std::memory_order_acq_rel)) return;
+    const mgpu::fg::flip_meter::Lane lane = mgpu::fg::flip_meter::select();
+    if (lane == mgpu::fg::flip_meter::Lane::Off ||
+        lane == mgpu::fg::flip_meter::Lane::Driver) {
+        // Driver：由上游 sdk_pacing 自行实施（它有自己的 Present hook），本处不装。
+        std::printf("[fg] flip meter lane=%s (not installed here)\n",
+                    mgpu::fg::flip_meter::name(lane));
+        std::fflush(stdout);
+        return;
+    }
+    mgpu::fg::flip_meter::InstallDesc desc{};
+    desc.ctx = ctx;
+    desc.device = g_fqDevice.load(std::memory_order_acquire);
+    desc.queue = g_fqQueue.load(std::memory_order_acquire);
+    desc.swapchain = g_fqSwapchain.load(std::memory_order_acquire);
+    desc.buffers = g_fqBuffers.load(std::memory_order_acquire);
+    desc.outputs = g_bufOutputs.load(std::memory_order_acquire) >= 2u
+        ? g_bufOutputs.load(std::memory_order_acquire) : 2u;
+    const char* err = nullptr;
+    if (!mgpu::fg::flip_meter::install(lane, desc, &err)) {
+        if (err != nullptr) std::snprintf(g_fqErr, sizeof(g_fqErr), "%s", err);
+        std::printf("[fg] flip meter install failed: %s (fallback to meter)\n", err ? err : "?");
+        std::fflush(stdout);
+        return;
+    }
+    std::printf("[fg] flip meter live: %s (buffers=%u)\n",
+                mgpu::fg::flip_meter::name(lane),
+                g_fqBuffers.load(std::memory_order_relaxed));
+    std::fflush(stdout);
+}
+
 // --------------------------------------------------------- detour 目标 ----
 int64_t __fastcall Detour(void* ctx, uint32_t a2, uint32_t a3, uint64_t a4,
                           void* arg5, void* arg6, uint64_t arg7) noexcept {
     CallbackScope cb;
     const bool frameMeter = g_frameMeterOn.load(std::memory_order_relaxed);
     const bool enabled = g_enabled.load(std::memory_order_relaxed);
-    if (frameMeter || (enabled && g_meterOn.load(std::memory_order_relaxed))) {
-        // ★ 帧级 meter（正确做法）：**时间基准**——把每张输出帧对齐到 flip 锚定的 vblank 网格
-        //   （MeterPace 用 GetFrameStatistics 喂来的真实翻转相位；每帧延到下一个 vblank 槽）。
-        //   批内 k 帧被摊到真实显示周期（VRR 跟随），输出超过显示率的帧被网格钳住 => over-supply 自消。
-        //   注意：不能用 waitable 做逐帧——那是「可渲染缓冲数」计数信号（latency 深度），批内连等 k 次
-        //   会超出令牌数而逐帧超时（实测 100ms/帧 -> 15fps）；时间基准才适合 present 处的逐帧平滑。
+    bool gated = false;
+    bool handled = false;
+    if (g_fqOn.load(std::memory_order_relaxed) && enabled) {
+        // ★ flip queue：present 线程**不睡**——先排 Signal(ready)+Wait(gate)，GPU 在闸门上停。
         EnterContext(ctx);
-        MeterPace();
-    } else if (enabled) {
-        EnterContext(ctx);
-        auto* caller = reinterpret_cast<uint8_t*>(_ReturnAddress());
-        if (caller == g_base + PacedCallerRva)      TryPace(ctx, arg5, arg6, arg7, false);
-        else if (caller == g_base + LastFrameCallerRva) TryPace(ctx, arg5, arg6, arg7, true);
+        uint32_t generated = 0, index = 0, sync = 0, flags = 0;
+        uint64_t frame = 0;
+        // present flag bit0：1 = 生成帧（arg5/arg6 带 burst + 资源槽），0 = 真帧。
+        // 生成帧里第一张拿不到 frames 指针（实测），所以批从能解析的那张开始记。
+        const bool gen_flag = (static_cast<uint8_t>(arg7) & 1u) != 0u;
+        const bool real = !gen_flag;
+        const bool parsed = gen_flag && ParseOutput(arg5, arg6, generated, index)
+            && BundleArgs(arg5, sync, flags, frame);
+        // 诊断：前 16 张输出把"解析结果"打出来（确认批身份识别在本机成立）。
+        static std::atomic<uint32_t> fq_dbg{0};
+        if (fq_dbg.fetch_add(1, std::memory_order_relaxed) < 16) {
+            std::printf("[fg] flipq probe: parsed=%d gen=%u idx=%u real=%d sync=%u flags=0x%X arg7=%llu\n",
+                        parsed ? 1 : 0, generated, index, real ? 1 : 0, sync, flags,
+                        static_cast<unsigned long long>(arg7));
+            std::fflush(stdout);
+        }
+        EnsureFlipQueue(ctx);
+        if (mgpu::fg::flip_meter::live()) {
+            gated = mgpu::fg::flip_meter::present_begin(ctx, generated, index, real, sync, flags);
+            if (!gated && !parsed) {
+                mgpu::fg::flip_meter::note_present();   // 1X / 拿不到批信息的输出 ⇒ 闲时降延迟
+            }
+        } else if (frameMeter || g_meterOn.load(std::memory_order_relaxed)) {
+            MeterPace();                       // 安装失败：回退到 app 侧 meter
+        } else {
+            TryPace(ctx, arg5, arg6, arg7, false);
+        }
+        handled = true;
+    }
+    if (!handled) {
+        if (frameMeter || (enabled && g_meterOn.load(std::memory_order_relaxed))) {
+            // ★ 帧级 meter（正确做法）：**时间基准**——把每张输出帧对齐到 flip 锚定的 vblank 网格
+            //   （MeterPace 用 GetFrameStatistics 喂来的真实翻转相位；每帧延到下一个 vblank 槽）。
+            //   批内 k 帧被摊到真实显示周期（VRR 跟随），输出超过显示率的帧被网格钳住 => over-supply 自消。
+            //   注意：不能用 waitable 做逐帧——那是「可渲染缓冲数」计数信号（latency 深度），批内连等 k 次
+            //   会超出令牌数而逐帧超时（实测 100ms/帧 -> 15fps）；时间基准才适合 present 处的逐帧平滑。
+            EnterContext(ctx);
+            MeterPace();
+        } else if (enabled) {
+            EnterContext(ctx);
+            auto* caller = reinterpret_cast<uint8_t*>(_ReturnAddress());
+            if (caller == g_base + PacedCallerRva)      TryPace(ctx, arg5, arg6, arg7, false);
+            else if (caller == g_base + LastFrameCallerRva) TryPace(ctx, arg5, arg6, arg7, true);
+        }
     }
     g_outputs.fetch_add(1, std::memory_order_relaxed);
     LARGE_INTEGER before{}, after{};
     QueryPerformanceCounter(&before);
     const int64_t result = g_native != nullptr ? g_native(ctx, a2, a3, a4, arg5, arg6, arg7) : 0;
     QueryPerformanceCounter(&after);
+    if (gated) {
+        mgpu::fg::flip_meter::present_end(true, NsFromQpc(before.QuadPart), NsFromQpc(after.QuadPart));
+    }
     RecordOutput(before.QuadPart, after.QuadPart, result);
     return result;
 }
+
 
 bool __fastcall SchedForwarder(void* ctx, void* burst, uint8_t gate, void* timing, uint32_t index) noexcept {
     CallbackScope cb;
@@ -590,18 +853,138 @@ void release(bool workers_stopped) {
         }
     }
     if (!ok) s_poisoned = true;   // 无法安全恢复：本进程不再重建
+    mgpu::fg::flip_meter::uninstall();   // flip meter：放行所有 Wait、停 meter 线程
+    g_fqTried.store(false, std::memory_order_release);
+    buffer_clock_reset();         // buf 模式的时钟状态随上下文一起作废
     ResetOutput();
 }
 
-void set_source_period_ns(int64_t ns) { g_sourcePeriodNs.store(ns, std::memory_order_relaxed); }
+void set_source_period_ns(int64_t ns) {
+    g_sourcePeriodNs.store(ns, std::memory_order_relaxed);
+    // ★ F1：把"每输出间隔的下限"转发给 flip queue 的时钟（= 本批预算 / k）。
+    //   宿主喂的是"本批 k 帧要摊的时长"，除以 k 就是每张输出的最小间隔（一个刷新周期量级）。
+    //   没有它，时钟会从 bursty 的交付间隔里学出 2.7ms 这种物理上不可能的节奏。
+    // ★ F1：默认开（`MGPU_FQ_FLOOR=0` 才关）。历史背景：2026-12-08 首次启用时，
+    //   floor 一喂进去闸门就真的 hold（held 0→9~22ms），但**单线程 Present 被 3 个缓冲的链挡住**
+    //   （present 41~75ms）→ 循环变慢 → 学到的 interval 反过来变大 → 自锁。
+    //   该自锁已被 S1（链深/容量）+ S2（双缓冲命令槽）解决；F3（批规划搬到宿主线程）后
+    //   长跑 240s 验证：held 0.1~7ms、present 1.5~3.1ms、out=in、vrr=active → 转默认开。
+    const uint32_t outs = g_bufOutputs.load(std::memory_order_acquire);
+    static const bool fqFloorOn = [] {
+        const char* e = std::getenv("MGPU_FQ_FLOOR");
+        return e == nullptr || e[0] != '0';   // ★ 默认开（F3 的配套；=0 关）
+    }();
+    if (mgpu::fg::flip_meter::active() == mgpu::fg::flip_meter::Lane::Software) {
+        // ★ 软件级（FSR3）：这个量只是"到达样本未攒够时的 T 兜底"，原样喂，不做 floor 语义。
+        mgpu::fg::flip_meter::set_source_period_ns(ns);
+    } else if (fqFloorOn && ns > 0 && outs >= 2u) {
+        int64_t floorNs = ns / static_cast<int64_t>(outs);
+        if (floorNs < 4000000) { floorNs = 4000000; }
+        if (floorNs > 20000000) { floorNs = 20000000; }
+        mgpu::fg::flip_meter::set_source_period_ns(floorNs);
+    }
+}
 void set_enabled(bool on) { if (g_installed.load()) g_enabled.store(on, std::memory_order_release); }
 void set_deadline_fix(bool on) { g_deadlineFix.store(on, std::memory_order_release); }
 void set_sched(bool on) { g_schedOn.store(on, std::memory_order_release); }
 void set_meter(bool on) { g_meterOn.store(on, std::memory_order_release); }
 void set_frame_meter(bool on) { g_frameMeterOn.store(on, std::memory_order_release); }
 void set_meter_accumulate(bool on) { g_meterAccumulate.store(on, std::memory_order_release); }
+
+// ---- 抖动缓冲时钟（buf 模式）----
+void set_buffer_clock(bool on, uint32_t buffers, bool buffered) {
+    if (buffers >= 2u) g_bufBuffers.store(buffers, std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> lock(g_bufMutex);
+        g_bufClock.Reset();
+        g_bufClock.SetFirstAtReadiness(!buffered);
+        g_bufClock.SetUnmetered(true);                              // 我们这条没有驱动级排程
+        g_bufClock.SetCapacity(g_bufBuffers.load(std::memory_order_acquire));
+        g_bufSeenEpoch = g_bufEpoch.load(std::memory_order_acquire);
+    }
+    g_bufOn.store(on, std::memory_order_release);
+}
+void set_buffer_batch(int64_t submit_ns, uint32_t outputs) {
+    g_bufSubmitNs.store(submit_ns > 0 ? submit_ns : 0, std::memory_order_release);
+    g_bufOutputs.store(outputs, std::memory_order_release);
+    LARGE_INTEGER now{}; QueryPerformanceCounter(&now);
+    const int64_t nowNs = NsFromQpc(now.QuadPart);
+    g_bufFeedNs.store(nowNs, std::memory_order_release);
+    g_bufEpoch.fetch_add(1, std::memory_order_acq_rel);
+    // ★ F2c：flip queue 的批锚点**用本 TU 的 QPC 时基**，不要用宿主传进来的 ns。
+    //   真机证据：`fq batch` 里 ready−submit = 1.85s —— 宿主的 `tnow*1e6` 与 meter 线程的
+    //   `NowNs()` 不在同一时基，混用会让时钟永远学到垃圾。
+    mgpu::fg::flip_meter::set_batch_submit(nowNs, g_bufOutputs.load(std::memory_order_acquire));
+}
+bool buffer_clock_live() { return g_bufOn.load(std::memory_order_acquire); }
+void buffer_clock_reset() {
+    std::lock_guard<std::mutex> lock(g_bufMutex);
+    g_bufClock.Reset();
+    g_bufSeenEpoch = g_bufEpoch.load(std::memory_order_acquire);
+}
+// 诊断：都在锁里取，避免和 Plan() 并发读同一对象。
+int64_t buffer_clock_interval_ns() {
+    std::lock_guard<std::mutex> lock(g_bufMutex);
+    return g_bufClock.Interval();
+}
+int64_t buffer_clock_target_ns() {
+    std::lock_guard<std::mutex> lock(g_bufMutex);
+    return g_bufClock.Target();
+}
+int32_t buffer_clock_correction_ppm() {
+    std::lock_guard<std::mutex> lock(g_bufMutex);
+    return g_bufClock.CorrectionPpm();
+}
+uint64_t buffer_clock_late_firsts() { return g_bufLateFirsts.load(std::memory_order_relaxed); }
+uint64_t buffer_clock_deep() { return g_bufDeep.load(std::memory_order_relaxed); }
+int64_t buffer_clock_last_wait_ns() { return g_bufLastWaitNs.load(std::memory_order_relaxed); }
+int64_t buffer_clock_wait_margin_ns() { return g_waiter.Margin(); }
+
+// ---- flip queue（GPU 侧闸门；MFG-Unlocker 方案）----
+void set_flip_queue(bool on, uint32_t buffers) {
+    if (buffers >= 2u) g_fqBuffers.store(buffers, std::memory_order_release);
+    g_fqOn.store(on, std::memory_order_release);
+}
+void set_flip_queue_owner(void* device, void* queue, void* swapchain) {
+    g_fqDevice.store(device, std::memory_order_release);
+    g_fqQueue.store(queue, std::memory_order_release);
+    g_fqSwapchain.store(swapchain, std::memory_order_release);
+}
+bool flip_queue_live() { return mgpu::fg::flip_meter::live(); }
+// ★ 供 host 做 lane 感知决策（0=off,1=fsr3,2=optiscaler,3=driver,4=legacy）。
+int flip_meter_lane() {
+    switch (mgpu::fg::flip_meter::active()) {
+        case mgpu::fg::flip_meter::Lane::Software:    return 1;
+        case mgpu::fg::flip_meter::Lane::OptiScaler:  return 2;
+        case mgpu::fg::flip_meter::Lane::Driver:      return 3;
+        case mgpu::fg::flip_meter::Lane::LegacyQueue: return 4;
+        default:                                     return 0;
+    }
+}
+void flip_queue_reset() { mgpu::fg::flip_meter::reset(); }
+void flip_meter_reanchor() { mgpu::fg::flip_meter::reanchor(); }
+void flip_meter_set_fixed_interval(int64_t ns) {
+    mgpu::fg::flip_meter::set_fixed_interval_ns(ns);
+}
+FlipQueueStats flip_queue_stats() {
+    const auto s = mgpu::fg::flip_meter::stats();
+    FlipQueueStats out{};
+    out.live = s.live;
+    out.outputs = s.outputs; out.batches = s.batches; out.refused = s.refused;
+    out.ready_timeouts = s.ready_timeouts; out.late_firsts = 0;
+    out.deep = 0; out.late_outputs = s.late_outputs; out.watchdog = s.watchdog;
+    out.pass_samples = s.samples;
+    out.interval_ns = s.interval_ns; out.target_ns = s.target_ns; out.latency_ns = s.latency_ns;
+    out.lead_ns = s.lead_ns; out.pass_p50_ns = s.pass_p50_ns;
+    out.margin_ns = s.margin_ns; out.last_wait_ns = s.last_wait_ns;
+    return out;
+}
+
+
 void set_frame_waitable(void* handle) { g_frameWaitable.store(handle, std::memory_order_release); }
 bool frame_meter_live() {
+    // flip queue 接管呈现时也必须跳过后端的 waitable 门控（否则两套门控叠加）。
+    if (g_fqOn.load(std::memory_order_acquire) && mgpu::fg::flip_meter::live()) return true;
     return g_frameMeterOn.load(std::memory_order_acquire) &&
            g_frameWaitable.load(std::memory_order_acquire) != nullptr;
 }

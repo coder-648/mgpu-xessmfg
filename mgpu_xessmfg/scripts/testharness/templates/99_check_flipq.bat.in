@@ -1,0 +1,53 @@
+@echo off
+setlocal EnableExtensions
+rem ===========================================================================
+rem  99_check_flipq.bat -- read-only summary for a flip-queue run (96c).
+rem    Run 03e_run_game_auto.bat (game in scene, DLSS FG ON), then
+rem    96c_vrr_host_flipq.bat (host), stop it, then double-click THIS.
+rem   Pure ASCII only (cmd safety).
+rem ===========================================================================
+set "TEST=%~dp0"
+set "LOGS=%TEST%logs"
+set "L=%LOGS%\vrr_host_flipq.log"
+echo ============================================================
+echo  FLIP QUEUE SUMMARY
+echo  log: %L%
+echo ============================================================
+if not exist "%L%" (
+  echo [FAIL] log missing - run 96c_vrr_host_flipq.bat first
+  pause
+  exit /b 1
+)
+echo.
+echo ---- chain route / native buffers (M1: expect route=desc bufs=8 capacity=7) ----
+findstr /C:"chain route=" /C:"chain desc bufs=" /C:"chain desc (XeFG builds it)" /C:"chain bufs: requested=" /C:"DEVICE_REMOVED" /C:"0x887A0005" "%L%"
+if errorlevel 1 echo (no chain line - build older than route A / M1?)
+echo.
+echo ---- upstream sdk_pacing (route A / M2; expect Install ok, Register ok, enabled=true) ----
+findstr /C:"[mfg] Install" /C:"[mfg] Register" /C:"[mfg] flip_queue_config" /C:"[mfg] flip_queue_latency" /C:"upstream pacing" /C:"latency pacing" /C:"pacing diag" "%L%"
+if errorlevel 1 echo (no [mfg] line - built without MGPU_MFG_PACING, or self fallback is active)
+echo.
+echo ---- last upstream flip_queue windows ----
+powershell -NoProfile -Command "$p='%L%'; $l=Select-String -LiteralPath $p -Pattern '\[mfg\] flip_queue' | ForEach-Object {$_.Line}; if($l.Count -eq 0){'none'} else {$l | Select-Object -Last 4}"
+echo.
+echo ---- install / frame-latency switches (self fallback: expect live, base=.. capacity=..) ----
+findstr /C:"flip queue live" /C:"flip queue install failed" /C:"flip queue latency" /C:"swapchain QI failed" /C:"differs from host queue" "%L%"
+if errorlevel 1 echo (no install/latency line - the gate never started)
+echo.
+echo ---- last flip-queue windows ----
+powershell -NoProfile -Command "$p='%L%'; $l=Select-String -LiteralPath $p -Pattern '\[host\] flip queue:' | ForEach-Object {$_.Line}; if($l.Count -eq 0){'none'} else {$l | Select-Object -Last 6}"
+echo.
+echo ---- verdict (last window) ----
+powershell -NoProfile -Command "$p='%L%'; $l=Select-String -LiteralPath $p -Pattern '\[host\] flip queue:' | ForEach-Object {$_.Line}; if($l.Count -eq 0){ Write-Host 'NO flip-queue windows: the gate never ran'; exit } $t=$l[-1]; function N($k){ if($t -match ($k+'=(\d+)')){[int]$Matches[1]}else{0} }; $live=($t -match 'live=1'); $out=N 'out'; $bat=N 'batch'; $ref=N 'refuse'; $wd=N 'wd'; $rt=N 'ready_to'; $iv='?'; if($t -match 'interval=([0-9.]+)ms'){$iv=$Matches[1]}; Write-Host ('out=' + $out + ' batches=' + $bat + ' refuse=' + $ref + ' wd=' + $wd + ' ready_to=' + $rt + ' interval=' + $iv + 'ms'); if($live -and $out -gt 0 -and $wd -eq 0 -and $rt -eq 0){ Write-Host 'PASS: gate live, no watchdog, no ready timeouts' } elseif(-not $live){ Write-Host 'CHECK: live=0 -> install failed (see [fg] lines above)' } elseif($ref -gt 0){ Write-Host 'CHECK: refuse>0 -> native chain too small (raise MGPU_HOST_BUFFERS)' } else { Write-Host 'CHECK: ready_to>0 -> the copy missed its slot (production side)' }"
+echo.
+echo ---- dup/gap trend (P29 windows, last 6) ----
+powershell -NoProfile -Command "$p='%L%'; Select-String -LiteralPath $p -Pattern 'dup=' | ForEach-Object {$_.Line} | Select-Object -Last 6"
+echo.
+echo ---- rate windows (last 6) ----
+powershell -NoProfile -Command "$p='%L%'; Select-String -LiteralPath $p -Pattern 'out_decl=' | ForEach-Object {$_.Line} | Select-Object -Last 6"
+echo ============================================================
+echo  A/B: same scene, same save -> 96 (inst+Follow) / 96b (buf clock) / 96c (flip queue)
+echo  compare: dup/gap, out_meas vs out_decl, and the flip-queue interval line.
+echo ============================================================
+pause
+exit /b 0

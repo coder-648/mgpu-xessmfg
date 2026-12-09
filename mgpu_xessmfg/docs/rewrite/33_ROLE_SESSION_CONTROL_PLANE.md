@@ -406,8 +406,42 @@ tests/test_session.cpp                ← 离线校验（58 断言，已绿）
   - `AntiLag 2`（`IAmdExtAntiLagApi`）：**可 init 成功**，但与我们"按批 present"的 app meter **叠加冲突**（gap 变差、flip 冲 >120）；要真用它需"呈现重做（关 app meter + per-output-frame 帧类型 + 去 waitable 门）"，现架构难干净接。
   - 二者都需"逐输出帧交驱动"，与当前**按批 present（k 帧由 XeFG 内部出）**的架构不契合。
 - **结论**：现实最优 = **app 侧 inst+follow**（gap 最低那档、内容/时间对得上、无不脱同步）。驱动级落 vblank 若要再进一步，是"呈现重做"级工程（presenter thread / per-frame 控制），留待后续。
-- **长跑入口**：`03e → 96 → 98`（96 = auto k + inst + Follow）。
-- Windows `ctest` 47/47；Linux 纯核单测（k_planner meter_out_hz/meter_period、flip_meter 若启用）均通过。
+- **2026-12-08 补充（第三方案，已分析，未落地）**：MFG-Unlocker V1.7.1 的 **flip queue** 就是"呈现重做"的现成形态，且 **RX 6000/6750 GRE 走的就是它**（不需要任何驱动扩展）：把等待从"present thunk 里 CPU 睡到 QPC 槽"改成"在 SDK 的 presentation queue 上塞 `Signal(ready)+Wait(gate)` + 独立 TIME_CRITICAL meter 线程开闸"，flip 时刻由 GPU 队列顺序决定；节奏用**媒体抖动缓冲时钟**（率 EMA/8、相位 ±4%、目标=生产延迟 p90+2ms、0.5 批底缓冲）+ 反自锁证据。与其 DLL（3.0.2，`ec5e0c65…`，22957432 B）**同一份** ⇒ RVA/偏移直接可用（含我们没用的批首 caller `0x220db2`，队列偏移 `ctx+8→+8→+0x28`）。完整分析 + A/B/C 三条落地路线见 [`docs/findings/FLIP_QUEUE_MFG_UNLOCKER.md`](../../../docs/findings/FLIP_QUEUE_MFG_UNLOCKER.md)。
+- **2026-12-08 落地（主线：flip queue）**：MFG-Unlocker 的呈现方案已完整移植 ——
+  `src/fg/flip_queue_win.cpp`（`Signal(ready)+Wait(gate)` 排在 XeFG 的 presentation queue 上 +
+  TIME_CRITICAL meter 线程开闸 + `GatePassLead`/`WaitMargin` + 400 ms 看门狗）、
+  `include/mgpu/fg/flip_queue.h`、纯核批次判定 `include/mgpu/runtime/flip_batch.h`；
+  `Detour` 顶部按 `MGPU_FLIP_QUEUE=1` 走闸门（安装失败自动回退 meter），
+  host 强制 takeover、`MGPU_HOST_BUFFERS` 上限到 8、每窗打印 `[host] flip queue: …`，
+  模板 `96c_vrr_host_flipq.bat.in`。**app 侧 meter 保留为对照**：`96`（inst+Follow）、
+  `96b`（buf 时钟）、`96c`（flip queue）一行 env 切换。
+  另：纯核 `flip_buffer_clock.h` + `flip_batch.h` 共 13 组 / **117 断言**；Linux `ctest` **49/49**；
+  `xefg_pacing_win.cpp` 与 `flip_queue_win.cpp` 都用最小 Windows/D3D12 桩做过
+  `-Wall -Wextra -fsyntax-only`（零 error/warning）。
+- **2026-12-08 真机首跑（flip queue 已通）**：真机暴露并修掉四件事 ——
+  ① 链 buffer **>4 会 device removed（0x887A0005）**，96c 固定 `MGPU_HOST_BUFFERS=4`
+  （capacity=3，正好装下 4X 整批）；② 我们 hook 的是 present **thunk**，Detour 首参是
+  **presenter**，队列改取 `presenter+0x10`；③ thunk 只有一个调用点（0x220A57），批身份改成
+  站点无关（`arg7 bit0` + `burst[8]` + `(arg6-frames)/8`）；④ 批首那张拿不到 burst，
+  用上一批的 `generated` 开批。实测：`out/batch≈3`、`refuse=0 wd=0 ready_to=0`、
+  `pass=26µs`、`margin≈525µs`、`present p50=2.27ms`、`vrr=active`。
+  菜单场景提交间隔抖（14–41ms）导致 `late` 增长属预期，正式判读要在游戏场景内。
+- **2026-12-08 跟进上游 V1.7.3（`idlelatency.1`）**：链的
+  maximum frame latency 不再在队列启动时抬到 `buffers-1`，而是"有批在出才抬、连续 16 个
+  非批 Present 后降回链自己的值"。我们照此实现（`flip_queue::install` 读 base 不抬、
+  `before_present` 批首/被拒批抬到 capacity、新增 `note_present()` 闲时降），
+  backend 的 `SetMaximumFrameLatency` 恢复为 1。时钟常量/RVA/闸门机制**均未变**，
+  移植仍逐值一致。
+- **长跑入口**：`03e → 96c → 99`（96c = flip queue；96 = inst+Follow 对照，96b = buf 时钟对照）。
+- **2026-12-08 路线决策（最终版，路线 A）**：**保留我们的宿主与双卡全部成果**（三态 1X→MEASURE→RUN、
+  WGC+xm 传输、cap/VRR、颜色/HDR），只把**呈现层改成与 MFG-Unlocker 同构**：
+  ① desc 建链 + 8 buffers；② MinHook **native Present(0x21F730) + native Pace(0x21EE30)**；
+  ③ owner = `CreateContext` 的 handle；④ 上游 `sdk_pacing.cpp` **原样编入**（我们只补 9 个 shim 符号）。
+  自研 flip queue / meter 降级为回退（`MGPU_XEFG_PACING=self`），单测保留。
+  完整规划（M0–M5 / 验收 / 风险 / 追上游流程）见
+  [`docs/design/ROUTE_A_MFG_NATIVE_COMPAT_PLAN.md`](../../../docs/design/ROUTE_A_MFG_NATIVE_COMPAT_PLAN.md)；
+  外部托管 OptiScaler（路线 B）仅作备选。
+- Windows `ctest` 49/49；Linux 纯核单测（flip_buffer_clock 88 断言 + flip_batch 35 断言）通过。
 
 
 

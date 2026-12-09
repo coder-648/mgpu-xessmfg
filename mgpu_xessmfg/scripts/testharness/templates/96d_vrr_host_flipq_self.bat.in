@@ -1,0 +1,93 @@
+@echo off
+rem ===========================================================================
+rem  96d_vrr_host_flipq_self.bat -- A/B control for 96c.
+rem   SAME env as 96c, with exactly ONE difference:
+rem        set "MGPU_XEFG_PACING=self"
+rem   -> the self-written flip queue (thunk patch + flip_queue_win.cpp) is used
+rem      instead of upstream sdk_pacing. This is the route-A fallback path, and
+rem      it is what 96c used to be before M2.
+rem   Judge: [fg] flip queue live / [host] flip queue: ... refuse=0 wd=0
+rem          (96c's upstream path prints [mfg] flip_queue instead)
+rem   first: 03e/03d/03_run_game to start the game (in scene, DLSS FG on).
+rem ===========================================================================
+setlocal EnableExtensions
+set "TEST=%~dp0"
+set "BIN=%TEST%bin"
+set "LOGS=%TEST%logs"
+set "LOG=%LOGS%\vrr_host_flipq_self.log"
+if not exist "%LOGS%" mkdir "%LOGS%"
+echo === 96d flip queue (self fallback) start %DATE% %TIME% === > "%LOG%"
+if not exist "%BIN%\mgpu_vrr_host.exe" goto no_exe
+taskkill /F /IM mgpu_vrr_host.exe >nul 2>&1
+timeout /t 1 /nobreak >nul
+
+set "MGPU_HOST_SOURCE=game"
+set "MGPU_GAME_EXE=Cyberpunk2077.exe"
+set "MGPU_HOST_SECS=86400"
+set "MGPU_HOST_FG=1"
+rem do NOT set MGPU_HOST_FG_K -> auto three-state (1X -> MEASURE -> RUN)
+set "MGPU_HOST_FG_MV=1"
+set "MGPU_HOST_FAKE_MV=0"
+set "MGPU_HOST_FG_LOG=1"
+rem same chain config as 96c (route A / M1: desc + 8 buffers)
+set "MGPU_HOST_CHAIN=desc"
+set "MGPU_HOST_BUFFERS=8"
+set "MGPU_HOST_TEARING_FLAG=0"
+set "MGPU_HOST_WAITABLE=1"
+set "MGPU_VRR_PRESENT=3"
+set "MGPU_HOST_CLICK_THROUGH=0"
+set "MGPU_HOST_INPUT_FORWARD=0"
+rem ==== β-now（路线 A / §2.7）：上游**完全不介入**，我们当手 ====
+rem   MGPU_XEFG_PACING=self -> pacing_want_upstream=false
+rem   => 不 Install / 不 Register（上游 hook 一个都不装，避免与我们的 thunk 补丁双门控）
+rem   => 上屏节奏由自研 flip_queue_win.cpp + flip_buffer_clock 执行（I1/I2 那条线）
+rem   链深仍然按 S1 抬：MGPU_NATIVE_BUFFERS 自适应 clamp(2k+4,8,16)
+rem     （自研 gate 也受 native 缓冲数限制：3 buffers 时 k>=3 会被 small_chain 拒）
+rem   ★ 2026-12-08 真机实测：- 不抬链(0/3 buf)：present 2.1~2.7ms、33.8~38 批/秒、flip 115Hz、vrr=active ← 最好
+rem                            - 抬到 8：present 9~13ms、20~24 批/秒、vrr=novrr（gate 深度=反压）
+rem                            - 抬到 12：0xC0000005 崩
+rem   所以 β 显式**关掉** scope：
+set "MGPU_NATIVE_BUFFERS=0"
+rem   看：[host] loop: period=.. present=.. other=..  <- present 应回到 2~3ms
+rem       [fg] flip queue: chain latency base=1 capacity=<buffers-1>
+rem       [fg] flip queue live (buffers=..) / refuse=0 wd=0
+rem   ★ 2026-12-08 起 F1/F3 默认开（无需设置；=0 才关）：
+rem     - MGPU_FQ_FLOOR       给时钟一个"每输出间隔下限"，闸门才会真的 hold
+rem     - MGPU_FQ_PLAN_ON_HOST 批规划放宿主线程（同时基），meter 只执行
+rem     长跑 240s 实测：interval 9~12ms、held 0.1~7ms、present 1.5~3.1ms、
+rem       out_decl==out_meas、flip 104~120Hz、rpp 1.02~1.14、vrr=active ~85%、
+rem       refuse=0 ready_to=0 deep=0、0 崩溃。启动行会打印 PLAN-ON-HOST=1。
+rem   ★ 2026-12-08 起 flip meter 分模块（软件级 FSR3 / 驱动级 unlocker）：
+rem     set "MGPU_FLIP_METER=auto"  -> 有驱动级就用，没有自动回退纯软件(FSR3)
+rem     set "MGPU_FLIP_METER=sw"    -> 强制纯软件（RX 6750 GRE 用这个）
+rem     set "MGPU_FLIP_METER=drv"   -> 强制驱动级前端；off -> 都不装
+rem     不给则保持历史行为（= 本文件下面的 MGPU_FLIP_QUEUE=1 那条路）。
+set "MGPU_XEFG_PACING=self"
+rem   MGPU_FLIP_QUEUE=1 still means "flip queue on" on the self path
+rem   ([host] flip queue: requested on self path ...).
+set "MGPU_FLIP_QUEUE=1"
+set "MGPU_FRAME_METER=1"
+set "MGPU_HOST_JSONL=%LOGS%\vrr_host_flipq_self.jsonl"
+
+echo ============================================================
+echo  flip queue: SELF fallback (route A / M5 control)  (%MGPU_HOST_SECS%s)
+echo  watch: [host] flip queue: live=1 ... refuse=0 wd=0 ready_to=0
+echo         [host] P29: pacing live mode=2 takeover=1
+echo         (compare against 96c: [mfg] flip_queue ... upstream)
+echo ============================================================
+pushd "%BIN%"
+"%BIN%\mgpu_vrr_host.exe" >> "%LOG%" 2>&1
+set "RC=%errorlevel%"
+popd
+(echo exit=%RC%) >> "%LOG%"
+
+echo. & echo ---- log ---- & type "%LOG%"
+echo. & echo [saved] %LOG%
+pause
+exit /b 0
+
+:no_exe
+echo [FAIL] %BIN%\mgpu_vrr_host.exe missing - run 01_build.bat>>"%LOG%"
+type "%LOG%"
+pause
+exit /b 1

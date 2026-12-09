@@ -26,6 +26,9 @@ set "MGPU_HOST_FG_MV=1"
 set "MGPU_HOST_FAKE_MV=0"
 set "MGPU_HOST_FG_LOG=1"
 set "MGPU_HOST_BUFFERS=3"
+rem  route A / M1: chain route defaults to desc (XeFG builds the chain from our desc).
+rem  Size is pinned at 3 here on purpose -> this script changes ONE thing vs pre-M1 logs
+rem  (the route). To replay the old path: set "MGPU_HOST_CHAIN=handover"
 set "MGPU_HOST_TEARING_FLAG=0"
 set "MGPU_HOST_WAITABLE=1"
 set "MGPU_VRR_PRESENT=3"

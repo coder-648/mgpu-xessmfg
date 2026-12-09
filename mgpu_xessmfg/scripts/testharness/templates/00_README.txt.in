@@ -230,3 +230,24 @@ mgpu_xessmfg - Track B 真机测试（CP2077）
                   若 vrr=novrr/卡 120 → 欠供变重复帧/轻顿（面板无法降频）。
     可选：03c 也可传参 03c_run_game_rate98.bat 0.95 自定比例。
 
+  六·D  flip queue：MFG-Unlocker V1.7.3 的呈现方案（2026-12-08，当前主线）
+    背景：app 侧 meter（把每张输出钉到 QPC 网格 / 时钟给的 release）本质是"CPU 睡到点"，
+          游戏/生产的抖动会原样上屏。flip queue 把等待搬到 **GPU 队列**：每张输出帧在
+          native Present 之前往 XeFG 的 presentation queue 上排 Signal(ready)+Wait(gate)，
+          一个 TIME_CRITICAL meter 线程按抖动缓冲时钟（率/相位 ±4%/目标缓冲 + 反自锁）开闸。
+          flip 时刻 = later(拷贝就绪, 槽位)，由 GPU 队列顺序保证；present 线程不再为显示时序睡。
+          链的 maximum frame latency 只在真有批在出时抬、连续 16 个非批 Present 后降回
+          （上游 V1.7.3 idlelatency.1）——菜单/加载不会因为插件而变迟钝。
+    脚本：96c_vrr_host_flipq.bat   （MGPU_FLIP_QUEUE=1 + MGPU_HOST_BUFFERS=8 + **上游 sdk_pacing**）
+          96d_vrr_host_flipq_self.bat（同一套 env，只把 MGPU_XEFG_PACING=self 打开 = 自研回退对照）
+          99_check_flipq.bat       （只读判定：PASS/CHECK + dup/gap 走势）
+          99_flipq_runbook.txt     （**完整步骤与判读，先看这个**）
+       链路线（M1，2026-12-08）：默认 MGPU_HOST_CHAIN=desc —— 交换链由 XeFG 按我们的
+         DXGI_SWAP_CHAIN_DESC1 自建（pApplicationSwapChain=NULL），8 buffers 才建得起来；
+         老路径 handover（自建链+移交）实测 >4 buffers 会 DEVICE_REMOVED(0x887A0005)，
+         仍保留作回退（MGPU_HOST_CHAIN=handover + MGPU_HOST_BUFFERS<=4）。
+         日志对照：[host] chain route=desc bufs=8 -> [host] chain desc bufs=8 (capacity=7)
+    对照：96（inst+Follow，上一轮结论） / 96b（app 侧抖动缓冲时钟）
+    判读：refuse / wd / ready_to 必须为 0；interval 的变化率越小越"匀速"；out_meas 要贴 out_decl。
+
+

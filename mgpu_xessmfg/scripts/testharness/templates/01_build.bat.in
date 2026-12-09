@@ -38,11 +38,11 @@ if defined CMAKE_ONE_CFG (
 if errorlevel 1 (
   echo [FAIL] build
   echo.
-  echo   if the only error is in src\src\runtime\vrr_host_win.cpp (P0 VRR host),
+  echo   if the only error is in src\src\runtime\vrr_host_win.cpp  [P0 VRR host],
   echo   you can rebuild everything else without it:
   echo     cmake -S "%SRC%" -B "%BUILD%" -DMGPU_BUILD_VRR_HOST=OFF
   echo     cmake --build "%BUILD%" --config Release --parallel
-  echo   (then 81_vrr_host.bat / 82_vrr_host_ab.bat are unavailable, v3 is fine)
+  echo   then 81_vrr_host.bat / 82_vrr_host_ab.bat are unavailable, v3 is fine.
   echo.
   type "%LOG%" & pause & exit /b 1
 )
@@ -59,12 +59,18 @@ if errorlevel 1 (echo [FAIL] ctest & type "%LOG%" & pause & exit /b 1)
 echo.
 echo === [4/4] collect artifacts ===
 if not exist "%BIN%" mkdir "%BIN%"
-for /r "%BUILD%" %%f in (fakerFG.dll xess_mfg_producer.dll mgpu_consumer.exe mgpu_consumer_v3.exe mgpu_vrr_probe.exe mgpu_vrr_host.exe mgpu_cli.exe mgpu_probe.exe) do (
-  copy /y "%%f" "%BIN%\" >nul
+rem NOTE: copy ONLY from Release config dirs. A recursive "for /r %BUILD%" also
+rem finds a stale build\RelWithDebInfo\<same name>.exe, which wins the loop and
+rem silently deploys an OLD binary.
+for %%f in (fakerFG.dll xess_mfg_producer.dll mgpu_consumer.exe mgpu_consumer_v3.exe mgpu_vrr_probe.exe mgpu_vrr_host.exe mgpu_mfg_pacing_check.exe) do (
+  if exist "%BUILD%\Release\%%f" copy /y "%BUILD%\Release\%%f" "%BIN%\" >nul
+)
+for %%f in (mgpu_cli.exe mgpu_probe.exe) do (
+  if exist "%BUILD%\tools\Release\%%f" copy /y "%BUILD%\tools\Release\%%f" "%BIN%\" >nul
 )
 if not exist "%BIN%\shaders" mkdir "%BIN%\shaders"
-if exist "%BUILD%\shaders" (
-  for /r "%BUILD%\shaders" %%f in (*.cso) do copy /y "%%f" "%BIN%\shaders\" >nul
+if exist "%BUILD%\shaders\*.cso" (
+  for %%f in ("%BUILD%\shaders\*.cso") do copy /y "%%~ff" "%BIN%\shaders\" >nul
 )
 copy /y "%SRC%\third_party\xess\bin\libxess_fg.dll" "%BIN%\" >nul 2>&1
 copy /y "%SRC%\third_party\xess\bin\libxell.dll"    "%BIN%\" >nul 2>&1
@@ -73,6 +79,22 @@ copy /y "%SRC%\third_party\xess\bin\libxess.dll"    "%BIN%\" >nul 2>&1
 echo.
 echo [artifacts] %BIN%
 dir /b "%BIN%"
+echo.
+rem ---- route A / M0: did the upstream pacing layer get compiled in? ----
+findstr /C:"mfg_pacing (route A) <-" "%LOG%" >nul 2>&1 && (
+  echo [route A] upstream sdk_pacing compiled in ^(MGPU_HAVE_MFG_PACING=1^)
+) || (
+  echo [route A] WARN: MFG-Unlocker tree not found - upstream pacing layer NOT built.
+  echo           96c will fall back to the self flip queue. Put the upstream tree at
+  echo           %TEST%third_party\MFG-Unlocker-main\source  ^(or -DMGPU_MFG_NATIVE_ROOT=...^)
+)
+rem ---- route A / M0 acceptance: every upstream symbol must resolve ----
+if exist "%BIN%\mgpu_mfg_pacing_check.exe" (
+  echo.
+  echo === [route A / M0] upstream pacing link check ===
+  "%BIN%\mgpu_mfg_pacing_check.exe"
+  if errorlevel 1 echo [WARN] mfg_pacing link check FAILED - the upstream layer is not linkable
+)
 echo.
 if not exist "%BIN%\mgpu_consumer.exe"     (echo [FAIL] mgpu_consumer.exe missing & pause & exit /b 1)
 if not exist "%BIN%\mgpu_consumer_v3.exe"  (echo [WARN] mgpu_consumer_v3.exe missing - v3 target not built)

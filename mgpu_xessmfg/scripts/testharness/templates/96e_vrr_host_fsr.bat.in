@@ -1,0 +1,77 @@
+@echo off
+setlocal EnableExtensions
+rem ===========================================================================
+rem  96e: FSR lane + k-gear regulator (docs/rewrite/34_FSR_LANE_REGULATOR.md)
+rem  - flip meter = software (AMD FSR3 cadence), owned by us (PACING=self)
+rem  - k is chosen by k_gear_sw: H fixed, cap = H/k, T fixed = 1/H while pinned
+rem  - buffers MUST be 8 on the desc route: the GPU gate holds k frames and a
+rem    shallow chain turns that into back-pressure on the game (30x3 ratchet).
+rem ===========================================================================
+set "TEST=%~dp0"
+set "BIN=%TEST%bin"
+set "LOGS=%TEST%logs"
+set "LOG=%LOGS%\vrr_host_fsr.log"
+if not exist "%LOGS%" mkdir "%LOGS%"
+if not exist "%BIN%\mgpu_vrr_host.exe" goto no_exe
+taskkill /F /IM mgpu_vrr_host.exe >nul 2>&1
+timeout /t 1 /nobreak >nul
+set "MGPU_HOST_SOURCE=game"
+set "MGPU_GAME_EXE=Cyberpunk2077.exe"
+set "MGPU_HOST_SECS=86400"
+set "MGPU_HOST_FG=1"
+set "MGPU_HOST_FG_MV=1"
+set "MGPU_HOST_FAKE_MV=0"
+set "MGPU_HOST_FG_LOG=1"
+set "MGPU_HOST_CHAIN=desc"
+rem  FSR lane regulator runs in the FIXED-K branch: that branch is the only one
+rem  with MV/Depth acquire + present. The gear owns k inside [2, MGPU_FSR_KMAX].
+set "MGPU_HOST_FG_K=4"
+rem  Chain 12 buffers + maxlat 11: the fence gate holds a whole batch (k=4) and a
+rem  second batch must still fit. Deeper (16/15) is WORSE: the gate then drifts
+rem  further before back-pressure re-syncs (measured present p99 43ms, 18 grid slips).
+set "MGPU_HOST_BUFFERS=12"
+set "MGPU_FG_MAXLAT=11"
+set "MGPU_HOST_TEARING_FLAG=0"
+set "MGPU_HOST_WAITABLE=1"
+set "MGPU_VRR_PRESENT=3"
+set "MGPU_HOST_CLICK_THROUGH=0"
+set "MGPU_HOST_INPUT_FORWARD=0"
+set "MGPU_FLIP_QUEUE=1"
+set "MGPU_XEFG_PACING=self"
+set "MGPU_FLIP_METER=sw"
+set "MGPU_FRAME_METER=1"
+rem  varianceFactor=0: with adaptive T (out < hz) we want T = mean/k exactly,
+rem  not "mean/k - 0.1*stddev" (that over-speeds and re-triggers overwrite).
+set "MGPU_SW_VARIANCE=0"
+rem  CPU-paced gate (default on): the presenter sleeps to the absolute grid slot and
+rem  submits at once. The GPU-fence gate starved whenever Present blocked on a full
+rem  chain -> grid slipped ~1/s. MGPU_SW_CPU_PACE=0 reverts to the fence gate.
+rem  MGPU_MARKER_READ=0: the 4x4 colour-marker readback did Map(READ) right after a
+rem  4K copy = full CPU sync, measured 5-10ms per frame. Off by default; =1/=N to sample.
+set "MGPU_SW_CPU_PACE=1"
+set "MGPU_MARKER_READ=0"
+set "MGPU_FSR_REGULATE=1"
+rem  Setpoint A: pin the output (out == hz). A floor of 100 means k is chosen so
+rem  cap = hz/k always binds, so T stays exactly 1/hz and the grid never moves.
+rem  (Left at 85 the output swings 102..116 and T must follow it - that is the flicker.)
+rem  Lock the gear at k=4 (KMIN=KMAX): with floor=116 the gear could sit at k=3
+rem  (needs in=38.7, exactly this scene's edge) and a sag then drops out to 86-105Hz.
+rem  Measured: 9 k=3 windows had p50 105.7 and 4 of them <105; k=4 windows p50 116.0.
+set "MGPU_FSR_KMIN=4"
+set "MGPU_FSR_FLOOR_PCT=100"
+rem  H is the output target; default = C*(1-C/3600) = 116 at 120Hz.
+rem  set MGPU_MAX_OUT_HZ=116 to pin it explicitly.
+rem  MGPU_FSR_KMAX=4      library capacity (k = interp+1)
+rem  MGPU_FSR_DWELL_MS=5000 / MGPU_FSR_SETTLE_MS=1200
+set "MGPU_HOST_JSONL=%LOGS%\vrr_host_fsr.jsonl"
+pushd "%BIN%"
+"%BIN%\mgpu_vrr_host.exe" >> "%LOG%" 2>&1
+set "RC=%errorlevel%"
+popd
+(echo exit=%RC%) >> "%LOG%"
+pause
+exit /b 0
+:no_exe
+type "%LOG%"
+pause
+exit /b 1

@@ -1,4 +1,4 @@
-build/
+build*/
 build-win/
 build-cl/
 *.o

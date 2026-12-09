@@ -20,6 +20,8 @@ class MvDepthUpscale {
 public:
     bool init(ID3D12Device* d12, uint32_t dst_w, uint32_t dst_h) {
         d12_ = d12; dw_ = dst_w; dh_ = dst_h;
+        std::printf("[upscale] init %ux%u dev=%p\n", dw_, dh_, static_cast<void*>(d12));
+        std::fflush(stdout);
         D3D12_DESCRIPTOR_RANGE srv[2]{};
         srv[0].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV; srv[0].NumDescriptors = 1;
         srv[0].BaseShaderRegister = 0;
@@ -46,10 +48,20 @@ public:
         rsd.NumParameters = 3; rsd.pParameters = p;
         Microsoft::WRL::ComPtr<ID3DBlob> sig, err;
         if (FAILED(D3D12SerializeRootSignature(&rsd, D3D_ROOT_SIGNATURE_VERSION_1, &sig, &err))) {
+            std::printf("[upscale] root sig serialize failed\n");
+            std::fflush(stdout);
             return false;
         }
-        if (FAILED(d12->CreateRootSignature(0, sig->GetBufferPointer(), sig->GetBufferSize(),
-                                            IID_PPV_ARGS(&rs_)))) return false;
+        {
+            const HRESULT hr = d12->CreateRootSignature(0, sig->GetBufferPointer(), sig->GetBufferSize(),
+                                                        IID_PPV_ARGS(&rs_));
+            if (FAILED(hr)) {
+                std::printf("[upscale] CreateRootSignature failed hr=0x%08lX\n",
+                            static_cast<unsigned long>(hr));
+                std::fflush(stdout);
+                return false;
+            }
+        }
         void* raw = nullptr; const char* how = nullptr;
         if (!pso_from_cso_or_dev(d12, rs_.Get(), "mv_depth_upscale",
                                  "shaders/mv_depth_upscale.hlsl", "main", &raw, &how)) {
@@ -62,7 +74,15 @@ public:
         D3D12_DESCRIPTOR_HEAP_DESC hd{};
         hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV; hd.NumDescriptors = 4;
         hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
-        if (FAILED(d12->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&heap_)))) return false;
+        {
+            const HRESULT hr = d12->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&heap_));
+            if (FAILED(hr)) {
+                std::printf("[upscale] CreateDescriptorHeap failed hr=0x%08lX\n",
+                            static_cast<unsigned long>(hr));
+                std::fflush(stdout);
+                return false;
+            }
+        }
         std::printf("[upscale] %ux%u MV/Depth upscale ready (pso=%s)\n", dw_, dh_,
                     (how != nullptr) ? how : "?");
         std::fflush(stdout);

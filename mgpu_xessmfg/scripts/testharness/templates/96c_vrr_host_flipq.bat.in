@@ -1,0 +1,96 @@
+@echo off
+rem ===========================================================================
+rem  96c_vrr_host_flipq.bat -- MFG-Unlocker's **flip queue**, ported.
+rem    per output frame: queue->Signal(ready)+Wait(gate) on XeFG's presentation
+rem    queue, then native Present; a TIME_CRITICAL meter thread opens the gate at
+rem    the slot the jitter-buffer clock asks for. The presenting thread never
+rem    sleeps for display timing: flips are ordered by the GPU queue.
+rem    needs the whole batch to fit in the native chain -> desc route + 8 buffers
+rem    watch: [fg] flip queue live / [host] flip queue: ... refuse=0 wd=0
+rem    first: 03e/03d/03_run_game to start the game (in scene, DLSS FG on).
+rem ===========================================================================
+setlocal EnableExtensions
+set "TEST=%~dp0"
+set "BIN=%TEST%bin"
+set "LOGS=%TEST%logs"
+set "LOG=%LOGS%\vrr_host_flipq.log"
+if not exist "%LOGS%" mkdir "%LOGS%"
+echo === 96c flip queue start %DATE% %TIME% === > "%LOG%"
+if not exist "%BIN%\mgpu_vrr_host.exe" goto no_exe
+taskkill /F /IM mgpu_vrr_host.exe >nul 2>&1
+timeout /t 1 /nobreak >nul
+
+set "MGPU_HOST_SOURCE=game"
+set "MGPU_GAME_EXE=Cyberpunk2077.exe"
+set "MGPU_HOST_SECS=86400"
+set "MGPU_HOST_FG=1"
+rem do NOT set MGPU_HOST_FG_K -> auto three-state (1X -> MEASURE -> RUN)
+set "MGPU_HOST_FG_MV=1"
+set "MGPU_HOST_FAKE_MV=0"
+set "MGPU_HOST_FG_LOG=1"
+rem ==== flip queue: a whole batch must fit into the native chain ====
+rem   M1（路线 A）：走 desc 路线 —— 链由 XeFG 按我们的 desc 自建（pApplicationSwapChain=NULL），
+rem   因此 8 buffers 才建得起来；handover 路线下自建链 >4 buffers 直接 DEVICE_REMOVED
+rem   (0x887A0005)。capacity = bufs-1 = 7，5X/6X 整批都装得下。
+rem   A/B 回退：set "MGPU_HOST_CHAIN=handover" + MGPU_HOST_BUFFERS=4（今天的老路径）。
+set "MGPU_HOST_CHAIN=desc"
+set "MGPU_HOST_BUFFERS=8"
+set "MGPU_HOST_TEARING_FLAG=0"
+set "MGPU_HOST_WAITABLE=1"
+set "MGPU_VRR_PRESENT=3"
+set "MGPU_HOST_CLICK_THROUGH=0"
+set "MGPU_HOST_INPUT_FORWARD=0"
+rem ==== M2 (route A): MGPU_FLIP_QUEUE=1 now means **upstream sdk_pacing** ====
+rem   upstream: Install(native Present 0x21F730 + native Pace 0x21EE30) + Register(our
+rem   CreateContext handle) + SetFlipQueue(true) -> [mfg] flip_queue_config enabled=true.
+rem   self fallback (old thunk patch, = pre-M2 behaviour):
+rem     set "MGPU_XEFG_PACING=self"
+rem     (also used automatically if upstream install/register fails)
+rem   diagnostics (per-output trace + CSV, M4):  set "MGPU_PACING_DIAG=1"
+rem   low-latency pacing (M3, latency_pacing.h): default auto (0). Options:
+rem     set "MGPU_LATENCY_PACING=0"   0=auto (default) / 1=force on / 2=off
+rem   the host gives upstream its sleep point after the producer-fence wait
+rem   (SleepBeforeInput(false)) and brackets the real frame's Present
+rem   (BeginGamePresent/EndGamePresent). Watch: [host] latency pacing: ... take=.. slept=..ms
+set "MGPU_FLIP_QUEUE=1"
+rem frame meter stays ON: it is the *self* path's fallback gate. Under upstream pacing the
+rem   self gate is not installed and the backend's waitable gate is skipped (no double gate).
+set "MGPU_FRAME_METER=1"
+rem optional: set "MGPU_FG_MAXLAT=n"   (chain's own maximum frame latency at start; flip queue
+rem             raises it per batch and drops it after 16 idle presents -> idlelatency.1, V1.7.3)
+rem optional: set "MGPU_METER_GRID=buf" to A/B the clock inside the meter instead
+set "MGPU_HOST_JSONL=%LOGS%\vrr_host_flipq.jsonl"
+
+echo ============================================================
+echo  flip queue: upstream sdk_pacing (route A / M2)  (%MGPU_HOST_SECS%s)
+echo  watch (route A / S0+S1 new):
+echo    [host] chain k-max=..            -^> native buffers target
+echo    [mfg] chain budget: buffers=.. budget=..ms maxlat=..
+echo    [host] loop: period=.. prep=.. submit=.. present=.. other=.. ^| out_in=.. out_acq=..
+echo  then M2/M3/M4 lines:
+echo    [mfg] Install / Register / flip_queue_config enabled=true
+echo    [mfg] flip_queue ... outputs=.. index=..  small_chain=0 watchdog=0
+echo    [host] latency pacing: mode=0 take=.. slept=..ms held=..ms
+echo    [host] pacing diag: vsync=..ms ... meas_src=..
+echo ============================================================
+pushd "%BIN%"
+"%BIN%\mgpu_vrr_host.exe" >> "%LOG%" 2>&1
+set "RC=%errorlevel%"
+popd
+(echo exit=%RC%) >> "%LOG%"
+rem 保留一份带时间戳的副本：96c 会覆盖 vrr_host_flipq.log，连跑多次时避免丢历史
+rem   （99_check_flipq.bat 仍然读最新的 vrr_host_flipq.log）
+for /f "tokens=1-3 delims=/: " %%a in ("%DATE% %TIME%") do (
+  copy /y "%LOG%" "%LOGS%\vrr_host_flipq_%%a%%b%%c_%%d%%e.log" >nul 2>&1
+)
+
+echo. & echo ---- log ---- & type "%LOG%"
+echo. & echo [saved] %LOG%
+pause
+exit /b 0
+
+:no_exe
+echo [FAIL] %BIN%\mgpu_vrr_host.exe missing - run 01_build.bat>>"%LOG%"
+type "%LOG%"
+pause
+exit /b 1

@@ -1,0 +1,68 @@
+@echo off
+rem ===========================================================================
+rem  96b_vrr_host_buf.bat -- A/B against 96: same auto-k / VRR path, but the
+rem    per-output pacing comes from the **jitter-buffer clock**
+rem    (mgpu/runtime/flip_buffer_clock.h) instead of the QPC grid.
+rem    rate = batch interval / k, phase <= +-4%, target = production p90 + 2ms;
+rem    batch first flips at readiness (MGPU_BUF_BUFFERED=1 buffers it instead).
+rem    judge by: [host] buf clock: interval=...ms corr=...ppm  vs  P29 dup/gap.
+rem    first: 03e/03d/03_run_game to start the game (in scene, DLSS FG on).
+rem ===========================================================================
+setlocal EnableExtensions
+set "TEST=%~dp0"
+set "BIN=%TEST%bin"
+set "LOGS=%TEST%logs"
+set "LOG=%LOGS%\vrr_host_buf.log"
+if not exist "%LOGS%" mkdir "%LOGS%"
+echo === 96b buf clock start %DATE% %TIME% === > "%LOG%"
+if not exist "%BIN%\mgpu_vrr_host.exe" goto no_exe
+taskkill /F /IM mgpu_vrr_host.exe >nul 2>&1
+timeout /t 1 /nobreak >nul
+
+set "MGPU_HOST_SOURCE=game"
+set "MGPU_GAME_EXE=Cyberpunk2077.exe"
+set "MGPU_HOST_SECS=86400"
+set "MGPU_HOST_FG=1"
+rem do NOT set MGPU_HOST_FG_K -> auto three-state (1X -> MEASURE -> RUN)
+set "MGPU_HOST_FG_MV=1"
+set "MGPU_HOST_FAKE_MV=0"
+set "MGPU_HOST_FG_LOG=1"
+set "MGPU_HOST_BUFFERS=3"
+rem  route A / M1: chain route defaults to desc (XeFG builds the chain from our desc).
+rem  Pinned at 3 so the only change vs pre-M1 logs is the route itself; replay the old
+rem  path with set "MGPU_HOST_CHAIN=handover"
+set "MGPU_HOST_TEARING_FLAG=0"
+set "MGPU_HOST_WAITABLE=1"
+set "MGPU_VRR_PRESENT=3"
+set "MGPU_HOST_CLICK_THROUGH=0"
+set "MGPU_HOST_INPUT_FORWARD=0"
+set "MGPU_XEFG_PACING=observe"
+set "MGPU_FRAME_METER=1"
+rem ==== NEW: jitter-buffer clock (batch first at readiness; no grid slots) ====
+set "MGPU_METER_GRID=buf"
+rem set "MGPU_BUF_BUFFERED=1"
+rem   -> allow buffering: the batch first is held to its slot too (full jitter buffer).
+rem      Flip queue's default is 0 (first flips at readiness, >= 0.9*interval apart).
+set "MGPU_HOST_JSONL=%LOGS%\vrr_host_buf.jsonl"
+
+echo ============================================================
+echo  buf clock A/B: auto k + VRR, release times from FlipBufferClock  (%MGPU_HOST_SECS%s)
+echo  watch: [host] buf clock: interval=..ms target=..ms corr=..ppm late=.. deep=..
+echo         vs 96 (MGPU_METER_GRID=inst + MGPU_FOLLOW=1)
+echo ============================================================
+pushd "%BIN%"
+"%BIN%\mgpu_vrr_host.exe" >> "%LOG%" 2>&1
+set "RC=%errorlevel%"
+popd
+(echo exit=%RC%) >> "%LOG%"
+
+echo. & echo ---- log ---- & type "%LOG%"
+echo. & echo [saved] %LOG%
+pause
+exit /b 0
+
+:no_exe
+echo [FAIL] %BIN%\mgpu_vrr_host.exe missing - run 01_build.bat>>"%LOG%"
+type "%LOG%"
+pause
+exit /b 1
