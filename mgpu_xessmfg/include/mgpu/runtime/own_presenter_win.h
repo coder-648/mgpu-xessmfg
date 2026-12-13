@@ -109,6 +109,9 @@ bool own_presenter_present_frame(OwnPresenter* p, IDXGISwapChain* chain,
 int      own_presenter_last_result(const OwnPresenter* p);
 double   own_presenter_last_ms(const OwnPresenter* p);
 unsigned own_presenter_k(const OwnPresenter* p);
+// ★★ 2026-12-14：1X（菜单/无 MV/库关 FG）时只呈现真实帧一次（k 临时=1）。
+//   进入 1X 设 true，回 FG 设 false；可在每批 present 前调用（幂等）。
+void own_presenter_set_real_only(OwnPresenter* p, bool on);
 
 }  // namespace mgpu::host
 #endif  // _WIN32

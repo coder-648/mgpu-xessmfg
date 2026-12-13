@@ -508,6 +508,10 @@ struct OwnPresenter {
     UINT64   fv = 0;
     int      lastResult = 0;
     double   lastMs = 0.0;
+    // ★★ 2026-12-14（**1X 延迟**）：菜单/无 MV/库关 FG 时只呈现真实帧一次。
+    //   原来 1X 仍走 k 帧循环（copy+Present × k）⇒ 每批多 3 个 vblank + 3 次 4K copy，
+    //   真机菜单"响应特别慢"就是这个（present≈29-33ms/批、take max>100ms）。
+    bool     realOnly = false;
     // ★ 2026-12-11（对齐 lock_frame）：Present 的 sync interval。
     //   lock_frame 用 Present(0,0) + SetMaximumFrameLatency(1) + buffers=2 让**面板深度 1**
     //   自己节流（modules/140_frame.inc:1890 / 040_cadence.inc:1340-1347）。
@@ -1571,8 +1575,9 @@ bool own_presenter_present(OwnPresenter* p, IDXGISwapChain* chain,
         return false;
     }
     (void)allow_tearing;
-    const unsigned k = p->k;
-    const unsigned interp = k - 1u;
+    // ★ 1X（realOnly）：只呈现真实帧 —— k 临时降为 1，不再拷/呈 k-1 张生成帧。
+    const unsigned k = p->realOnly ? 1u : p->k;
+    const unsigned interp = (k > 0u) ? (k - 1u) : 0u;
 
     // ★★ 2026-12-13（B：**批次级限速**，`MGPU_BATCH_CAP`，默认开）
     //   为什么放在批次而不是单帧：同一批的 k 帧必须**一次提交**（逐帧卡 1/C 会退化成
@@ -1999,6 +2004,16 @@ bool own_presenter_present_frame(OwnPresenter* p, IDXGISwapChain* chain,
 int      own_presenter_last_result(const OwnPresenter* p) { return p ? p->lastResult : -1; }
 double   own_presenter_last_ms(const OwnPresenter* p)     { return p ? p->lastMs : 0.0; }
 unsigned own_presenter_k(const OwnPresenter* p)           { return p ? p->k : 0u; }
+
+// ★★ 2026-12-14：1X 只呈现真实帧（低延迟）。只在状态真的变化时打一行日志。
+void own_presenter_set_real_only(OwnPresenter* p, bool on) {
+    if (p == nullptr || p->realOnly == on) { return; }
+    p->realOnly = on;
+    std::printf("[own] 1X present: %s (k %u -> %u)\n",
+                on ? "REAL-ONLY (single present/frame)" : "FG batch",
+                on ? p->k : 1u, on ? 1u : p->k);
+    std::fflush(stdout);
+}
 
 }  // namespace mgpu::host
 

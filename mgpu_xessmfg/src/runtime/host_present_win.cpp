@@ -883,6 +883,9 @@ StageResult stage_present(LoopState& lc) {
     if (h.own_mode && h.own_presenter != nullptr) {
         // ★ S2：自持呈现 —— real 先 Present，然后 gen1..gen(k-1) 逐帧"copy 到当前后缓冲 + Present"。
         auto* own = static_cast<mgpu::host::OwnPresenter*>(h.own_presenter);
+        // ★★ 2026-12-14（菜单响应慢/延迟高）：1X（生产者关 FG / MV 环饿）时只呈现真实帧一次。
+        //   原来 1X 仍走 k 帧循环（k×copy + k×Present，约 k 个 vblank），每批多 25ms 延迟。
+        mgpu::host::own_presenter_set_real_only(own, h.mv_starve1x || h.fg1x || !h.fg_on);
         ID3D12Resource* bbs[HostCtx::kMaxChainBuffers]{};
         const uint32_t nb = (h.bufs < HostCtx::kMaxChainBuffers) ? h.bufs : HostCtx::kMaxChainBuffers;
         for (uint32_t i = 0; i < nb; ++i) { bbs[i] = h.backbuf[i].Get(); }

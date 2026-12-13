@@ -781,6 +781,30 @@ bool XmConsumer::copy_to_local(uint32_t slot, ID3D12GraphicsCommandList* cl, uin
                 if (ran && ok) { return true; }   // ★ 全部在专用队列完成，库的 list 干净
             }
         }
+        // ★★ 2026-12-14（**`=d` 时 MV 全 0、画面像 keep2x 的根因**）：
+        //   fr 移植时把**旧 lossless codec 的解码调用整段丢了** —— `use_fr == false`
+        //   时函数只把 src 状态还原就 return true，`mv_local_`/`depth_local_` 从未被写。
+        //   复现台证据：`[diag3] cur.mv nonzero=0/4096`（=d）vs 4096/4096（=1）。
+        //   这里补回旧 typed 解码（与 decode_patch 的用法一致：src NON_PIXEL / dst UAV）。
+        if (!use_fr) {
+            if (dst == nullptr) { return false; }
+            bar(src_buf, D3D12_RESOURCE_STATE_COPY_DEST,
+                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            bar(dst, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            codec.decode(cl, dev_, src_buf, dst, w, h, f);
+            {
+                D3D12_RESOURCE_BARRIER u{};
+                u.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+                u.UAV.pResource = dst;
+                cl->ResourceBarrier(1, &u);
+            }
+            bar(dst, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            bar(src_buf, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                D3D12_RESOURCE_STATE_COPY_DEST);
+            return true;
+        }
         bar(src_buf, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
         return true;
     };
