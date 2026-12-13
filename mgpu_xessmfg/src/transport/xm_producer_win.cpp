@@ -3156,9 +3156,22 @@ void MGPU_PRODUCER_CALL api_present(void* queue_raw) {
                     dbg(rb);
                 }
             }
-            texcopy(rsp_ok ? g_rsp.mv() : g_pending.mv, mv_dst,
+            // ★★ 2026-12-14（二分诊断）：MGPU_RAW_BIG=1 时绕过 g_rsp，直接从 4K MV
+            //   取 (sw,sh) 的块拷进槽。用来判定"是 g_rsp 作为拷贝源的问题"还是"槽/消费端"。
+            static const bool s_raw_big = [] {
+                const char* e = std::getenv("MGPU_RAW_BIG");
+                return (e != nullptr) && (e[0] == '1');
+            }();
+            ID3D12Resource* rsrc = (rsp_ok && !s_raw_big) ? g_rsp.mv() : g_pending.mv;
+            if (rsp_ok && s_raw_big) {
+                bar(g_pending.mv, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            }
+            texcopy(rsrc, mv_dst,
                     rsp_ok ? DXGI_FORMAT_R16G16_FLOAT : g_pending.mvf, mv_df,
                     rsp_ok ? sw : g_pending.w, rsp_ok ? sh : g_pending.h);
+            if (rsp_ok && s_raw_big) {
+                bar(g_pending.mv, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
+            }
         }
         const bool dp_codec_stream = (g_c->streams[xm::kStreamDepth].codec != 0u);
         // ★ 2026-12-12 诊断：读回游戏给的 MV/Depth **源纹理**一块（第 150 帧后一次）
@@ -3357,6 +3370,26 @@ void MGPU_PRODUCER_CALL api_present(void* queue_raw) {
         }
         // ★ 46：record CPU 时长（Reset → Close：所有 barrier + dispatch 的记录成本）
         g_m.rec_us_sum += (qpc_us_now() - g_t_rec0_us);
+        // ★★ 2026-12-14（**残余竞态**）：入口 gate 用的是"进入本帧时"的心跳快照。
+        //   如果本帧的录制/等待把时间拖过 1 s（复现台实测 93 ms 的 submit 就够），
+        //   走到这里消费者已经过期，但帧仍会被提交 → 0x887A0001。
+        //   ⇒ 提交前再确认一次；过期就 Close 但**不 Execute/不发布**（合法的空转，
+        //     下一帧 allocator/list Reset 会复用）。
+        if (g_sync != nullptr && g_sync->hb_consumer_ms != 0ull &&
+            static_cast<uint64_t>(GetTickCount64()) > g_sync->hb_consumer_ms + 1000ull) {
+            g_pending.valid = false;
+            ++g_m.skip_no_consumer;
+            g_pending_copy_n = 0u;
+            (void)list->Close();          // 已 Close 但未执行：下帧可 Reset
+            static uint64_t s_nc2_ms = 0ull;
+            const uint64_t now2 = static_cast<uint64_t>(GetTickCount64());
+            if (now2 - s_nc2_ms >= 1000ull) {
+                s_nc2_ms = now2;
+                dbg("prod: consumer expired mid-frame -> frame not submitted");
+            }
+            metrics_log_1s(false);
+            return;
+        }
         list->Close();
         ID3D12CommandList* ls[1] = { list };
         g_t_sub0_us = qpc_us_now();
