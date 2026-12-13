@@ -288,3 +288,36 @@ extern ComPtr<ID3D12CommandQueue> g_copyq, g_dma_q;
 | raw（buffer） | 4096/4096 | 100.4 | 0 | 1 |
 
 主文件：3897 -> **2925 行**（编排：会话/record/present/API）。
+
+## 12. 2026-12-14 第七步：record / encode / util 三个模块
+
+### 12.1 新增模块
+
+| 模块 | 内容 | 对外接口 |
+|---|---|---|
+| `xm_record.{h,cpp}` | `on_record`（claim 槽 / 抓 P/H / patch 提交）+ `patch_dims_from_frame` + `record_patch_on_title_list` | `on_record()` |
+| `xm_tx_encode.{h,cpp}` | `encode_staged`（本地编码 -> staging -> 槽）、`encode_to_slot_staged`、`ensure_h_objects`、`record_h_down`、`copy_h_to_slot`、`copy_src_to_slot`、`encode_patch_into_slot` | 6 个（记录/呈现共用） |
+| `xm_prod_util.{h,cpp}` | `env_bool` / `qpc_us_now` / `wait_until_us` / `open_sync` / `open_camera` / `mkname` / `credit_*` | 全部（工具 + credit 闸门） |
+
+### 12.2 当前生产者结构（按职责）
+
+```
+state      xm_producer_state_win.cpp   共享状态唯一拥有者
+util       xm_prod_util_win.cpp        环境/QPC/等待/共享页/相机/credit
+layout     xm_tx_layout_win.cpp        队列环/槽布局/anchor/synth
+encode     xm_tx_encode_win.cpp        编码/拷贝（staging -> 槽）
+record     xm_record_win.cpp           Record 回调（游戏 list）
+协议       xm_tx_codec/texture/resample/apply
+diag       xm_tx_diag_win.cpp          日志/源诊断
+staging    xm_tx_stage_win.cpp         fr/raw 暂存 + 待提交拷贝
+orchestr.  xm_producer_win.cpp         init/session/启动停止/present/API 表
+```
+
+### 12.3 回归
+
+| 配置 | 本地 MV/DP | 输出(k=2) | DEVICE REMOVED | teardown |
+|---|---|---|---|---|
+| 默认 codec | 4096/4096 | 100.6 | 0 | 1 |
+| raw（buffer） | 4096/4096 | 102.9 | 0 | 1 |
+
+主文件：2925 -> **1790 行**（本轮共 3897 -> 1790）。

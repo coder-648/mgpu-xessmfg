@@ -310,6 +310,9 @@ if (WIN32)
         src/transport/xm_marker_win.cpp
         src/transport/xm_producer_state_win.cpp
         src/transport/xm_tx_layout_win.cpp
+        src/transport/xm_prod_util_win.cpp
+        src/transport/xm_tx_encode_win.cpp
+        src/transport/xm_record_win.cpp
         src/transport/xm_tx_diag_win.cpp
         src/transport/xm_tx_stage_win.cpp
         src/transport/xm_tx_apply_win.cpp
