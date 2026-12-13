@@ -51,13 +51,17 @@
 | 6 | raw | 50% | `MGPU_TRANSPORT_MODE=raw MGPU_MV_SCALE_PCT=50` | 带宽↓↓ |
 | 7 | rs | 50% | `MGPU_TRANSPORT_MODE=resample MGPU_MV_SCALE_PCT=50` | 降级对照 |
 
-执行（每项）：
+执行（每项，脚本已落仓库：`tools/perf/run_matrix.sh` + `matrix.tsv`，见 `tools/perf/README.md`）：
 ```bash
-# 1) 在 bench/98f_*.bat 里加环境变量（或复制一份 _perf_<proto>.bat）
-/tmp/run_variant.sh <tag> /tmp/extra_none.txt 98f_perf_<proto>.bat
-# 2) 收集：logs/perf_producer.csv、logs/perf_consumer.csv、
-#          logs/xess_mfg_producer.log 的 metrics 行、logs/harness_consumer.log 的 [perf]/[fr-job]
-# 3) 只保留 out>0 的窗口（过滤菜单/加载帧）
+cd mgpu_xessmfg
+bash tools/perf/run_matrix.sh --dry-run              # 先核对将执行的 env/命令
+bash tools/perf/run_matrix.sh                        # 7 项 × 40s，日志按 run 分目录
+python3 tools/perf/summarize_matrix.py logs/matrix \
+        --csv logs/matrix/matrix.csv --md logs/matrix/matrix.md
+# 产物（每项）：logs/matrix/<tag>/{run_meta.txt,perf_producer.csv,
+#   perf_consumer.csv,xess_mfg_producer.log,harness_consumer.log}
+# 汇总器已经实现：丢前 10s、只取 out>0 窗口、后 3 窗中位数、带宽=布局字节×pub/s，
+#   并从 [host] plan / [rx] streams 解析 L 值、不一致时打 LANE MISMATCH。
 ```
 
 ## 4. Phase 2 埋点（补"按环节的 GPU 时间"）
@@ -107,3 +111,50 @@ proto  pct | out/s | 渲染卡: enc_mv enc_dp enc_h dma wait | GPU work_p50/p95 
 - 菜单/加载帧 `pub=0` 会污染均值：只统计 `out>0` 的窗口；
 - `MGPU_FR_CODEC` 与 `MGPU_TRANSPORT_MODE=raw` 同时设置时，impl 会被规范化成 legacy（54 §15.2）；
 - 改协议后先确认三行日志的 `L` 值一致，再谈性能（否则测的是错位路径）。
+
+## 7. 工具落地状态（2026-12-14 交接后）
+
+### 7.1 已落仓库并验证（Linux 可跑的部分）
+
+| 文件 | 状态 | 验证 |
+|---|---|---|
+| `tools/perf/matrix.tsv` | 7 组矩阵唯一数据源（tag/proto/pct/env/expect_lanes） | `run_matrix.sh --dry-run` 逐项打印正确 |
+| `tools/perf/run_matrix.sh` | 逐项起 harness/consumer、计时、优雅关、按 run 分目录 | 本机 dry-run 通过；真跑需 Windows 复现台 |
+| `tools/perf/summarize_matrix.py` | §5 两张表 + CSV；丢前 10s、out>0、后 3 窗中位数、带宽、L 值对齐 | **单测 8/8 通过** |
+| `tools/perf/test_summarize_matrix.py` | 合成 CSV/日志锁口径 | `python3 tools/perf/test_summarize_matrix.py` |
+| `tools/perf/README.md` | 用法 / 目录约定 / Phase 2 `perf_stage.csv` 列格式 | — |
+
+> 原 §3 引用的 `/tmp/run_variant.sh`、`98f_perf_*.bat` 只存在于复现机 `/tmp`、`bench/`，
+> 仓库里没有 ⇒ 已用上面的脚本替代；`bench/` 下的 bat 仍由复现台提供（不复制，避免
+> 与出货脚本分叉），`run_matrix.sh` 只用 `MGPU_HARNESS_CMD` / `MGPU_CONSUMER_CMD` 调用它们。
+
+### 7.2 审计发现（顺手修/记录）
+
+1. `bench` 的两个 bat 内若硬设 `MGPU_LOG_DIR`，按 run 分目录会失效；若硬设
+   `MGPU_FR_CODEC` / `MGPU_TRANSPORT_MODE` 等协议开关，会**静默覆盖**矩阵的 env
+   （复现台 bat 里就有 `FR_CODEC=d`）⇒ `matrix.tsv` 现在带 `expect_lanes`，汇总器与
+   实际 `L` 值不符时直接报 `LANE MISMATCH expect=… got=…`，先修 bat 再谈性能；
+2. 54 §4 的"消费者默认"行写成 `dp=fr`，与代码不符：`plan_from_env()` 默认
+   `mv=legacy / dp=legacy / ui=raw`，只有 `MGPU_FR_CODEC=d` 才 dp=fr（已更正 54）；
+3. `perf_producer.csv` / `perf_consumer.csv` 的列名与顺序已按源码核对
+   （`xm_present_publish_win.cpp` / `host_window_win.cpp`），汇总器按表头读取而非列序；
+4. `[fr-job]` 是 CPU 阻塞时长（`FrJobStat`），不是解码 GPU 时间 —— Phase 2 前不要把
+   它当 `dec_*` 用（51 §"重要更正"已记，这里再钉一次）。
+
+### 7.3 仍未完成（需要复现台）
+
+- **Phase 1 实测数据**：本机是 Linux，跑不了 `fr_harness.exe`/`mgpu_vrr_host.exe`；
+  §5 的两张表目前是空的，等复现台执行 §3 命令后由汇总器生成。
+- **Phase 2 埋点**（§4）：GPU 时间戳（编码/DMA/解码/present）与 `tx_bytes` 尚未写，
+  汇总器已预留 `perf_stage.csv` 读取路径（列格式见 `tools/perf/README.md` §5）。
+
+### 7.4 下一步（复现台一次性执行）
+
+```bash
+cd mgpu_xessmfg
+bash tools/perf/run_matrix.sh                 # 约 7 × (3+40+5)s
+python3 tools/perf/summarize_matrix.py logs/matrix \
+        --csv logs/matrix/matrix.csv --md logs/matrix/matrix.md
+# 看 §5 判据：raw enc=0 / dma 占比；fr enc↓dec↑；wait_slot/fence_wait 变大 = 反压
+```
+

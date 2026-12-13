@@ -56,7 +56,9 @@ TransportSpec { magic, kind, mv_lane, dp_lane, ui_lane, mv_pct, slots, flags, cr
 | MV/Depth 比例 | `MGPU_MV_SCALE_PCT=25..100`（0=auto） | 同名 |
 | 槽数 | `MGPU_XM_SLOTS=2..16`（0=默认） | 同名 |
 
-默认（消费者）= `kind=codec, mv=legacy, dp=fr`，即此前的 `MGPU_FR_CODEC=d`。
+默认（消费者，`plan_from_env()`）= `kind=codec, mv=legacy, dp=legacy, ui=raw`。
+想要此前 `MGPU_FR_CODEC=d` 的 depth 码流行为，必须显式设 `MGPU_FR_CODEC=d`（复现台 bat 就是这么设的，
+所以日志里才常见 `mv L1/dp L2/ui L4`）；`MGPU_FR_CODEC=1` 则 mv/dp 都走 fr。
 
 ## 5. 复现台验证（2026-12-14）
 
