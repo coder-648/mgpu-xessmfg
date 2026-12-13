@@ -2205,3 +2205,42 @@ worker: drain（等颜色 16.7ms，颜色就是 60fps）+ prep（3ms）≈ 20.9m
 
 ⇒ k=2 真要提升，只能让 **worker 的 drain/prep 并行**（内部再开一级流水），
 但颜色帧率是硬约束，理论上限也就 96/s（48 批 × 2）。**不值得继续**。
+
+### 7.53 **突破**：k=3 (40×3) 达成 120.0/s —— 复现 lock_frame 的形态
+
+#### 关键认知（读 lock_frame 代码 + 用户澄清）
+
+lock_frame 也是双卡、也走 WGC，它和我们的最大区别是：
+**没有帧级 meter，也不自持呈现** —— 直接用库的 swapchain：
+```cpp
+g_swapchain->Present(0, flags);   // sync=0
+// frameRenderTime pinned to m vblanks ⇒ XeFG 自己异步 pacing，total 4-8ms
+```
+
+#### 我们缺的三件事（现已补齐）
+
+| # | 缺什么 | 补法 |
+|---|---|---|
+| 1 | 固定档不设 `frameRenderTime` | `pacing_set_fixed_interval_ns(k/C)`（`MGPU_PACER=1`）|
+| 2 | `present()` 里等 `frameWaitable` | `MGPU_PRESENT_NOWAIT=1` 跳过 |
+| 3 | 自持呈现 + 软件 floor 双重节流 | `MGPU_PRESENT_OWNER=library` + `MGPU_FRAME_FLOOR=0` + `MGPU_VRR_PRESENT=3` |
+
+#### 实测（100% MV/depth，k=3）
+
+```
+[host] fixed-k pacing: frameRenderTime=25.000ms (k=3, 120Hz)
+batch=40.7/s  **out=120.0/s**  in=40.0  present=24.86ms  drainfail=0
+生产者: pub=40.00/s  acc_p50=24999us
+```
+
+**present 24.86ms ≈ 3×8.33ms = 库自己的 vblank pacing**（不是我们的 floor）。
+
+#### 稳定性：唯一剩下的问题是 WGC 供给
+
+4 个窗口：`120.0 / 102.9 / 109.9 / 111.7`，对应 `drainfail 0 / 2 / 19 / 35`。
+**drainfail=0 的窗口就是满速 120.0** ⇒ 最后一个待解决项是 WGC 颜色供给的相位抖动。
+
+#### 修正 §7.44/§7.51 的"k=3 只能 113.3"
+
+那是**自持呈现 + 软件 floor**下的结论。换成库 pacing 后 k=3 能到 120.0。
+⇒ **"自持呈现"本身是性能负担**（每帧 4K copy + 双重节流），lock_frame 的选择是对的。
