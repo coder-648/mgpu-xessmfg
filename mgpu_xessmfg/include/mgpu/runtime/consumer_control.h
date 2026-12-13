@@ -135,6 +135,19 @@ public:
     //   这里给一个显式的固定档入口，让两种模式发布同一套协议字段。
     void set_fixed(uint32_t k) {
         state_ = FgState::Run;
+        // ★★ 2026-12-13（**k 抖动 / "回落到 30" 的根因**）：
+        //   `tick()` 每次都用 `fsm_step(fsm_, …)` 的结果覆盖 `state_`，
+        //   而这里原来只改 `state_`、**没同步 fsm_.state** ⇒ 下一拍 tick 立刻
+        //   把状态写回 OneX（实测 `[fsm] state=0` 永远是 0，即使 k_target=3 已生效）,
+        //   于是 `host_pacing` 里 `over || state==Run` 的保护失效 → 每 50ms
+        //   `set_pace_free()` → k 在 1/2/3 之间来回抖（用户看到 120→30→80）。
+        //   ⇒ 落位固定档时必须把 FSM 一起推进到 Run，并标记"已决策过"，
+        //     避免它再去 Measure/OneX 绕一圈。
+        fsm_.state          = FgState::Run;
+        fsm_.measure_active = false;
+        fsm_.decided_once   = true;
+        fsm_.onex_gated     = false;
+        fsm_.quiet_active   = false;
         if (k < cfg_.kmin) { k = cfg_.kmin; }
         if (k > cfg_.kmax) { k = cfg_.kmax; }
         if (k_target_ != k) { k_target_ = k; ++gen_; }
@@ -145,7 +158,17 @@ public:
     //   （consumer_control.h 的注释：\"1X / MEASURE 发布 k=1（生产者自由）\"）。
     //   用于弱反压 lane 且**未超供**时：那里我们要的是\"输入自由\"，只在 k·in > VRR_max 时才限帧。
     void set_pace_free() {
-        if (state_ != FgState::OneX) { state_ = FgState::OneX; ++gen_; }
+        // ★★ 2026-12-13：**只在真正切换时**才重置 FSM，否则调用方每 50ms 调一次会把
+        //   `quiet_active` 一直清掉 ⇒ FSM 的 100ms 去抖永远完不成 ⇒ 永久粘在 1X
+        //   （实测 `rate=60 k=1 out_in=0`：生产者被 credit 关停，画面是重复帧）。
+        if (state_ != FgState::OneX) {
+            state_ = FgState::OneX;
+            ++gen_;
+            fsm_.state          = FgState::OneX;
+            fsm_.measure_active = false;
+            fsm_.onex_gated     = false;
+            fsm_.quiet_active   = false;   // 重新开始去抖（只此一次）
+        }
         dirty_ = true;
     }
 
