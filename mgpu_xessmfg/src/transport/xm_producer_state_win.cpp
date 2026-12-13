@@ -187,6 +187,11 @@ volatile LONG g_slots_state = 0;  // 0=none 1=running 2=ok -1=fail
 xm::XmFrameShared g_meta{};
 D3D12_RESOURCE_STATES g_mvs = D3D12_RESOURCE_STATE_COMMON;
 D3D12_RESOURCE_STATES g_dps = D3D12_RESOURCE_STATE_COMMON;
+ComPtr<ID3D12Resource> g_pool_mv[xm::kMaxPools];
+ComPtr<ID3D12Resource> g_pool_dp[xm::kMaxPools];
+HANDLE   g_pool_proc = nullptr;
+uint32_t g_pool_pid = 0, g_pool_n = 0, g_pool_w = 0, g_pool_h = 0;
+bool     g_pool_ok = false;
 
 }  // namespace xm_p
 #endif  // _WIN32

@@ -249,6 +249,14 @@ extern volatile LONG g_slots_state;   // 槽初始化线程状态
 extern xm::XmFrameShared g_meta;      // 每帧元数据（present 写）
 extern D3D12_RESOURCE_STATES g_mvs;
 extern D3D12_RESOURCE_STATES g_dps;
+extern ComPtr<ID3D12Resource> g_pool_mv[xm::kMaxPools];
+extern ComPtr<ID3D12Resource> g_pool_dp[xm::kMaxPools];
+extern HANDLE   g_pool_proc;
+extern uint32_t g_pool_pid;
+extern uint32_t g_pool_n;
+extern uint32_t g_pool_w;
+extern uint32_t g_pool_h;
+extern bool     g_pool_ok;
 
 }  // namespace xm_p
 #endif  // _WIN32

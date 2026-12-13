@@ -352,3 +352,43 @@ if (!xm_pub::publish_frame(slot, published_val, sig_q, sig_f)) { return; }
 | raw（buffer） | 4096/4096 | 102.4 | 0 | 1 |
 
 主文件：1790 -> **1400 行**（累计 3897 -> 1400）。
+
+## 14. 2026-12-14 第九步：流提交模块 + 生命周期模块
+
+### 14.1 `xm_present_streams.{h,cpp}`（731 行）—— api_present 的 ④ 段
+
+整段搬出（662 行），用上下文结构体把 in/out 局部变量显式化：
+
+```cpp
+struct SubmitCtx {
+    uint32_t slot;                        // in/out（CMD_OPEN 会改写）
+    uint64_t published_val;               // out
+    ID3D12CommandQueue* sig_q;            // out
+    ID3D12Fence* sig_f;                   // out
+};
+bool submit_streams(void* queue_raw, SubmitCtx& ctx);  // false = 本帧中止
+```
+
+内容：codec/raw/resample 三条流分派、独立队列（游戏 Signal -> 拷贝队列 Wait ->
+Execute）、H 车道、UI patch、DMA bulk copy、设备丢失诊断。原函数里 6 处
+`return;` 改为 `return false;`（lambda 内的 `return;` 保持不变——用括号栈 + `[&]`
+判定，踩过一次"嵌套 if 里误判"的坑）。
+
+### 14.2 `xm_producer_lifecycle.{h,cpp}`（235 行）
+
+`api_start` / `api_shutdown` / `api_ui_tag` / `api_set_game_fg` / `api_frame_begin`
+整体搬出（环境开关解析、订阅 fg api、初始化顺序、退出清理）。
+
+### 14.3 池资源归位
+
+`g_pool_*`（消费者预取池）从主文件匿名命名空间迁到 state 模块；
+`ensure_pools/reset_pools` 移到 layout 模块并导出 `ensure_pools()`。
+
+### 14.4 回归
+
+| 配置 | 本地 MV/DP | 输出(k=2) | DEVICE REMOVED | teardown |
+|---|---|---|---|---|
+| 默认 codec | 4096/4096 | 96.8 | 0 | 1 |
+| raw（buffer） | 4096/4096 | 101.0 | 0 | 1 |
+
+主文件：1400 -> **615 行**（累计 3897 -> 615，仅剩早退门 + 选槽 + 编排 + API 表）。

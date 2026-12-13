@@ -11,6 +11,7 @@
 namespace xm_layout {
 
 bool ensure_queues();
+bool ensure_pools();   // 消费者池纹理（SHARED 句柄 -> 本地资源）
 void declare_unsupported(uint32_t reason);
 bool copy_formats_ok(DXGI_FORMAT a, DXGI_FORMAT b);
 bool synth_patch(ID3D12GraphicsCommandList* cl, ID3D12Resource* P, ID3D12Resource* Hs,

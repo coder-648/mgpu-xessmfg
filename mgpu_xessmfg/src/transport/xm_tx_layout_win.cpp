@@ -781,5 +781,45 @@ D3D12_RESOURCE_STATES to_state(uint32_t s) {
     return (s == 0xFFFFFFFFu) ? D3D12_RESOURCE_STATE_COMMON : static_cast<D3D12_RESOURCE_STATES>(s);
 }
 
+void reset_pools() {
+    for (uint32_t i = 0; i < xm::kMaxPools; ++i) { g_pool_mv[i].Reset(); g_pool_dp[i].Reset(); }
+    if (g_pool_proc != nullptr) { CloseHandle(g_pool_proc); g_pool_proc = nullptr; }
+    g_pool_pid = 0; g_pool_n = 0; g_pool_w = 0; g_pool_h = 0; g_pool_ok = false;
+}
+
+bool ensure_pools() {
+    if (g_c == nullptr || g_dev == nullptr) { return false; }
+    if (g_c->pool_count == 0u || g_c->consumer_pid == 0u) { return false; }
+    if (g_pool_ok && g_pool_pid == g_c->consumer_pid && g_pool_n == g_c->pool_count) { return true; }
+    reset_pools();
+    const uint32_t n = g_c->pool_count;
+    if (n > xm::kMaxPools) { return false; }
+    g_pool_proc = OpenProcess(PROCESS_DUP_HANDLE, FALSE, static_cast<DWORD>(g_c->consumer_pid));
+    if (g_pool_proc == nullptr) { return false; }
+    for (uint32_t i = 0; i < n; ++i) {
+        auto open = [&](uint64_t hv, ComPtr<ID3D12Resource>& out) -> bool {
+            HANDLE src = reinterpret_cast<HANDLE>(static_cast<uintptr_t>(hv));
+            if (src == nullptr) { return false; }
+            HANDLE dup = nullptr;
+            if (!DuplicateHandle(g_pool_proc, src, GetCurrentProcess(), &dup,
+                                 0, FALSE, DUPLICATE_SAME_ACCESS)) {
+                return false;
+            }
+            const HRESULT hr = g_dev->OpenSharedHandle(dup, IID_PPV_ARGS(&out));
+            CloseHandle(dup);
+            return SUCCEEDED(hr);
+        };
+        if (!open(g_c->pool_mv_handle[i], g_pool_mv[i])) { reset_pools(); return false; }
+        if (!open(g_c->pool_dp_handle[i], g_pool_dp[i])) { reset_pools(); return false; }
+    }
+    g_pool_pid = g_c->consumer_pid;
+    g_pool_n = n;
+    g_pool_w = g_c->pool_w;
+    g_pool_h = g_c->pool_h;
+    g_pool_ok = true;
+    dbg("slots: pool share ok -> producer writes MV/depth into consumer pools");
+    return true;
+}
+
 }  // namespace xm_layout
 #endif  // _WIN32
