@@ -18,6 +18,17 @@ void set_env_if_unset(const char* k, const char* v) {
     (void)_putenv_s(k, v);
 }
 
+// ★★ 2026-12-14（优雅退出）：Ctrl-C / 关闭控制台 / 关窗口 都走正常收尾，
+//   而不是让进程被瞬间杀掉（那样会让生产者 ~1s 后 DEVICE_REMOVED）。
+volatile LONG g_ctrl_quit = 0;
+BOOL WINAPI host_ctrl_handler(DWORD type) {
+    if (type == CTRL_C_EVENT || type == CTRL_BREAK_EVENT || type == CTRL_CLOSE_EVENT) {
+        InterlockedExchange(&g_ctrl_quit, 1);
+        return TRUE;
+    }
+    return FALSE;
+}
+
 }  // namespace
 
 void host_apply_profile(const HostRunDesc& desc) {
@@ -38,6 +49,8 @@ void host_apply_profile(const HostRunDesc& desc) {
 int host_run(const HostRunDesc& desc) {
     // 入口差异只在这里：legacy 把 v4 的开关在"用户没显式设"时关掉（复现 96e）。
     host_apply_profile(desc);
+    // ★★ 2026-12-14：Ctrl-C / 关控制台 / 关窗口 走正常收尾（见 host_ctrl_handler）。
+    SetConsoleCtrlHandler(host_ctrl_handler, TRUE);
     HostInitParams p;
     HostSetup      setup;
     HostCtx        h;
@@ -247,6 +260,7 @@ int host_run(const HostRunDesc& desc) {
         host_watchdog_start(h.dev.Get());
         host_stage("loop");
         while (!quit && now_ms() < t_end) {
+            if (InterlockedCompareExchange(&g_ctrl_quit, 0, 0) != 0) { quit = true; }
             host_tick();
             MSG m{};
             while (PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE)) {
@@ -330,6 +344,17 @@ int host_run(const HostRunDesc& desc) {
                     static_cast<unsigned long long>(h.frame));
     }
 
+    // ★★ 2026-12-14（**关 consumer 崩溃的收尾**）：先让生产者停手（心跳置"极旧"
+    //   ⇒ api_present 的 gate 立即生效），再等 300ms 让在飞的跨卡工作落地，
+    //   最后才销毁设备。强杀进程（taskkill /F）无法走这里，所以请用 Ctrl-C/关窗口。
+    //   h.sync 就是该 worker 的 DfSync 通道；主循环已退出，sreg.sweep() 不会再覆盖它。
+    if (h.sync != nullptr) {
+        h.sync->hb_consumer_ms = 1ull;
+        MemoryBarrier();
+    }
+    std::printf("[host] graceful shutdown: producer notified, wait 300ms\n");
+    std::fflush(stdout);
+    Sleep(300);
     host_shutdown(h, p);
     return 0;
 }

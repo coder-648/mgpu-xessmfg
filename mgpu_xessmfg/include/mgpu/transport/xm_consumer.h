@@ -58,14 +58,30 @@ public:
     ID3D12Resource* hudless(uint32_t slot) const {
         return (dh_.empty()) ? nullptr : dh_[slot % dh_.size()].Get();
     }
+    // ---- v4 canonical（13 §13.8）----
+    // 本会话是不是"100% + 无损码流 + hudless patch"形态？不是就**直接告知**：
+    // 消费端应该停在 1X（不 tag、不插帧），**不**退回纹理槽/降采样解码。
+    bool unsupported() const { return unsupported_; }
+    uint32_t unsupported_reason() const { return unsupported_reason_; }
+    // patch 码流 -> 本地 R10 纹理（v1/v2 main 用；v3/host 有自己的 decode_codec_slot）。
+    // 失败返回 false（调用方就不要 tag HUDless，宁可不糊也不喂错）。
+    bool decode_patch(uint32_t slot, ID3D12GraphicsCommandList* cl);
+    ID3D12Resource* patch_local() const { return patch_local_.Get(); }
     uint32_t ui_slots() const { return static_cast<uint32_t>(ui_.size()); }
     uint32_t hudless_slots() const { return static_cast<uint32_t>(dh_.size()); }
 
     ID3D12Resource* depth(uint32_t slot) const {
         return (slot < dp_.size()) ? dp_[slot].Get() : nullptr;
     }
-    ID3D12Resource* mv_local() const { return mv_local_.Get(); }
-    ID3D12Resource* depth_local() const { return depth_local_.Get(); }
+    ID3D12Resource* mv_local() const { return mv_local_[0].Get(); }
+    ID3D12Resource* depth_local() const { return depth_local_[0].Get(); }
+    // ★ 2026-12-12 对齐 lock_frame：参数就是**槽号**（本地纹理每槽一份）。
+    ID3D12Resource* mv_local_at(uint32_t slot) const {
+        return (slot < xm::kMaxSlots) ? mv_local_[slot].Get() : nullptr;
+    }
+    ID3D12Resource* depth_local_at(uint32_t slot) const {
+        return (slot < xm::kMaxSlots) ? depth_local_[slot].Get() : nullptr;
+    }
     CameraFrame camera(uint32_t slot) const;
 
     uint32_t slots() const { return slots_; }
@@ -99,7 +115,8 @@ public:
     uint32_t generation() const { return gen_; }
     const char* data_name() const { return (anchor_ != nullptr) ? anchor_->data_name : "?"; }
     bool wait_ready(uint32_t slot) const;
-    bool copy_to_local(uint32_t slot, ID3D12GraphicsCommandList* cl);
+    // ★ L5：`parity` 选本地 MV/Depth 的双缓冲格（预取写另一格）
+    bool copy_to_local(uint32_t slot, ID3D12GraphicsCommandList* cl, uint32_t parity = 0u);
     // §27.7 该流是否走「无损码流（buffer）」而不是像素槽（texture）
     bool stream_codec(uint32_t stream) const {
         return (c_ != nullptr && stream < xm::kMaxStreams && c_->streams[stream].codec != 0u);
@@ -144,7 +161,14 @@ private:
     std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>> mv_, dp_;
     std::vector<Microsoft::WRL::ComPtr<ID3D12Fence>>    fwd_;
     std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>> ui_, dh_;
-    Microsoft::WRL::ComPtr<ID3D12Resource> mv_local_, depth_local_;
+    // ★ 2026-12-12 对齐 lock_frame（g_mv_local[slot] / g_depth_local[slot]）：
+    //   本地解码目标**每槽一份**，不再是"奇偶 4 格环"。
+    //   奇偶环 + 预取会让"解码写哪一格"和"tag 读哪一格"随批次漂移 ⇒ MV/Depth
+    //   读到空纹理（真机：cur.mv/cur.dp 全 0，XeFG 退化成复制）。
+    Microsoft::WRL::ComPtr<ID3D12Resource> mv_local_[xm::kMaxSlots], depth_local_[xm::kMaxSlots];
+    Microsoft::WRL::ComPtr<ID3D12Resource> patch_local_;   // 解码后的 patch（R10，输出尺寸）
+    bool                          unsupported_ = false;    // v4：本会话不满足 canonical
+    uint32_t                      unsupported_reason_ = 0;
     DXGI_FORMAT                   mvf_ = DXGI_FORMAT_UNKNOWN, df_ = DXGI_FORMAT_UNKNOWN;
     uint32_t                      rend_w_ = 0, rend_h_ = 0;
     uint32_t                      slots_ = 0;
