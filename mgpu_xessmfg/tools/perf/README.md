@@ -48,8 +48,12 @@ harness_producer_console.log
 ## 4. 汇总口径（与 55 §3 一致，脚本已实现）
 
 - 丢弃 `t_s <= 10` 的窗口（换档/建槽）；
-- 只保留 `out_per_s > 0` 的窗口（过滤菜单/加载帧）；
+- 只保留 `out_per_s > 0` 的窗口（过滤菜单/加载帧），生产者还要 `skip_total == 0`
+  （末窗常落在关消费者后的 skip 段）；
 - 取最后 3 个稳态窗口的**中位数**；
+- `acq` 在 `perf_consumer.csv` 里是**每窗计数**（`dacq`），`acq/s = acq / 窗口长度`；
+- `MGPU_MV_SCALE_PCT` 是"内容分辨率占渲染的百分比"：4K 默认 auto=33%，"100%" 行必须显式
+  `MGPU_MV_SCALE_PCT=100`；
 - 带宽 = `(b_mv+b_dp+b_h) × pub/s`，`b_*` 取 `metrics:` 行中位数
   ——这是**布局字节**（槽大小），fr 实际传压缩 tile，所以是上界；
 - lane 从 `[host] plan:` / `[rx] streams:` 解析；两处不一致会打 `LANE MISMATCH plan/rx`
@@ -72,6 +76,32 @@ t_s,side,proto,stage,us_per_frame
 `summarize_matrix.py` 自动按 `(side, stage)` 取中位数填进 §5 表的
 `enc_mv/enc_dp/enc_h/dma/wait_slot` 与 `dec_mv/dec_dp/dec_patch/present_gpu/fence_wait`；
 没有该文件时这些列输出 `-`（Phase 1 的正常形态）。
+
+## 7. Windows 复现台（`E:\mgpu_trackb_test`）直接跑
+
+复现台的 bench 脚本会把 `MGPU_LOG_DIR` / `MGPU_FR_CODEC` 写死，`export` 压不过 `set`。
+所以用 `tools/perf/win/` 里的**底座 bat**（改成 `if not defined`，外部 env 优先）+
+Windows 驱动脚本；已镜像到 `E:\mgpu_trackb_test\bench\perf\`：
+
+| 文件 | 作用 |
+|---|---|
+| `win/prod_base.bat` | 渲染卡：`_fr_harness_run.bat` 的底座版（`MGPU_LOG_DIR`/`FR_CODEC`/`TRANSPORT` 可外部覆盖） |
+| `win/cons_base.bat` | 显示卡：`98f_raw.bat` 的底座版（去掉 `TRANSPORT_MODE=raw`，`LOG` 跟随 `MGPU_LOG_DIR`） |
+| `win/run_matrix_win.py` | 7 组矩阵驱动：每项独立 `logs\matrix\<tag>\`、先优雅关消费者、打印实际 `[host] plan` 并对比期望 lane |
+
+```bat
+cd /d E:\mgpu_trackb_test
+python bench\perf\run_matrix_win.py --duration 44 --warmup 4
+:: 或单项： --only 05_raw_100
+```
+
+- **44 s** 而不是 40 s：消费者 10 s 窗口在第 40 s 边界常常差一点，44 s 才能稳定拿到
+  `10/20/30/40` 四个窗，丢前 10 s 后正好 3 个；
+- 消费者用 `taskkill`（不加 `/F`）优雅关，12 s 不退才 `/F`，`run_meta.txt` 会写 `forced=1`；
+- 产物直接落在 `logs\matrix\<tag>\`（`perf_*.csv`、`xess_mfg_producer.log`、
+  `harness_consumer.log`、`run_meta.txt`），汇总命令见 `run_matrix_win.py` 结尾输出；
+- 跑前确认 `Cyberpunk2077.exe` **没在运行**（脚本会检查并拒绝），部署产物 md5 应为
+  `xess_mfg_producer.dll=80c6fdac…`、`mgpu_vrr_host.exe=884773df…`。
 
 ## 6. 注意
 

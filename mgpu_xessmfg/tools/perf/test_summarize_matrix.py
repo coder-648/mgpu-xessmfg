@@ -45,15 +45,15 @@ class WindowTest(unittest.TestCase):
         got = sm.steady(rows, "out_per_s", 10.0, 3)
         self.assertEqual([r["t_s"] for r in got], [20.0, 40.0, 50.0])
 
-    def test_acq_rate_uses_all_windows(self):
+    def test_acq_rate_is_per_window_count(self):
         rows = [
-            {"t_s": 10.0, "acq": 100.0},
-            {"t_s": 20.0, "acq": 150.0},
-            {"t_s": 30.0, "acq": 200.0},
+            {"t_s": 10.0, "acq": 400.0},
+            {"t_s": 20.0, "acq": 450.0},
+            {"t_s": 30.0, "acq": 500.0},
             {"t_s": 40.0, "acq": 300.0},
         ]
-        # 逐窗速率：5/s、5/s、10/s；取后三窗中位数 = 5
-        self.assertAlmostEqual(sm.med_rate(rows[1:], rows), 5.0)
+        # acq 是窗口计数：40/s、45/s、50/s、30/s；后三窗中位数 45
+        self.assertAlmostEqual(sm.med_rate(rows[1:], rows), 45.0)
 
 
 class LaneTest(unittest.TestCase):
@@ -81,6 +81,10 @@ class LaneTest(unittest.TestCase):
 
 
 class MetricTest(unittest.TestCase):
+    def test_pct_label(self):
+        self.assertEqual(sm.pct_label("auto"), "auto")
+        self.assertEqual(sm.pct_label(50), "50%")
+
     def test_skip_warmup_and_sum_fails(self):
         with tempfile.TemporaryDirectory() as d:
             p = os.path.join(d, "xess_mfg_producer.log")
@@ -89,11 +93,23 @@ class MetricTest(unittest.TestCase):
                   "bytes(b_mv=1 b_dp=2 b_h=3) wait(slot_sum=0 slot_max=999 dma_sum=0 dma_max=9)\n"
                   "[20000] metrics: fail(unsup=0 enc=0 rsp_init=0 dma=2 fmt=0) "
                   "bytes(b_mv=1000 b_dp=2000 b_h=3000) wait(slot_sum=0 slot_max=100 dma_sum=1 dma_max=400)\n")
-            rows, fails = sm.read_metrics(p, 10.0)
+            rows, fails, stats = sm.read_metrics(p, 10.0)
             self.assertEqual(len(rows), 1)                  # 5s 那条被丢
             self.assertEqual(fails["enc"], 0)
             self.assertEqual(fails["dma"], 2)
+            self.assertEqual(stats["fail_rows"], 1)
             self.assertEqual(sm.med(rows, "slot_max"), 100)
+
+    def test_nocon_frames_do_not_count_as_fail(self):
+        """关消费者后生产者主动停手，那一帧的 enc 不是编码失败。"""
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "xess_mfg_producer.log")
+            write(p,
+                  "[20000] metrics: fail(unsup=0 enc=1 rsp_init=0 dma=0 fmt=0) nocon=1\n"
+                  "[21000] metrics: fail(unsup=0 enc=0 rsp_init=0 dma=0 fmt=0) nocon=0\n")
+            _, fails, stats = sm.read_metrics(p, 10.0)
+            self.assertEqual(fails["enc"], 0)
+            self.assertEqual(stats["fail_rows"], 0)
 
 
 class EndToEndTest(unittest.TestCase):
@@ -113,8 +129,8 @@ class EndToEndTest(unittest.TestCase):
                            for t, p in [(10, 90), (20, 100), (30, 101), (40, 102), (50, 103)])
             cons = "".join("%d,%.1f,%.1f,2,50,10.0,0.5,0.3,1.0,%d,0,0,0\n"
                            % (t, o / 2.0, o, acq)
-                           for t, o, acq in [(10, 90, 90), (20, 100, 190),
-                                             (30, 0, 290), (40, 102, 392), (50, 103, 495)])
+                           for t, o, acq in [(10, 90, 500), (20, 100, 520),
+                                             (30, 0, 530), (40, 102, 540), (50, 103, 550)])
             metrics = ("[20000] metrics: fail(unsup=0 enc=0 rsp_init=0 dma=0 fmt=0) "
                        "bytes(b_mv=4000000 b_dp=4000000 b_h=2000000) "
                        "wait(slot_sum=0 slot_max=80 dma_sum=1 dma_max=300)\n")
@@ -128,7 +144,7 @@ class EndToEndTest(unittest.TestCase):
             self.assertEqual(rec["lanes"], "L1/L2/L4")
             self.assertAlmostEqual(rec["pub_per_s"], 102.0)      # 101/102/103
             self.assertAlmostEqual(rec["out_per_s"], 102.0)      # 100/102/103
-            self.assertAlmostEqual(rec["acq_per_s"], 10.2)       # 10/10.2/10.3
+            self.assertAlmostEqual(rec["acq_per_s"], 54.0)       # 52/54/55
             self.assertAlmostEqual(rec["bw_layout_gbs"], 10e6 * 102.0 / 1e9)
             self.assertEqual(rec["fail_sum"], 0)
             self.assertEqual(rec["stage"], {})

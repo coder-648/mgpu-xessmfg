@@ -66,11 +66,13 @@ def read_windows(path, cols):
     return rows
 
 
-def steady(rows, key, skip_s, last):
-    """丢前 skip_s 秒 + 只留 key>0 的窗 + 取最后 last 个。"""
+def steady(rows, key, skip_s, last, pred=None):
+    """丢前 skip_s 秒 + 只留 key>0 的窗 + 取最后 last 个；pred 可再加条件。"""
     if not rows:
         return []
-    keep = [r for r in rows if r.get("t_s", 0.0) > skip_s and r.get(key, 0.0) > 0.0]
+    keep = [r for r in rows
+            if r.get("t_s", 0.0) > skip_s and r.get(key, 0.0) > 0.0
+            and (pred is None or pred(r))]
     return keep[-last:] if last > 0 else keep
 
 
@@ -80,20 +82,24 @@ def med(rows, key):
 
 
 def acq_rate(rows):
-    """perf_consumer.csv 的 acq 是累计值：按相邻窗差分求 /s。
+    """perf_consumer.csv 的 acq 是**每个 10s 窗口的计数**（不是累计值）。
 
-    注意必须先对**全部**窗口算速率、再回到选中窗口取中位数：只对后 3 个窗口
-    差分的话，跨过被过滤窗口的那一段 dt 会翻倍（例如 20s→50s 变成 30s）。
+    源码：host_window_win.cpp 写的是 `dacq = h.n_acq - s_acq0`（窗口增量）。
+    所以速率 = acq / 窗口长度；窗口长度用相邻 t_s 差（首窗按 10s）。
     """
     rates = {}
-    prev = None
+    prev_t = 0.0
     for r in rows:
-        if prev is not None:
-            dt = r["t_s"] - prev["t_s"]
-            if dt > 0:
-                rates[r["t_s"]] = max(0.0, (r["acq"] - prev["acq"]) / dt)
-        prev = r
+        dt = (r["t_s"] - prev_t) if prev_t > 0 else 10.0
+        rates[r["t_s"]] = (r["acq"] / dt) if dt > 0 else 0.0
+        prev_t = r["t_s"]
     return rates
+
+
+def med_rate(rows, all_rows):
+    rates = acq_rate(all_rows)
+    vals = [rates[r["t_s"]] for r in rows if r["t_s"] in rates]
+    return statistics.median(vals) if vals else None
 
 
 def med_rate(rows, all_rows):
@@ -110,7 +116,7 @@ def read_metrics(path, skip_s):
     rows = []
     keys = ("b_mv", "b_dp", "b_h", "unsup", "enc", "rsp_init", "dma", "fmt",
             "slot_max", "dma_max", "tot_max", "tot_avg", "rec_avg", "sub_avg",
-            "slot_sum", "dma_sum", "pub", "frames")
+            "slot_sum", "dma_sum", "pub", "frames", "nocon")
     with open(path, "r", encoding="utf-8", errors="replace") as f:
         for line in f:
             if "metrics: " not in line:
@@ -126,8 +132,16 @@ def read_metrics(path, skip_s):
     steady_rows = [r for r in rows if r["ms"] > skip_s * 1000.0]
     fails = {}
     for k in ("unsup", "enc", "rsp_init", "dma", "fmt"):
-        fails[k] = sum(r.get(k, 0) for r in steady_rows)
-    return steady_rows, fails
+        # nocon=1：消费者已停（关机/未连），生产者主动不做 GPU 工作；这时的
+        # 一次性 enc 计数不是"编码失败"，不能算进矩阵判据（55 §7）。
+        fails[k] = sum(r.get(k, 0) for r in steady_rows if r.get("nocon", 0) == 0)
+    live = [r for r in steady_rows if r.get("nocon", 0) == 0]
+    fail_rows = sum(1 for r in live
+                    if sum(r.get(k, 0) for k in ("unsup", "enc", "rsp_init", "dma", "fmt")) > 0)
+    fail_max = max([sum(r.get(k, 0) for k in ("unsup", "enc", "rsp_init", "dma", "fmt"))
+                    for r in live] or [0])
+    stats = {"rows": len(live), "fail_rows": fail_rows, "fail_max": fail_max}
+    return steady_rows, fails, stats
 
 
 # ---------------------------------------------------------------- lane 对齐
@@ -243,7 +257,9 @@ def summarize_run(run_dir, skip_s, last):
         return None, ["无 perf_producer.csv / perf_consumer.csv（run 没跑完或 MGPU_LOG_DIR 不对）"]
 
     # 稳态窗口：消费者有 out 就用 out 过滤；否则退回生产者的 pub。
-    p_win = steady(prod, "pub_per_s", skip_s, last) if prod else []
+    # 生产者额外要求 skip_total==0：末窗常落在"关消费者→生产端 skip"的卸载段。
+    p_win = steady(prod, "pub_per_s", skip_s, last,
+                   pred=lambda r: r.get("skip_total", 0) == 0) if prod else []
     c_win = steady(cons, "out_per_s", skip_s, last) if cons else []
     if cons is not None and not c_win:
         c_win = steady(cons, "batch_per_s", skip_s, last)
@@ -295,8 +311,11 @@ def summarize_run(run_dir, skip_s, last):
             warn.append("LANE MISMATCH expect=%s got=%s（bat 可能内部 set 覆盖了 env）"
                         % (rec["expect_lanes"], got))
 
-    m_rows, fails = read_metrics(os.path.join(run_dir, "xess_mfg_producer.log"), skip_s)
+    m_rows, fails, m_stats = read_metrics(os.path.join(run_dir, "xess_mfg_producer.log"), skip_s)
     rec["fail_sum"] = sum(fails.values()) if m_rows else None
+    rec["fail_rows"] = m_stats.get("fail_rows") if m_rows else None
+    rec["fail_max"] = m_stats.get("fail_max") if m_rows else None
+    rec["live_rows"] = m_stats.get("rows") if m_rows else None
     rec["fail_detail"] = ",".join("%s=%d" % (k, v) for k, v in fails.items() if v) or "-"
     rec["slot_max_us"] = med(m_rows, "slot_max")
     rec["dma_max_us"] = med(m_rows, "dma_max")
@@ -317,7 +336,8 @@ def summarize_run(run_dir, skip_s, last):
         warn.append("无 perf_stage.csv：Phase 2 各环节 µs 留空（见 55 §4）")
 
     if rec["fail_sum"]:
-        warn.append("fail 非零：%s" % rec["fail_detail"])
+        warn.append("fail 累计：%s（%d/%d 帧有失败，单帧最多 %d）"
+                    % (rec["fail_detail"], rec["fail_rows"], rec["live_rows"], rec["fail_max"]))
     return rec, warn
 
 
@@ -332,6 +352,11 @@ def fnum(v, nd=1, dash="-"):
     return ("%." + str(nd) + "f") % v
 
 
+def pct_label(p):
+    s = str(p)
+    return "auto" if s.lower() == "auto" else s + "%"
+
+
 def _stage(rec, side, name):
     return rec["stage"].get((side, name))
 
@@ -340,14 +365,14 @@ def print_table(recs):
     print("=== 55 perf matrix（丢前 10s，后 3 窗中位数；`-` = Phase 2 尚无埋点）===")
     print()
     print("| # | proto | pct | lanes | out/s | pub/s | enc_mv | enc_dp | enc_h | dma_us "
-          "| wait_slot | work_p50 | work_p95 | BW GB/s |")
+          "| wait_p50 | work_p50 | work_p95 | BW GB/s |")
     print("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|")
     for i, r in enumerate(recs, 1):
         enc = [fnum(_stage(r, "P", n), 0) for n in STAGE_P]
         dma = fnum(_stage(r, "P", "dma"), 0)
         wslot = fnum(_stage(r, "P", "wait_slot"), 0) if r["stage"] else fnum(r["wait_p50_us"], 0)
-        print("| %d | %s | %s%% | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s |" % (
-            i, r["proto"], r["pct"], r["lanes"],
+        print("| %d | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s |" % (
+            i, r["proto"], pct_label(r["pct"]), r["lanes"],
             fnum(r["out_per_s"]), fnum(r["pub_per_s"]),
             enc[0], enc[1], enc[2], dma, wslot,
             fnum(r["work_p50_us"], 0), fnum(r["work_p95_us"], 0),
@@ -362,8 +387,8 @@ def print_table(recs):
         fw = fnum(_stage(r, "C", "fence_wait"), 0)
         ratio = (r["acq_per_s"] / r["pub_per_s"]
                  if r["acq_per_s"] is not None and r["pub_per_s"] else None)
-        print("| %d | %s | %s%% | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s |" % (
-            i, r["proto"], r["pct"], dec[0], dec[1], dec[2], pgpu,
+        print("| %d | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s |" % (
+            i, r["proto"], pct_label(r["pct"]), dec[0], dec[1], dec[2], pgpu,
             fnum(r["present_ms"], 2), fnum(r["prep_ms"], 2), fnum(r["submit_ms"], 2),
             fw, fnum(ratio, 2), fnum(r["starve"], 0), fnum(r["drainfail"], 0)))
     print()
@@ -377,7 +402,8 @@ CSV_COLS = ["tag", "proto", "pct", "lanes", "expect_lanes", "env",
             "present_ms", "prep_ms", "submit_ms", "idle_ms",
             "acq_per_s", "starve", "drainfail", "pairmiss",
             "bytes_frame", "bw_layout_gbs",
-            "fail_sum", "fail_detail", "slot_max_us", "dma_max_us", "tot_max_us",
+            "fail_sum", "fail_detail", "fail_rows", "fail_max", "live_rows",
+            "slot_max_us", "dma_max_us", "tot_max_us",
             "rec_avg_us", "n_win"]
 
 
