@@ -216,6 +216,18 @@ int host_run(const HostRunDesc& desc) {
             h.publish_pf();                                   // 先发布初值再起线程
             // 2026-12-13: worker 独立调度 —— 主线程在 floor 里自旋 ~6.85ms/帧会抢占 worker
             //   (submit 实测等 19.4ms 而 worker 只需 9.3ms)。提优先级 + 可选绑核。
+            // 第 2 步：呈现线程（默认关；swapchain Present 固定在本线程）
+            h.present_thread = mgpu::env_flag_value(std::getenv("MGPU_PRESENT_THREAD"), false);
+            if (h.present_thread) {
+                h.present_worker = std::thread([&lc]() {
+                    while (!lc.h.pf_quit.load(std::memory_order_relaxed)) {
+                        const StageResult r = stage_present(lc);
+                        if (r == StageResult::Quit) { break; }
+                    }
+                });
+                std::printf("[host] PRESENT thread ON: presenter=thread, main=pacing+window\n");
+                std::fflush(stdout);
+            }
             h.pf_worker = std::thread([&lc]() {
                 if (mgpu::env_flag_value(std::getenv("MGPU_WF_PRIO"), true)) {
                     (void)SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
@@ -257,6 +269,13 @@ int host_run(const HostRunDesc& desc) {
             stage_pacing(lc);
             const double m1 = mnow();
             StageResult sr;
+            if (h.pf_thread && h.present_thread) {
+                // 呈现线程在做 present；主线程只做消息泵 + 节流（不碰 vblank）
+                h.publish_pf();
+                stage_window(lc);
+                { const double ti = mnow(); Sleep(1); h.loop_sum_idle += (mnow() - ti); ++h.loop_idle_n; }
+                continue;
+            }
             if (h.pf_thread) {
                 h.publish_pf();          // pacing 可能刚换档：立刻让 worker 看到新 k/fg1x
                 const double m2 = mnow();
@@ -297,6 +316,8 @@ int host_run(const HostRunDesc& desc) {
         if (h.pf_thread) {
             // 退出顺序（§3.5-4）：quit -> close/notify -> join -> 之后才是 fg 收尾。
             h.pf_quit.store(true);
+            // 先让呈现线程退（take 会因 close 返回 false）
+            if (h.present_thread && h.present_worker.joinable()) { h.present_worker.join(); }
             h.pf_q.close();
             if (h.pf_worker.joinable()) { h.pf_worker.join(); }
             std::printf("[host] PF thread joined: filled=%llu taken=%llu held=%d\n",

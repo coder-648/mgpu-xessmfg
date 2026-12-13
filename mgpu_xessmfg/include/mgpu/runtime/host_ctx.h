@@ -234,6 +234,11 @@ struct HostCtx {
     uint32_t              pf_up = 0u;
     bool                  pf_thread = false;   // MGPU_PF_THREAD（默认 0）
     std::atomic<bool>     pf_quit{false};
+    // ★★ 2026-12-13（exp/thread-model-v2 第 2 步）：**呈现线程**。
+    //   `MGPU_PRESENT_THREAD=1` 时 stage_present 整体搬到独立线程（take/present/release），
+    //   主线程只做 pacing + 消息泵 ⇒ vblank 等待不再占用批路径。
+    bool                  present_thread = false;
+    std::thread           present_worker;
     std::thread           pf_worker{};
 
     // 发布/读取 fg_k + fg1x（R3 未开时直接读 HostCtx，逐字节等价于重构前）。
