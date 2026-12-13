@@ -614,6 +614,43 @@ bool XmConsumer::copy_to_local(uint32_t slot, ID3D12GraphicsCommandList* cl, uin
         const D3D12_BOX box{ 0, 0, 0, cw, chh, 1 };
         cl->CopyTextureRegion(&dc, 0, 0, 0, &sc, &box);
     };
+    // ★★ 2026-12-14（raw via buffer）：lane=4 -> 共享 buffer -> 本地纹理。
+    //   producer 把 (可能的) 重采样结果写进共享 buffer（行距 256 对齐）；这里按
+    //   同样的 footprint 拷回本地纹理，任何尺寸都安全。
+    if (c_->streams[xm::kStreamMv].lane == mgpu::fg::xm::kLaneRawBuffer) {
+        static D3D12_RESOURCE_STATES s_lmv[xm::kMaxSlots] = {};
+        static D3D12_RESOURCE_STATES s_ldp[xm::kMaxSlots] = {};
+        const uint32_t si = (par < xm::kMaxSlots) ? par : 0u;
+        const uint32_t bw2 = c_->streams[xm::kStreamMv].width;
+        const uint32_t bh2 = c_->streams[xm::kStreamMv].height;
+        if (bw2 < 16u || bh2 < 16u) { return false; }
+        const uint32_t pitch = (bw2 * 4u + 255u) & ~255u;
+        auto buf_to_tex = [&](ID3D12Resource* buf, ID3D12Resource* tex, DXGI_FORMAT f,
+                              D3D12_RESOURCE_STATES& texst) {
+            if (buf == nullptr || tex == nullptr) { return; }
+            bar(buf, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            bar(tex, texst, D3D12_RESOURCE_STATE_COPY_DEST);
+            D3D12_TEXTURE_COPY_LOCATION sc{};
+            sc.pResource = buf; sc.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+            sc.PlacedFootprint.Offset = 0;
+            sc.PlacedFootprint.Footprint.Format = f;
+            sc.PlacedFootprint.Footprint.Width = bw2;
+            sc.PlacedFootprint.Footprint.Height = bh2;
+            sc.PlacedFootprint.Footprint.Depth = 1;
+            sc.PlacedFootprint.Footprint.RowPitch = pitch;
+            D3D12_TEXTURE_COPY_LOCATION dc{};
+            dc.pResource = tex; dc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+            dc.SubresourceIndex = 0;
+            cl->CopyTextureRegion(&dc, 0, 0, 0, &sc, nullptr);
+            bar(tex, D3D12_RESOURCE_STATE_COPY_DEST,
+                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            texst = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+            bar(buf, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
+        };
+        buf_to_tex(mv_[slot].Get(), mv_local_[par].Get(), mvf_, s_lmv[si]);
+        buf_to_tex(dp_[slot].Get(), depth_local_[par].Get(), DXGI_FORMAT_R32_FLOAT, s_ldp[si]);
+        return true;
+    }
     // v4 canonical：码流解码必须走 **typed** 变体（直接写目标格式）。
     //   uint 变体只能写 R32_UINT / R32_TYPELESS；把 R32_TYPELESS 拷进 R16G16_FLOAT
     //   是**非法 CopyTextureRegion**（设备移除），所以 scratch 与目标同格式。

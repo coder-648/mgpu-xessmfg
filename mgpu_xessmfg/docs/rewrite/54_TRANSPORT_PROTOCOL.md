@@ -159,3 +159,37 @@ producer: [tx] producer transport torn down (consumer gone)   ← 恰好 1 次
 
 默认（codec）复现台：`[tx] applied plan: mv(proto=1 impl=0) dp(proto=1 impl=1)` →
 `cur.mv=4096/4096`、out 99.1 @k=2；raw 计划：`mv(proto=2)` 生效、out 103.1（MV 仍 0）。
+
+## 9. 2026-12-14 第四步：raw 改 buffer 承载（缺陷修复）+ 拷贝下沉
+
+### 9.1 根因与修法
+
+raw（纹理）在 25/33/50% 一直读到 0，100% 才正常 —— 排除源/格式/状态/fence/对齐后，
+判定为共享纹理在非 4K 尺寸下的 sub-box 拷贝契约问题。
+
+**修法：raw 统一用 buffer 承载**（`XmStreamShared.codec = 2`，`lane = kLaneRawBuffer(4)`）：
+
+```
+生产者: 纹理 --CopyTextureRegion(footprint)--> 私有 staging buffer
+        --DMA CopyBufferRegion--> 共享 buffer（行距 256 对齐）
+消费者: 共享 buffer --CopyTextureRegion(footprint)--> 本地纹理
+```
+
+- 任意尺寸（25/33/50/100%）都安全；缓冲行距固定 256 对齐，不再依赖共享纹理行距。
+- `codec` 字段语义明确：**0 纹理 / 1 码流 / 2 raw-buffer**；
+  `mv_codec_stream/dp_codec_stream` 改为 `codec == 1`（之前 `!= 0` 会把 2 误判成码流）。
+- 这段实现已下沉到 `xm_tx_texture_win.cpp`（`texture_copy_mv/dp`），通过
+  `tx::detail::{ensure_raw_stage, tex_to_buf, bar, add_pending_copy}` 访问内部原语。
+
+### 9.2 复现台结果
+
+| 配置 | 本地 MV/DP | 输出(k=2) | DEVICE REMOVED |
+|---|---|---|---|
+| 默认 codec（mv=legacy, dp=fr） | 4096/4096 | 99.1 | 0 |
+| **raw（25/33/50 均可）** | **4096/4096** | 95.6 | **0** |
+
+### 9.3 现状
+
+- 三种传输（codec / raw / resample）与三条流（MV/Depth/UI）已完全由消费者计划驱动，
+  生产者零初始化、握手后创建、消费者结束后析构。
+- 编码与 raw 提交实现都已下沉到各自策略文件；主文件只剩编排与发布。

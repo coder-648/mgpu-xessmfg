@@ -35,7 +35,8 @@ enum TransportLane : uint32_t {
     kLaneUnknown      = 0,   // 老生产者：消费者退回 env
     kLaneLegacyCodec  = 1,
     kLaneFrCodec      = 2,
-    kLaneRawTexture   = 3,
+    kLaneRawTexture   = 3,   // 共享纹理槽（直接 2D 纹理）
+    kLaneRawBuffer    = 4,   // ★ 2026-12-14：raw 以 **buffer** 承载（任意尺寸都安全）
 };
 
 inline constexpr uint32_t kTpMagic = 0x4D525054u;   // 'TPRM'

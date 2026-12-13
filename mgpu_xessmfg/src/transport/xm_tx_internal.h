@@ -70,11 +70,21 @@ bool            legacy_encode(ID3D12GraphicsCommandList* list, int stage_idx, in
                               uint32_t slot, ID3D12Resource* src, uint32_t src_state,
                               DXGI_FORMAT fmt, ID3D12Resource* dst, uint32_t w, uint32_t h);
 void            note_enc_fail();
+// raw via buffer：私有 staging buffer + 纹理->buffer 拷贝
+ID3D12Resource* ensure_raw_stage(int stream, uint64_t bytes);
+void            bar(ID3D12GraphicsCommandList* list, ID3D12Resource* r,
+                    uint32_t before, uint32_t after);
+void            tex_to_buf(ID3D12GraphicsCommandList* list, ID3D12Resource* tex,
+                           ID3D12Resource* buf, DXGI_FORMAT fmt,
+                           uint32_t w, uint32_t h, uint32_t pitch);
 }  // namespace detail
 
 // 码流形态的编码入口（实现在 xm_tx_codec_win.cpp）。
 bool codec_encode_mv(const StreamIo& io);
 bool codec_encode_dp(const StreamIo& io);
+// raw 形态的提交入口（实现在 xm_tx_texture_win.cpp；纹理->私有buffer->DMA）。
+bool texture_copy_mv(const StreamIo& io);
+bool texture_copy_dp(const StreamIo& io);
 
 bool codec_mv_enabled();
 bool codec_dp_enabled();

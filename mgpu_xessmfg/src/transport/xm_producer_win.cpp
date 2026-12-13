@@ -827,6 +827,9 @@ struct PendingCopy { int stream; uint32_t slot; ID3D12Resource* dst; uint64_t by
 PendingCopy g_pending_copy[4]{};
 // ★ 2026-12-13：fr codec 的**专用** staging（mv/dp 各一），不与 g_stage[] 共用。
 Microsoft::WRL::ComPtr<ID3D12Resource> g_fr_stage[2];
+// ★ 2026-12-14（raw via buffer）：raw 流的私有 staging（纹理 -> buffer -> DMA -> 共享槽）
+Microsoft::WRL::ComPtr<ID3D12Resource> g_raw_stage[2];
+uint64_t g_raw_stage_bytes[2] = {};
 uint64_t g_fr_stage_bytes[2] = {};
 bool ensure_fr_stage(int stream, uint64_t bytes) {
     if (stream < 0 || stream > 1) { return false; }
@@ -1192,19 +1195,25 @@ bool ensure_slots_impl(uint32_t w, uint32_t h, DXGI_FORMAT mvf, DXGI_FORMAT df,
         if (out_align != nullptr) { *out_align = a; }
         return align_up(ai.SizeInBytes, a);
     };
-    // ★★ 2026-12-14（缺陷修复）：槽的物理大小按**内容尺寸**算（w_s/h_s），
-    //   不是渲染尺寸。raw 33/50% 时共享纹理按内容几何放置，按 4K 算会与
-    //   消费端的行距/偏移契约不一致（raw 粗分辨率那条一直不通的嫌疑点）。
+    // ★★ 2026-12-14（raw via buffer）：raw 流的槽用 **buffer** 承载
+    //   （纹理 -> 私有 staging buffer -> DMA -> 共享 buffer；任何尺寸都安全）。
+    const bool raw_mv = mgpu::fg::xm::tx::proto_is_raw(mgpu::fg::xm::kStreamMv);
+    const bool raw_dp = mgpu::fg::xm::tx::proto_is_raw(mgpu::fg::xm::kStreamDepth);
+    auto pitch256 = [](uint32_t wpx) { return (wpx * 4u + 255u) & ~255u; };
+    const uint64_t mv_raw_bytes = static_cast<uint64_t>(pitch256(w_s)) * h_s + 256ull;
+    const uint64_t dp_raw_bytes = mv_raw_bytes;
     const uint64_t mv_slot = codec_mv
         ? xm::align64k(mgpu::fg::LosslessCodecGpu::bytes(w_s, h_s))
-        : ((alloc_al(mvf_c, &al_mv, w_s, h_s) > g_layout.streams[xm::kStreamMv].slot_bytes)
-               ? align_up(alloc_al(mvf_c, &al_mv, w_s, h_s), al_mv)
-               : align_up(g_layout.streams[xm::kStreamMv].slot_bytes, al_mv));
+        : (raw_mv ? xm::align64k(mv_raw_bytes)
+                  : ((alloc_al(mvf_c, &al_mv, w_s, h_s) > g_layout.streams[xm::kStreamMv].slot_bytes)
+                         ? align_up(alloc_al(mvf_c, &al_mv, w_s, h_s), al_mv)
+                         : align_up(g_layout.streams[xm::kStreamMv].slot_bytes, al_mv)));
     const uint64_t dp_slot = codec_depth
         ? xm::align64k(mgpu::fg::LosslessCodecGpu::bytes(w_s, h_s))
-        : ((alloc_al(df_c, &al_dp, w_s, h_s) > g_layout.streams[xm::kStreamDepth].slot_bytes)
-               ? align_up(alloc_al(df_c, &al_dp, w_s, h_s), al_dp)
-               : align_up(g_layout.streams[xm::kStreamDepth].slot_bytes, al_dp));
+        : (raw_dp ? xm::align64k(dp_raw_bytes)
+                  : ((alloc_al(df_c, &al_dp, w_s, h_s) > g_layout.streams[xm::kStreamDepth].slot_bytes)
+                         ? align_up(alloc_al(df_c, &al_dp, w_s, h_s), al_dp)
+                         : align_up(g_layout.streams[xm::kStreamDepth].slot_bytes, al_dp)));
     const bool ui_on = g_layout.streams[xm::kStreamUi].slots != 0u;
     const uint32_t ui_slots = ui_on ? g_layout.streams[xm::kStreamUi].slots : 0u;
     // ★ 2026-12-12：H 模式的真实内容几何（槽分配 + 发布都必须用它）
@@ -1272,17 +1281,17 @@ bool ensure_slots_impl(uint32_t w, uint32_t h, DXGI_FORMAT mvf, DXGI_FORMAT df,
     g_c->streams[xm::kStreamDepth].slots = slots;
     g_c->streams[xm::kStreamDepth].width = w_s; g_c->streams[xm::kStreamDepth].height = h_s;
     g_c->streams[xm::kStreamDepth].format = static_cast<uint32_t>(df_c);
-    g_c->streams[xm::kStreamMv].codec = codec_mv ? 1u : 0u;
-    g_c->streams[xm::kStreamDepth].codec = codec_depth ? 1u : 0u;
+    g_c->streams[xm::kStreamMv].codec = codec_mv ? 1u : (raw_mv ? 2u : 0u);
+    g_c->streams[xm::kStreamDepth].codec = codec_depth ? 1u : (raw_dp ? 2u : 0u);
     // ★★ 2026-12-14（传输协议）：把**实际 lane** 发布出去，消费者据此选解码器。
     g_c->streams[xm::kStreamMv].lane = codec_mv
         ? (mgpu::fg::xm::tx::impl_is_fr(mgpu::fg::xm::kStreamMv)
                ? mgpu::fg::xm::kLaneFrCodec : mgpu::fg::xm::kLaneLegacyCodec)
-        : mgpu::fg::xm::kLaneRawTexture;
+        : (raw_mv ? mgpu::fg::xm::kLaneRawBuffer : mgpu::fg::xm::kLaneRawTexture);
     g_c->streams[xm::kStreamDepth].lane = codec_depth
         ? (mgpu::fg::xm::tx::impl_is_fr(mgpu::fg::xm::kStreamDepth)
                ? mgpu::fg::xm::kLaneFrCodec : mgpu::fg::xm::kLaneLegacyCodec)
-        : mgpu::fg::xm::kLaneRawTexture;
+        : (raw_dp ? mgpu::fg::xm::kLaneRawBuffer : mgpu::fg::xm::kLaneRawTexture);
     // patch 流（stream UI）：几何 = patch/输出尺寸；语义 = HUDless patch（不是游戏 UI）。
     // ★ 2026-12-12 修顺序 bug：`slot_w/slot_h` 原来在 `g_h_w/g_h_h` 计算**之前**发布 ⇒
     //   首次建布局时它们是 0（H 模式下之后再没写过）⇒ 消费端 `open_slots()` 用
@@ -1359,7 +1368,7 @@ bool ensure_slots_impl(uint32_t w, uint32_t h, DXGI_FORMAT mvf, DXGI_FORMAT df,
             }
             return true;
         };
-        if (codec_mv) {
+        if (codec_mv || raw_mv) {
             D3D12_RESOURCE_DESC bd{};
             bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
             bd.Width = mv_slot; bd.Height = 1; bd.DepthOrArraySize = 1; bd.MipLevels = 1;
@@ -1377,7 +1386,7 @@ bool ensure_slots_impl(uint32_t w, uint32_t h, DXGI_FORMAT mvf, DXGI_FORMAT df,
                 return false;
             }
         } else if (!place(g_c->streams[xm::kStreamMv].offset + static_cast<uint64_t>(i) * mv_slot, mvf_c, g_slot[i].mv, "slots: place mv fail")) return false;
-        if (codec_depth) {
+        if (codec_depth || raw_dp) {
             D3D12_RESOURCE_DESC bd{};
             bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
             bd.Width = dp_slot; bd.Height = 1; bd.DepthOrArraySize = 1; bd.MipLevels = 1;
@@ -2986,8 +2995,8 @@ void MGPU_PRODUCER_CALL api_present(void* queue_raw) {
             return (e != nullptr) && (e[0] == '1');
         }();
         const bool fuse_enc = fuse_enc_env && need_rsp &&
-                              (g_c->streams[xm::kStreamMv].codec != 0u) &&
-                              (g_c->streams[xm::kStreamDepth].codec != 0u) &&
+                              (g_c->streams[xm::kStreamMv].codec == 1u) &&
+                              (g_c->streams[xm::kStreamDepth].codec == 1u) &&
                               (mgpu::fg::mv_pick_mode() == 0u);
         const bool rsp_ok = need_rsp && g_rsp.ready() && !fuse_enc;
         // ★ 2026-12-12 诊断：codec 流绝不能走"重采样"分支 —— g_rsp 是纹理，
@@ -3073,7 +3082,9 @@ void MGPU_PRODUCER_CALL api_present(void* queue_raw) {
             return true;
         }();
         (void)s_fr_hooked;
-        const bool mv_codec_stream = (g_c->streams[xm::kStreamMv].codec != 0u);
+        // ★ 2026-12-14：codec 字段语义：0=纹理, 1=码流, 2=raw-buffer。
+        //   只有 1 才是"码流"，2 必须走 raw 提交（之前 !=0 会把 2 误判成码流）。
+        const bool mv_codec_stream = (g_c->streams[xm::kStreamMv].codec == 1u);
         // ★ 2026-12-13（TDR 防御，51 §7.4）：**没有 consumer 就不跑 codec**。
         //   三次 TDR 全落在 consumer 启动/退出窗口；`fr_codec.hlsl` 里 **0 个循环**
         //   ⇒ 不是 shader 活锁，而是 codec 的**单份共享 scratch**（e_hist/e_mask/e_out）
@@ -3181,44 +3192,21 @@ void MGPU_PRODUCER_CALL api_present(void* queue_raw) {
                 }
             }
         } else if (!mv_codec_stream) {
-            // ★★ 2026-12-14（MGPU_MV_RAW）：raw 纹理槽拷贝。槽的"声明状态"由消费者
-            //   在解/拷后还原成 COPY_DEST；首帧是 COMMON。这里必须显式迁移，
-            //   否则 CopyTextureRegion 在错误状态下执行（AMD 上会丢数据/移除设备）。
-            if (!use_pool) {
-                bar(mv_dst, g_slot_state[0][slot], D3D12_RESOURCE_STATE_COPY_DEST);
-                g_slot_state[0][slot] = D3D12_RESOURCE_STATE_COPY_DEST;
-            }
-            {
-                static int told_raw = 0;
-                if (told_raw < 3) { ++told_raw;
-                    char rb[200];
-                    std::snprintf(rb, sizeof(rb),
-                        "raw mv copy: slot=%u rsp=%d %ux%u -> %ux%u srcfmt=%d dstfmt=%d dst=%p",
-                        slot, rsp_ok ? 1 : 0, rsp_ok ? sw : g_pending.w,
-                        rsp_ok ? sh : g_pending.h, sw, sh,
-                        static_cast<int>(rsp_ok ? DXGI_FORMAT_R16G16_FLOAT : g_pending.mvf),
-                        static_cast<int>(mv_df), static_cast<void*>(mv_dst));
-                    dbg(rb);
-                }
-            }
-            // ★★ 2026-12-14（二分诊断）：MGPU_RAW_BIG=1 时绕过 g_rsp，直接从 4K MV
-            //   取 (sw,sh) 的块拷进槽。用来判定"是 g_rsp 作为拷贝源的问题"还是"槽/消费端"。
-            static const bool s_raw_big = [] {
-                const char* e = std::getenv("MGPU_RAW_BIG");
-                return (e != nullptr) && (e[0] == '1');
-            }();
-            ID3D12Resource* rsrc = (rsp_ok && !s_raw_big) ? g_rsp.mv() : g_pending.mv;
-            if (rsp_ok && s_raw_big) {
-                bar(g_pending.mv, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
-            }
-            texcopy(rsrc, mv_dst,
-                    rsp_ok ? DXGI_FORMAT_R16G16_FLOAT : g_pending.mvf, mv_df,
-                    rsp_ok ? sw : g_pending.w, rsp_ok ? sh : g_pending.h);
-            if (rsp_ok && s_raw_big) {
-                bar(g_pending.mv, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
+            // ★★ 2026-12-14（raw via buffer，已下沉到 xm_tx_texture_win.cpp）：
+            //   纹理 -> 私有 staging buffer -> DMA -> 共享 buffer。
+            mgpu::fg::xm::tx::StreamIo raw_io{};
+            raw_io.list = list; raw_io.slot = slot;
+            raw_io.src = rsp_ok ? g_rsp.mv() : g_pending.mv;
+            raw_io.src_state = static_cast<uint32_t>(D3D12_RESOURCE_STATE_COPY_SOURCE);
+            raw_io.w = rsp_ok ? sw : g_pending.w;
+            raw_io.h = rsp_ok ? sh : g_pending.h;
+            raw_io.fmt = rsp_ok ? DXGI_FORMAT_R16G16_FLOAT : g_pending.mvf;
+            if (!mgpu::fg::xm::tx::texture_copy_mv(raw_io)) {
+                g_pending.valid = false;
+                ++g_m.fail_enc;
             }
         }
-        const bool dp_codec_stream = (g_c->streams[xm::kStreamDepth].codec != 0u);
+        const bool dp_codec_stream = (g_c->streams[xm::kStreamDepth].codec == 1u);
         // ★ 2026-12-12 诊断：读回游戏给的 MV/Depth **源纹理**一块（第 150 帧后一次）
         {
             static int told_src = 0;
@@ -3306,13 +3294,18 @@ void MGPU_PRODUCER_CALL api_present(void* queue_raw) {
         } else if (g_bisect == 2) {
             // bisect：码流槽里没有数据，不做纹理拷贝（那会是非法 CopyTextureRegion）
         } else {
-            if (!dp_codec_stream && !use_pool) {
-                bar(dp_dst, g_slot_state[1][slot], D3D12_RESOURCE_STATE_COPY_DEST);
-                g_slot_state[1][slot] = D3D12_RESOURCE_STATE_COPY_DEST;
+            // ★★ 2026-12-14（raw via buffer，已下沉）：depth 同样走 staging buffer + DMA。
+            mgpu::fg::xm::tx::StreamIo raw_io{};
+            raw_io.list = list; raw_io.slot = slot;
+            raw_io.src = rsp_ok ? g_rsp.dep() : g_pending.dp;
+            raw_io.src_state = static_cast<uint32_t>(D3D12_RESOURCE_STATE_COPY_SOURCE);
+            raw_io.w = rsp_ok ? sw : g_pending.w;
+            raw_io.h = rsp_ok ? sh : g_pending.h;
+            raw_io.fmt = rsp_ok ? DXGI_FORMAT_R32_FLOAT : g_pending.df;
+            if (!mgpu::fg::xm::tx::texture_copy_dp(raw_io)) {
+                g_pending.valid = false;
+                ++g_m.fail_enc;
             }
-            texcopy(rsp_ok ? g_rsp.dep() : g_pending.dp, dp_dst,
-                    rsp_ok ? DXGI_FORMAT_R32_FLOAT : g_pending.df, dp_df,
-                    rsp_ok ? sw : g_pending.w, rsp_ok ? sh : g_pending.h);
         }
         // ---- H 车道（默认）：HUDless 降采样+PQ -> 码流 -> 槽，**present 之后**跑 ----
         //   渲染卡帧内 0 个 pass（H 也是本帧产物，但和 depth 一样有 ~1ms 的读窗口）。
@@ -3962,6 +3955,10 @@ void on_teardown_request() {
     g_fr_stage[1].Reset();
     g_fr_stage_bytes[0] = 0ull;
     g_fr_stage_bytes[1] = 0ull;
+    g_raw_stage[0].Reset();
+    g_raw_stage[1].Reset();
+    g_raw_stage_bytes[0] = 0ull;
+    g_raw_stage_bytes[1] = 0ull;
     g_slw = 0u; g_slh = 0u;
     g_hmvf = DXGI_FORMAT_UNKNOWN;
     g_hdf  = DXGI_FORMAT_UNKNOWN;
@@ -4009,5 +4006,53 @@ bool legacy_encode(ID3D12GraphicsCommandList* list, int stage_idx, int stream, u
                                  static_cast<D3D12_RESOURCE_STATES>(src_state), fmt, dst, w, h);
 }
 void note_enc_fail() { ++g_m.fail_enc; }
+ID3D12Resource* ensure_raw_stage(int stream, uint64_t bytes) {
+    if (stream < 0 || stream > 1 || bytes == 0ull || g_dev == nullptr) { return nullptr; }
+    if (g_raw_stage[stream] != nullptr && g_raw_stage_bytes[stream] >= bytes) {
+        return g_raw_stage[stream].Get();
+    }
+    g_raw_stage[stream].Reset();
+    D3D12_HEAP_PROPERTIES hp{}; hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+    D3D12_RESOURCE_DESC bd{};
+    bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    bd.Width = (bytes + 65535ull) & ~65535ull;
+    bd.Height = 1; bd.DepthOrArraySize = 1; bd.MipLevels = 1;
+    bd.Format = DXGI_FORMAT_UNKNOWN; bd.SampleDesc.Count = 1;
+    bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    if (FAILED(g_dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &bd,
+            D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&g_raw_stage[stream])))) {
+        g_raw_stage_bytes[stream] = 0ull;
+        return nullptr;
+    }
+    g_raw_stage_bytes[stream] = bd.Width;
+    return g_raw_stage[stream].Get();
+}
+void bar(ID3D12GraphicsCommandList* list, ID3D12Resource* r,
+         uint32_t before, uint32_t after) {
+    if (list == nullptr || r == nullptr || before == after) { return; }
+    D3D12_RESOURCE_BARRIER t{};
+    t.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    t.Transition.pResource = r;
+    t.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+    t.Transition.StateBefore = static_cast<D3D12_RESOURCE_STATES>(before);
+    t.Transition.StateAfter  = static_cast<D3D12_RESOURCE_STATES>(after);
+    list->ResourceBarrier(1, &t);
+}
+void tex_to_buf(ID3D12GraphicsCommandList* list, ID3D12Resource* tex,
+                ID3D12Resource* buf, DXGI_FORMAT fmt, uint32_t w, uint32_t h,
+                uint32_t pitch) {
+    if (list == nullptr || tex == nullptr || buf == nullptr) { return; }
+    D3D12_TEXTURE_COPY_LOCATION sc{};
+    sc.pResource = tex; sc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX; sc.SubresourceIndex = 0;
+    D3D12_TEXTURE_COPY_LOCATION dc{};
+    dc.pResource = buf; dc.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+    dc.PlacedFootprint.Offset = 0;
+    dc.PlacedFootprint.Footprint.Format = fmt;
+    dc.PlacedFootprint.Footprint.Width = w;
+    dc.PlacedFootprint.Footprint.Height = h;
+    dc.PlacedFootprint.Footprint.Depth = 1;
+    dc.PlacedFootprint.Footprint.RowPitch = pitch;
+    list->CopyTextureRegion(&dc, 0, 0, 0, &sc, nullptr);
+}
 }  // namespace mgpu::fg::xm::tx::detail
 
