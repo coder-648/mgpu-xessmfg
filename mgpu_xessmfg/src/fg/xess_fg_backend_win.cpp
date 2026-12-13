@@ -536,8 +536,16 @@ bool XessFgBackend::present(uint32_t sync_interval) {
     //   取不到 waitable（链没带 flag）就跳过，行为回退到原样（A/B 安全）。
     //   ★ 路线 A / M2：上游 sdk_pacing 接管时**必须**关掉这道闸 —— 上游的 flip queue 自己
     //     在 presentation queue 上排 gate，两个门控叠在一起就是"双门控"（计划 §5 明令禁止）。
+    // ★★ 2026-12-13（对照 lock_frame）：它的 Present(0) 前**不等任何 waitable**，
+    //   靠 `frameRenderTime`（pinned to m vblanks）让 XeFG 自己 pacing，实测 total 4-8ms。
+    //   我们这里等 waitable ⇒ 每帧 ~8.3ms（k=2 两帧 16.7ms）⇒ present 25ms。
+    //   `MGPU_PRESENT_NOWAIT=1` 关闭这道门控（与 floor / 库 pacing 二选一，别叠加）。
+    static const bool s_nowait = [] {
+        const char* e = std::getenv("MGPU_PRESENT_NOWAIT");
+        return (e != nullptr) && (e[0] == '1');
+    }();
     if (impl_->frameWaitable != nullptr && !impl_->upstream_live &&
-        !xefg_pacing::frame_meter_live()) {
+        !xefg_pacing::frame_meter_live() && !s_nowait) {
         (void)WaitForSingleObject(impl_->frameWaitable, 200u);
     }
     // §26.20：**只有 swapchain 真的带 ALLOW_TEARING 时才传该 flag**（否则 DXGI 直接
