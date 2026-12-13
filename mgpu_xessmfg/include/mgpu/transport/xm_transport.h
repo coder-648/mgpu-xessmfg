@@ -18,6 +18,7 @@
 #pragma once
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 
@@ -105,6 +106,64 @@ inline bool plan_validate(TransportPlan& p) {
 inline bool plan_valid_proto(uint32_t p) { return p >= kSpCodec && p <= kSpResample; }
 inline bool plan_valid_impl(uint32_t i) { return i == kImplLegacy || i == kImplFr; }
 
+// ---- 端到端对齐：规范的 lane 映射 + 语义校验 + 规范化字符串 -----------------
+//   生产者与消费者**都**用这一份规则：lane 由 (protocol, impl) 唯一决定，
+//   两边日志打印同一个 plan_format() 字符串，机械 diff 即可确认对齐。
+inline uint32_t plan_lane(const StreamSpec& s) {
+    if (s.protocol == kSpCodec) {
+        return (s.impl == kImplFr) ? kLaneFrCodec : kLaneLegacyCodec;
+    }
+    if (s.protocol == kSpRawTexture) { return kLaneRawBuffer; }  // raw 统一 buffer 承载
+    if (s.protocol == kSpResample)   { return kLaneRawTexture; } // 降级：纹理拷贝
+    return kLaneUnknown;
+}
+
+// 语义校验（与 CRC 分开）：协议/实现/lane/几何/槽数是否自洽。
+//   err（可空）返回第一条失败原因，便于两端打印同一个理由。
+inline bool plan_check(const TransportPlan& p, const char** err) {
+    auto fail = [&](const char* e) { if (err != nullptr) { *err = e; } return false; };
+    if (p.magic != kPlanMagic)   { return fail("magic"); }
+    if (p.version != kPlanVersion) { return fail("version"); }
+    if (p.count != kStreamCount) { return fail("count"); }
+    static const char* kNames[kStreamCount] = { "mv", "dp", "ui" };
+    for (uint32_t i = 0; i < kStreamCount; ++i) {
+        const StreamSpec& s = p.s[i];
+        (void)kNames;
+        if (!plan_valid_proto(s.protocol)) { return fail("protocol"); }
+        if (!plan_valid_impl(s.impl))      { return fail("impl"); }
+        // fr 只对 codec 有意义；raw/resample 必须 legacy（impl 字段无意义但必须规范）
+        if (s.protocol != kSpCodec && s.impl != kImplLegacy) { return fail("impl-not-codec"); }
+        if (s.pct > 100u)                  { return fail("pct"); }
+        if (s.slots > kMaxSlots)           { return fail("slots"); }
+        if ((s.width == 0u) != (s.height == 0u)) { return fail("wh-pair"); }
+        if (s.width != 0u && (s.width < 64u || s.height < 64u)) { return fail("wh-min"); }
+        if (plan_lane(s) == kLaneUnknown)  { return fail("lane"); }
+    }
+    if (err != nullptr) { *err = "ok"; }
+    return true;
+}
+
+// 规范化字符串（两端日志必须完全一致；用于机械比对）。
+//   mv(p1 i0 w0 h0 pc100 sl16 f0 L1) dp(...) ui(...)
+inline void plan_format(const TransportPlan& p, char* out, size_t n) {
+    if (out == nullptr || n == 0u) { return; }
+    out[0] = '\0';
+    const char* names[kStreamCount] = { "mv", "dp", "ui" };
+    size_t used = 0;
+    for (uint32_t i = 0; i < kStreamCount; ++i) {
+        const StreamSpec& s = p.s[i];
+        const int w = std::snprintf(out + used, (used < n) ? (n - used) : 0u,
+                                    "%s(p%u i%u w%u h%u pc%u sl%u f%u L%u)%s",
+                                    names[i], s.protocol, s.impl, s.width, s.height,
+                                    s.pct, s.slots, s.flags, plan_lane(s),
+                                    (i + 1u < kStreamCount) ? " " : "");
+        if (w <= 0) { break; }
+        used += static_cast<size_t>(w);
+        if (used >= n) { return; }
+    }
+}
+
+
 inline StreamProtocol sp_from_name(const char* v, StreamProtocol def) {
     if (v == nullptr || v[0] == '\0') { return def; }
     if (_stricmp(v, "codec") == 0) { return kSpCodec; }
@@ -140,7 +199,10 @@ inline TransportPlan plan_from_env() {
 
     StreamProtocol mv_p = all_resample ? kSpResample : (mv_raw ? kSpRawTexture : kSpCodec);
     StreamProtocol dp_p = all_resample ? kSpResample : (mv_raw ? kSpRawTexture : kSpCodec);
-    StreamProtocol ui_p = all_resample ? kSpResample : kSpCodec;
+    // ★ 2026-12-14（端到端对齐）：canonical 的 H 车道把**降采样 HUDless 纹理**直接
+    //   拷进 UI 槽（codec=0），所以 UI 的默认协议必须是 raw，计划才是"真话"。
+    //   需要码流 patch 时显式 MGPU_UI_PROTO=codec（生产者会切到 encode_patch 路径）。
+    StreamProtocol ui_p = all_resample ? kSpResample : kSpRawTexture;
     if (const char* e = std::getenv("MGPU_TRANSPORT_MODE")) {
         if (_stricmp(e, "raw") == 0 || _stricmp(e, "texture") == 0) {
             mv_p = dp_p = kSpRawTexture;
@@ -156,6 +218,13 @@ inline TransportPlan plan_from_env() {
     p.s[kStreamDepth].impl     = impl_from_name(std::getenv("MGPU_DP_IMPL"), dp_impl);
     p.s[kStreamUi].protocol    = sp_from_name(std::getenv("MGPU_UI_PROTO"), ui_p);
     p.s[kStreamUi].impl        = impl_from_name(std::getenv("MGPU_UI_IMPL"), ui_impl);
+
+    // ★ 规范化：非码流（raw/resample）没有 impl 语义 -> 一律 legacy。
+    //   （否则 MGPU_FR_CODEC=d 之类会给 raw 流留下 impl=fr，计划自相矛盾；
+    //     plan_check() 会直接拒绝。）
+    for (uint32_t i = 0; i < kStreamCount; ++i) {
+        if (p.s[i].protocol != kSpCodec) { p.s[i].impl = kImplLegacy; }
+    }
 
     // 尺寸/比例（0 = 自动）。兼容 MGPU_MV_SCALE_PCT 作用于 MV/DP 两条。
     if (const char* e = std::getenv("MGPU_MV_SCALE_PCT")) {

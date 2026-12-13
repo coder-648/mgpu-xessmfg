@@ -55,17 +55,15 @@ void poll(mgpu::DfSync* sync) {
     p.crc = sync->tp_plan_crc;
 
     bool ok = plan_validate(p);
-    if (ok) {
-        for (uint32_t i = 0; i < kStreamCount; ++i) {
-            if (!plan_valid_proto(p.s[i].protocol) || !plan_valid_impl(p.s[i].impl)) { ok = false; }
-        }
-    }
+    const char* why = "crc";
+    if (ok) { ok = plan_check(p, &why); }
     if (!ok) {
+        char pb[320]; plan_format(p, pb, sizeof(pb));
         g_plan_req = req;
         sync->tp_plan_ack = req;
         sync->tp_plan_state = kTpStateRejected;
-        std::printf("[tx] REJECTED consumer plan (req=0x%llX crc=0x%08X)\n",
-                    static_cast<unsigned long long>(req), sync->tp_plan_crc);
+        std::printf("[tx] REJECTED consumer plan: %s (req=0x%llX crc=0x%08X) plan=%s\n",
+                    why, static_cast<unsigned long long>(req), sync->tp_plan_crc, pb);
         std::fflush(stdout);
         return;
     }
@@ -87,7 +85,8 @@ void poll(mgpu::DfSync* sync) {
         sync->tp_plan_ack = req;
         sync->tp_plan_state = kTpStateApplied;
         MemoryBarrier();
-        std::printf("[tx] consumer plan == current -> no relayout\n");
+        char pb[320]; plan_format(g_plan, pb, sizeof(pb));
+        std::printf("[tx] consumer plan == current -> no relayout plan=%s\n", pb);
         std::fflush(stdout);
         return;
     }
@@ -100,13 +99,16 @@ void poll(mgpu::DfSync* sync) {
     sync->tp_plan_gen = sync->tp_plan_gen + 1u;
     MemoryBarrier();
 
-    std::printf("[tx] applied plan: mv(proto=%u impl=%u %ux%u pct=%u slots=%u) "
-                "dp(proto=%u impl=%u) ui(proto=%u impl=%u)\n",
-                g_plan.s[kStreamMv].protocol, g_plan.s[kStreamMv].impl,
-                g_plan.s[kStreamMv].width, g_plan.s[kStreamMv].height,
-                g_plan.s[kStreamMv].pct, g_plan.s[kStreamMv].slots,
-                g_plan.s[kStreamDepth].protocol, g_plan.s[kStreamDepth].impl,
-                g_plan.s[kStreamUi].protocol, g_plan.s[kStreamUi].impl);
+    {
+        char pb[320]; plan_format(g_plan, pb, sizeof(pb));
+        std::printf("[tx] applied plan: mv(proto=%u impl=%u %ux%u pct=%u slots=%u) "
+                    "dp(proto=%u impl=%u) ui(proto=%u impl=%u) PLAN=%s\n",
+                    g_plan.s[kStreamMv].protocol, g_plan.s[kStreamMv].impl,
+                    g_plan.s[kStreamMv].width, g_plan.s[kStreamMv].height,
+                    g_plan.s[kStreamMv].pct, g_plan.s[kStreamMv].slots,
+                    g_plan.s[kStreamDepth].protocol, g_plan.s[kStreamDepth].impl,
+                    g_plan.s[kStreamUi].protocol, g_plan.s[kStreamUi].impl, pb);
+    }
     std::fflush(stdout);
 
     on_relayout_request();

@@ -392,3 +392,49 @@ Execute）、H 车道、UI patch、DMA bulk copy、设备丢失诊断。原函�
 | raw（buffer） | 4096/4096 | 101.0 | 0 | 1 |
 
 主文件：1400 -> **576 行**（累计 3897 -> 576，仅剩早退门 + 选槽 + 编排 + API 表）。
+
+## 15. 2026-12-14 第十步：协议端到端对齐（可机械验证）
+
+### 15.1 一份规则，三处打印
+
+`xm_transport.h` 新增三个纯函数（两端共用）：
+
+| 函数 | 作用 |
+|---|---|
+| `plan_lane(spec)` | **唯一**的 (protocol, impl) -> lane 映射（codec/legacy=1, codec/fr=2, resample=3, raw=4） |
+| `plan_check(p, &why)` | 语义校验：协议/实现/lane/pct/slots/几何自洽；返回第一条原因 |
+| `plan_format(p, buf, n)` | 规范化字符串：`mv(p1 i0 w0 h0 pc0 sl0 f0 L1) ...` |
+
+三处日志（字段顺序完全一致，`L<n>` 直接可比）：
+
+```
+[host] plan:            mv(... L1) dp(... L2) ui(... L4)      // 消费者组计划（先校验）
+[tx] applied plan: ...  PLAN=mv(... L1) dp(... L2) ui(... L4)  // 生产者应用后回读
+[rx] streams:           mv(... L1) dp(... L2) ui(... L4)      // 消费者按控制块解析的视图
+```
+
+机械比对（复现台）：
+```bash
+grep -o 'PLAN=.*' prod.out | head -1
+grep -o '\[rx\] streams:.*' cons.log | head -1
+# 两行的 L 值必须逐项一致；不一致即协议错位
+```
+
+### 15.2 对齐检查抓到的两个真实缺陷
+
+1. **UI 流计划不真**：默认计划把 UI 声明成 codec，但 canonical 的 H 车道实际把
+   降采样 HUDless **纹理**拷进 UI 槽（codec=0）。现在默认 `ui_p = kSpRawTexture`，
+   生产者 `codec_ui` 完全由计划的 UI 协议决定（`MGPU_UI_PROTO=codec` 才走码流），
+   lane 也统一由 `plan_lane()` 发布。
+2. **raw + FR 的 impl 矛盾**：`MGPU_FR_CODEC=d` 会给 raw 流留下 `impl=fr`，
+   计划自相矛盾（生产者一直默默忽略）。`plan_from_env()` 现在做规范化：
+   非码流一律 `impl=legacy`；`plan_check()` 作为硬门槛在生产者侧拒绝坏计划。
+
+### 15.3 回归（对齐后）
+
+| 配置 | 计划/host | 生产者 applied | 消费者 rx | MV/DP | 输出 |
+|---|---|---|---|---|---|
+| 默认 | mv L1 dp L2 ui L4 | 同左 | 同左 | 4096/4096 | 99.0 |
+| raw | mv L4 dp L4 ui L4 | 同左 | 同左 | 4096/4096 | 97.9 |
+
+均 0 DEVICE REMOVED、teardown 一次。

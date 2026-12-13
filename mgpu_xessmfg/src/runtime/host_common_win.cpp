@@ -25,6 +25,20 @@ namespace mgpu::host {
 //   幂等：只在第一次发送；生产者应用到新布局后回 tp_plan_ack 时打一行日志。
 void host_publish_plan(HostCtx& h) {
     if (h.sync == nullptr || h.tp_plan.magic != mgpu::fg::xm::kPlanMagic) { return; }
+    // ★ 端到端对齐（消费者侧）：发布前做语义校验，并打印**规范化字符串**；
+    //   生产者应用后会打印同一个 `PLAN=...`，两边机械 diff 即可证明协议一致。
+    if (!h.tp_plan_logged) {
+        const char* why = "ok";
+        char pb[320];
+        mgpu::fg::xm::plan_format(h.tp_plan, pb, sizeof(pb));
+        if (!mgpu::fg::xm::plan_check(h.tp_plan, &why)) {
+            std::printf("[host] PLAN INVALID: %s plan=%s\n", why, pb);
+            std::fflush(stdout);
+            return;
+        }
+        std::printf("[host] plan: %s\n", pb);
+        std::fflush(stdout);
+    }
     if (h.tp_plan_gen == 0ull) {
         h.tp_plan_gen = 1ull;
         h.sync->tp_plan_version = h.tp_plan.version;
@@ -53,8 +67,10 @@ void host_publish_plan(HostCtx& h) {
         std::fflush(stdout);
     } else if (!h.tp_plan_logged && h.sync->tp_plan_ack == h.sync->tp_plan_req) {
         h.tp_plan_logged = true;
-        std::printf("[host] plan applied by producer: state=%u gen=%u\n",
-                    h.sync->tp_plan_state, h.sync->tp_plan_gen);
+        char pb[320];
+        mgpu::fg::xm::plan_format(h.tp_plan, pb, sizeof(pb));
+        std::printf("[host] plan applied by producer: state=%u gen=%u PLAN=%s\n",
+                    h.sync->tp_plan_state, h.sync->tp_plan_gen, pb);
         std::fflush(stdout);
     }
 }

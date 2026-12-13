@@ -191,6 +191,27 @@ bool XmConsumer::init(ID3D12Device* device, const wchar_t* /*name*/) {
                 sizeof(xm::XmControl), sizeof(c_->frames_published),
                 sizeof(c_->frames), sizeof(c_->frames[0]),
                 static_cast<size_t>(offsetof(xm::XmControl, frames_published)));
+    // ★ 端到端对齐（消费者解析视图）：lane 由生产者按共享规则 plan_lane() 发布；
+    //   这里把 (proto/impl/lane/几何/槽数) 打出来，与 [host] plan / [tx] applied 的
+    //   `L<n>` 字段逐项比对即可确认协议一致。
+    {
+        char b[288]; size_t used = 0u;
+        const char* nm[3] = { "mv", "dp", "ui" };
+        for (uint32_t i = 0; i < 3u && used < sizeof(b); ++i) {
+            const xm::XmStreamShared& ss = c_->streams[i];
+            const uint32_t proto = (ss.lane == 1u || ss.lane == 2u) ? 1u
+                                 : (ss.lane == 3u || ss.lane == 4u) ? 2u : 0u;
+            const uint32_t impl = (ss.lane == 2u) ? 1u : 0u;
+            const int w = std::snprintf(b + used, sizeof(b) - used,
+                                        "%s(p%u i%u %ux%u sl%u L%u)%s", nm[i], proto, impl,
+                                        ss.width, ss.height, ss.slots, ss.lane,
+                                        (i + 1u < 3u) ? " " : "");
+            if (w <= 0) { break; }
+            used += static_cast<size_t>(w);
+        }
+        std::printf("[rx] streams: %s\n", b);
+        std::fflush(stdout);
+    }
     // ---- v4 canonical 硬检查（13 §13.8）----
     //   不是"尽力兼容"：做不到就**直接告知**（打印原因 + unsupported()），由上层停在 1X。
     //   绝不允许悄悄退回纹理槽/降采样解码 —— 那是"测完再开"的降级方案。

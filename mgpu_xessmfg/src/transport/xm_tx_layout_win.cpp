@@ -487,7 +487,9 @@ bool ensure_slots_impl(uint32_t w, uint32_t h, DXGI_FORMAT mvf, DXGI_FORMAT df,
                                 : static_cast<uint32_t>(std::max<uint32_t>(64u, g_patch_h / g_h_div));
     // §27.9 / 13 §13.8：patch 流固定走无损码流；几何 = patch（输出）尺寸。
     // H 模式：H 流走 raw R10 纹理槽（省掉生产者编码 + 消费者解码两个 pass）
-    const bool codec_ui = ui_on && g_codec_on && !g_h_mode;
+    // ★ 计划即真话：UI 是否码流由 TransportPlan 决定（默认 raw = H 车道纹理拷贝）。
+    const bool codec_ui = ui_on && g_codec_on &&
+                          mgpu::fg::xm::tx::proto_is_codec(mgpu::fg::xm::kStreamUi);
     const uint64_t ui_slot = !ui_on ? 0ull
         : (codec_ui ? xm::align64k(mgpu::fg::LosslessCodecGpu::bytes(g_patch_w, g_patch_h))
                     // raw：按**内容几何**算，不能再按渲染尺寸（DLSS 性能档会溢出）
@@ -547,14 +549,12 @@ bool ensure_slots_impl(uint32_t w, uint32_t h, DXGI_FORMAT mvf, DXGI_FORMAT df,
     g_c->streams[xm::kStreamMv].codec = codec_mv ? 1u : (raw_mv ? 2u : 0u);
     g_c->streams[xm::kStreamDepth].codec = codec_depth ? 1u : (raw_dp ? 2u : 0u);
     // ★★ 2026-12-14（传输协议）：把**实际 lane** 发布出去，消费者据此选解码器。
-    g_c->streams[xm::kStreamMv].lane = codec_mv
-        ? (mgpu::fg::xm::tx::impl_is_fr(mgpu::fg::xm::kStreamMv)
-               ? mgpu::fg::xm::kLaneFrCodec : mgpu::fg::xm::kLaneLegacyCodec)
-        : (raw_mv ? mgpu::fg::xm::kLaneRawBuffer : mgpu::fg::xm::kLaneRawTexture);
-    g_c->streams[xm::kStreamDepth].lane = codec_depth
-        ? (mgpu::fg::xm::tx::impl_is_fr(mgpu::fg::xm::kStreamDepth)
-               ? mgpu::fg::xm::kLaneFrCodec : mgpu::fg::xm::kLaneLegacyCodec)
-        : (raw_dp ? mgpu::fg::xm::kLaneRawBuffer : mgpu::fg::xm::kLaneRawTexture);
+    // ★ 用**共享规则** plan_lane() 发布 lane：消费者/两端日志用的是同一份映射，
+    //   任何一端改动都会在 `[host] plan` / `[tx] applied` / `[rx] streams` 三行里暴露。
+    g_c->streams[xm::kStreamMv].lane =
+        mgpu::fg::xm::plan_lane(mgpu::fg::xm::tx::spec(mgpu::fg::xm::kStreamMv));
+    g_c->streams[xm::kStreamDepth].lane =
+        mgpu::fg::xm::plan_lane(mgpu::fg::xm::tx::spec(mgpu::fg::xm::kStreamDepth));
     // patch 流（stream UI）：几何 = patch/输出尺寸；语义 = HUDless patch（不是游戏 UI）。
     // ★ 2026-12-12 修顺序 bug：`slot_w/slot_h` 原来在 `g_h_w/g_h_h` 计算**之前**发布 ⇒
     //   首次建布局时它们是 0（H 模式下之后再没写过）⇒ 消费端 `open_slots()` 用
@@ -581,10 +581,8 @@ bool ensure_slots_impl(uint32_t w, uint32_t h, DXGI_FORMAT mvf, DXGI_FORMAT df,
     g_c->streams[xm::kStreamUi].height = g_h_mode ? g_h_h : g_patch_h;
     g_c->streams[xm::kStreamUi].format = (uint32_t)DXGI_FORMAT_R10G10B10A2_UNORM;
     g_c->streams[xm::kStreamUi].codec = codec_ui ? 1u : 0u;
-    g_c->streams[xm::kStreamUi].lane = codec_ui
-        ? (mgpu::fg::xm::tx::impl_is_fr(mgpu::fg::xm::kStreamUi)
-               ? mgpu::fg::xm::kLaneFrCodec : mgpu::fg::xm::kLaneLegacyCodec)
-        : mgpu::fg::xm::kLaneRawTexture;
+    g_c->streams[xm::kStreamUi].lane =
+        mgpu::fg::xm::plan_lane(mgpu::fg::xm::tx::spec(mgpu::fg::xm::kStreamUi));
     g_c->streams[xm::kStreamHudless].offset = 0;
 
     g_c->streams[xm::kStreamHudless].slot_size = dh_slot;
