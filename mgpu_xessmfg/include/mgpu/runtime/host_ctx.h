@@ -58,6 +58,7 @@
 #include "mgpu/runtime/k_planner.h"         // 33：参数化升 k 规划器（预限帧→到位再升 k）
 #include "mgpu/runtime/k_gear_sw.h"         // 34：FSR-lane 倍率调节器（固定 H + cap=H/k）
 #include "mgpu/runtime/k_band_vsync.h"      // 39 §2 V2：vsync 带 k 环（非 VRR 版）
+#include "mgpu/transport/xm_transport.h"   // ★ 2026-12-14：传输协议（消费者选择/握手发布）
 #include "mgpu/runtime/vblank_pll.h"        // 39 §2 V1：名义 vblank 锁相（迟到跳格，绝不补帧）
 #include "mgpu/runtime/prep_slot.h"         // 35 §3.3：深度 1 的"准备 → 呈现"交接
 #include "mgpu/runtime/cap.h"               // DfSync.cap -> w（决策输入）
@@ -383,6 +384,11 @@ struct HostCtx {
     uint32_t sess_member = 1u;           // sreg 里该渲染 worker 的成员 id
     uint64_t sreg_mm_ms  = 0;            // 影子/真值不一致的限速日志
     mgpu::DfSync* sync = nullptr;
+    // ★★ 2026-12-14（传输协议）：消费者在握手时把这份 spec 发给生产者；
+    //   两者按同一协议初始化（生产者的槽布局 + 双方的 lane/参数）。
+    mgpu::fg::xm::TransportSpec tp_spec{};
+    uint64_t tp_req_gen = 0;      // 0 = 还没发布；>0 = 已发（req = magic|gen）
+    bool     tp_logged  = false;  // 生产者 ack 打过了
     uint64_t ctl_ms = 0;
     uint64_t meas_start_ms = 0;
     double   w_s[4]{};

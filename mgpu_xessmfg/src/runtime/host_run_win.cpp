@@ -54,6 +54,9 @@ int host_run(const HostRunDesc& desc) {
     HostInitParams p;
     HostSetup      setup;
     HostCtx        h;
+    // ★★ 2026-12-14（传输协议）：消费者在这里选择传输形态（env 只是默认），
+    //   握手时由 host_publish_session 发布给生产者；双方按同一 spec 初始化。
+    h.tp_spec = mgpu::fg::xm::tp_from_env();
 
     int rc = host_init_params(p);
     if (rc != 0) { return rc; }

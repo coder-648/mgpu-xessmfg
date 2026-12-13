@@ -42,6 +42,7 @@
 #include "mgpu/fg/fr_codec_bridge_win.h"   // fr_codec（MGPU_FR_CODEC）
 #include "mgpu/fg/mv_upscale_win.h"   // §27.17 降尺寸传输用的联合重采样（任意 in/out 尺寸）
 #include "mgpu/fg/shader_cso.h"   // 构建期 CSO（颜色/UI/marker）
+#include "xm_tx_internal.h"       // 传输协议（消费者协商 -> lane/pct/slots）
 #include "mgpu_shared.h"                     // DfSync（12.6 方案 A 的 pace/ack 页）
 #include "mgpu/runtime/session.h"            // 33：会话/角色/动作表（生命周期 + 动作表）
 
@@ -117,7 +118,6 @@ mgpu::DfSync*  g_sync = nullptr;
 uint64_t       g_seen_session = 0;
 bool           g_pace_on = false;    // MGPU_PACE（按值解析，20.3）
 bool           g_codec_on = false;    // ★ 默认开（MGPU_CODEC 可关）
-bool           g_mvd_raw  = false;    // ★ 2026-12-14：MGPU_MV_RAW=1 -> MV/Depth 走 raw 纹理槽（不编/解码）
 uint64_t       g_frame_begin_us = 0; // frame_begin() 时间戳（P2-5 用）
 uint64_t       g_last_stats_ms = 0;
 mgpu::fg::ProducerPacer g_pacer;
@@ -1051,6 +1051,8 @@ bool ensure_slots_impl(uint32_t w, uint32_t h, DXGI_FORMAT mvf, DXGI_FORMAT df,
                 slots = static_cast<uint32_t>(n);
             }
         }
+        // ★ 2026-12-14（传输协议）：消费者握手时可以覆盖槽数（0 = 用 env/默认）。
+        if (mgpu::fg::xm::tx::g_slots != 0u) { slots = mgpu::fg::xm::tx::g_slots; }
         uint32_t k = 2u;
         if (g_sync != nullptr && g_sync->pace.valid == mgpu::kDfPaceClockValid &&
             g_sync->pace.k >= 1u) {
@@ -1070,14 +1072,14 @@ bool ensure_slots_impl(uint32_t w, uint32_t h, DXGI_FORMAT mvf, DXGI_FORMAT df,
     // ---- 传输形态（13 §13.8）----
     //   canonical：MV/depth/patch **全部**码流，100% 内容，独立队列，完整元数据。
     //   resample ：显式降级实验（MGPU_TRANSPORT=resample），才允许纹理槽/降采样。
-    const bool canonical = (g_transport == kTransportCodec);
+    const bool canonical = (mgpu::fg::xm::tx::g_kind == mgpu::fg::xm::kTpCodec);
     g_codec_on = canonical || env_bool("MGPU_CODEC", false);
-    // ★★ 2026-12-14（复现台实验）：MV/Depth 直接纹理槽（raw），不做编解码。
-    //   33% 时 MV/depth 各 3.6MB/帧（合计 7.2MB，30fps≈216MB/s，PCIe 25GB/s 完全够），
-    //   省掉生产者 encode + 消费者 decode；UI patch 仍走码流（canonical 不变）。
-    g_mvd_raw = env_bool("MGPU_MV_RAW", false);
-    const bool codec_mv    = g_codec_on && !g_mvd_raw;
-    const bool codec_depth = g_codec_on && !g_mvd_raw;
+    // ★★ 2026-12-14（传输协议）：MV/Depth 的形态完全由协商后的 lane 决定。
+    //   kTpCodec      : 码流槽（lane=legacy/fr 决定编码器）
+    //   kTpRawTexture : raw 纹理槽（无编解码）
+    //   kTpResample   : 升降采样纹理槽（degraded）
+    const bool codec_mv    = mgpu::fg::xm::tx::codec_mv_enabled();
+    const bool codec_depth = mgpu::fg::xm::tx::codec_dp_enabled();
     if (canonical) {
         dbg("transport: canonical = 100% + lossless codec (mv/depth/patch) + own queue");
     }
@@ -1125,12 +1127,16 @@ bool ensure_slots_impl(uint32_t w, uint32_t h, DXGI_FORMAT mvf, DXGI_FORMAT df,
     //   ★ 硬约束（XeSS-FG 开发者指南 795-801）：**MV 与 Depth 必须彼此同尺寸**
     //     （`resourceSize` 相等），所以两者共用下面这一个比例，**不能分开设档**；
     //     但它们**不必**等于后缓冲 —— 指南明确"低分辨率 MV 是默认且推荐"。
-    static uint32_t g_scale_pct = 0u;
-    if (g_scale_pct == 0u) {
-        uint32_t pct = 0u;
-        if (const char* e = std::getenv("MGPU_MV_SCALE_PCT")) {
-            const int v = std::atoi(e);
-            if (v >= 25 && v <= 100) { pct = static_cast<uint32_t>(v); }
+    // ★★ 2026-12-14（传输协议）：协商的 mv_pct 优先；否则 env；否则按输出分辨率自动。
+    //   注意：不能再用 static 缓存 —— 协议切换/重建布局时必须重新计算。
+    uint32_t g_scale_pct = 0u;
+    {
+        uint32_t pct = mgpu::fg::xm::tx::g_mv_pct;
+        if (pct == 0u) {
+            if (const char* e = std::getenv("MGPU_MV_SCALE_PCT")) {
+                const int v = std::atoi(e);
+                if (v >= 25 && v <= 100) { pct = static_cast<uint32_t>(v); }
+            }
         }
         const bool forced = (pct != 0u);
         if (!forced) {
@@ -1140,15 +1146,19 @@ bool ensure_slots_impl(uint32_t w, uint32_t h, DXGI_FORMAT mvf, DXGI_FORMAT df,
             else                         { pct = 50u; }   // 中间 -> 折半
         }
         g_scale_pct = pct;
-        char sb[160];
-        std::snprintf(sb, sizeof(sb),
-                      "slots: mv/depth content = %u%% of render (%s%s, %ux%u)",
-                      g_scale_pct,
-                      (g_scale_pct >= 100u) ? "fine" :
-                      (g_scale_pct >= 50u)  ? "middle" : "coarse",
-                      forced ? ", forced" : ", auto",
-                      w, h);
-        dbg(sb);
+        static uint32_t s_last_pct = 0xFFFFFFFFu;
+        if (s_last_pct != g_scale_pct) {
+            s_last_pct = g_scale_pct;
+            char sb[160];
+            std::snprintf(sb, sizeof(sb),
+                          "slots: mv/depth content = %u%% of render (%s%s, %ux%u)",
+                          g_scale_pct,
+                          (g_scale_pct >= 100u) ? "fine" :
+                          (g_scale_pct >= 50u)  ? "middle" : "coarse",
+                          forced ? ", forced" : ", auto",
+                          w, h);
+            dbg(sb);
+        }
     }
     const uint32_t w_s = (g_scale_pct >= 100u) ? w
         : static_cast<uint32_t>(std::max<int64_t>(1, (static_cast<int64_t>(w) * g_scale_pct) / 100));
@@ -1254,6 +1264,11 @@ bool ensure_slots_impl(uint32_t w, uint32_t h, DXGI_FORMAT mvf, DXGI_FORMAT df,
     g_c->streams[xm::kStreamDepth].format = static_cast<uint32_t>(df_c);
     g_c->streams[xm::kStreamMv].codec = codec_mv ? 1u : 0u;
     g_c->streams[xm::kStreamDepth].codec = codec_depth ? 1u : 0u;
+    // ★★ 2026-12-14（传输协议）：把**实际 lane** 发布出去，消费者据此选解码器。
+    g_c->streams[xm::kStreamMv].lane =
+        codec_mv ? mgpu::fg::xm::tx::g_mv_lane : mgpu::fg::xm::kLaneRawTexture;
+    g_c->streams[xm::kStreamDepth].lane =
+        codec_depth ? mgpu::fg::xm::tx::g_dp_lane : mgpu::fg::xm::kLaneRawTexture;
     // patch 流（stream UI）：几何 = patch/输出尺寸；语义 = HUDless patch（不是游戏 UI）。
     // ★ 2026-12-12 修顺序 bug：`slot_w/slot_h` 原来在 `g_h_w/g_h_h` 计算**之前**发布 ⇒
     //   首次建布局时它们是 0（H 模式下之后再没写过）⇒ 消费端 `open_slots()` 用
@@ -1280,6 +1295,8 @@ bool ensure_slots_impl(uint32_t w, uint32_t h, DXGI_FORMAT mvf, DXGI_FORMAT df,
     g_c->streams[xm::kStreamUi].height = g_h_mode ? g_h_h : g_patch_h;
     g_c->streams[xm::kStreamUi].format = (uint32_t)DXGI_FORMAT_R10G10B10A2_UNORM;
     g_c->streams[xm::kStreamUi].codec = codec_ui ? 1u : 0u;
+    g_c->streams[xm::kStreamUi].lane =
+        codec_ui ? mgpu::fg::xm::tx::g_ui_lane : mgpu::fg::xm::kLaneRawTexture;
     g_c->streams[xm::kStreamHudless].offset = 0;
 
     g_c->streams[xm::kStreamHudless].slot_size = dh_slot;
@@ -1931,6 +1948,8 @@ bool record_patch_on_title_list(ID3D12GraphicsCommandList* cl, uint32_t slot) {
 void MGPU_FG_CALL on_record(const MgpuFgFrame* f, void* /*user*/) {
     if (f == nullptr) { return; }
     ++g_dbg_rec;
+    // ★ 2026-12-14（传输协议）：记录路径也要应用协商（有些标题在没有 Present 时也记录）。
+    mgpu::fg::xm::tx::poll(g_sync);
     if ((g_dbg_rec % 240ull) == 0ull) {
         char b[320];
         std::snprintf(b, sizeof(b),
@@ -2521,6 +2540,9 @@ void MGPU_PRODUCER_CALL api_present(void* queue_raw) {
     // ★ 46：指标——每帧入口（含所有早退），并在返回前统一 `metrics_log_1s()`。
     ++g_m.frames;
     g_t_enter_us = qpc_us_now();
+    // ★★ 2026-12-14（传输协议）：消费者可能在运行中重新协商（换 mode/参数）。
+    //   放到最前面：若协议变了，本帧就按新 layout 重建（on_relayout_request）。
+    mgpu::fg::xm::tx::poll(g_sync);
     // 26_CONSUMER_V2 §26.5：on_record 已经被 credit 挡掉（mode 2 没有记录拷贝）。
     // 必须在 `!g_pending.valid` 的早退**之前**清标志，否则标志会残留到下一帧。
     if (g_credit_drop_frame) {
@@ -3072,7 +3094,7 @@ void MGPU_PRODUCER_CALL api_present(void* queue_raw) {
                 //   （全 0）⇒ XeFG 没有任何运动矢量，插值退化成交叉淡入/近似复制。
                 //   修法：fr 没开 MV 时走**旧 lossless codec**（消费端 `!fr_enabled(0)`
                 //   本来就用旧解码，两端一致），保证 MV 数据真的在流里。
-                const bool fr_mv_on = mgpu::fg::fr_enabled(0);
+                const bool fr_mv_on = mgpu::fg::xm::tx::codec_mv_is_fr();
                 bool fr_mv_ok = false;
                 bool fr_stage_ok = false, fr_enc_ok = false;
                 if (fr_mv_on) {
@@ -3231,22 +3253,35 @@ void MGPU_PRODUCER_CALL api_present(void* queue_raw) {
                 if (!codec_ready || !dp_fmt_ok || !g_codec.supports_encode(dp_f)) {
                     declare_unsupported(xm::kXmUnsupportedCodecFmt);
                 } else {
-                    const bool fr_dma_ok = g_dma_enabled && g_dma_copy_on && g_pending_copy_n < 4u;
-                    const bool fr_stage_ok = ensure_fr_stage(1, g_slot[slot].dp->GetDesc().Width);
-                    const bool fr_enc_ok = fr_stage_ok &&
-                        mgpu::fg::fr_encode(list, g_dev, dp_src, static_cast<uint32_t>(dp_st),
-                                            g_fr_stage[1].Get(), dp_w, dp_h,
-                                            /*depth=*/true, /*final_copy=*/false);
-                    const bool fr_dp_ok = fr_dma_ok && fr_enc_ok;
-                    if (fr_dp_ok && g_pending_copy_n < 4u) {
-                        PendingCopy& pc = g_pending_copy[g_pending_copy_n++];
-                        pc.stream = 1; pc.slot = slot;
-                        pc.dst    = g_slot[slot].dp.Get();
-                        pc.src    = g_fr_stage[1].Get();
-                        pc.bytes  = static_cast<uint64_t>(mgpu::fg::FrCodecGpu::tiles(dp_w, dp_h)) *
-                                    mgpu::fg::FrCodecGpu::kSlotWords * 4ull;
+                    // ★★ 2026-12-14（传输协议）：depth 的编码器由协商后的 lane 决定。
+                    const bool fr_dp_lane = mgpu::fg::xm::tx::codec_dp_is_fr();
+                    bool dp_ok = false;
+                    bool fr_dma_ok = false, fr_stage_ok = false, fr_enc_ok = false;
+                    if (!fr_dp_lane) {
+                        // lane = legacy：旧 LosslessCodecGpu（消费端同样走旧解码）
+                        dp_ok = encode_to_slot_staged(
+                            list, /*stage_idx=*/1, /*stream=*/1, slot, dp_src, dp_st,
+                            rsp_ok ? DXGI_FORMAT_R32_FLOAT : g_pending.df,
+                            g_slot[slot].dp.Get(), dp_w, dp_h);
+                        fr_enc_ok = dp_ok;
+                    } else {
+                        fr_dma_ok = g_dma_enabled && g_dma_copy_on && g_pending_copy_n < 4u;
+                        fr_stage_ok = ensure_fr_stage(1, g_slot[slot].dp->GetDesc().Width);
+                        fr_enc_ok = fr_stage_ok &&
+                            mgpu::fg::fr_encode(list, g_dev, dp_src, static_cast<uint32_t>(dp_st),
+                                                g_fr_stage[1].Get(), dp_w, dp_h,
+                                                /*depth=*/true, /*final_copy=*/false);
+                        dp_ok = fr_dma_ok && fr_enc_ok;
+                        if (dp_ok && g_pending_copy_n < 4u) {
+                            PendingCopy& pc = g_pending_copy[g_pending_copy_n++];
+                            pc.stream = 1; pc.slot = slot;
+                            pc.dst    = g_slot[slot].dp.Get();
+                            pc.src    = g_fr_stage[1].Get();
+                            pc.bytes  = static_cast<uint64_t>(mgpu::fg::FrCodecGpu::tiles(dp_w, dp_h)) *
+                                        mgpu::fg::FrCodecGpu::kSlotWords * 4ull;
+                        }
                     }
-                    if (!fr_dp_ok) {
+                    if (!dp_ok) {
                         // ★ 同 MV：绝不回退旧 codec（否则槽里混格式 ⇒ 消费端乱读）。
                         g_pending.valid = false;
                         ++g_m.fail_enc;
@@ -3706,6 +3741,12 @@ int MGPU_PRODUCER_CALL api_start(const void* fg_api) {
             g_transport = kTransportResample;
         }
     }
+    // ★★ 2026-12-14（传输协议）：env 只是"未协商前的默认"；消费者在握手时
+    //   通过 DfSync 的 tp_* 请求（mode + lane + pct + slots），tx::poll 应用后
+    //   g_kind/g_lane 就以消费者为准。这里先按 env 初始化一次。
+    mgpu::fg::xm::tx::init_from_env();
+    g_transport = (mgpu::fg::xm::tx::g_kind == mgpu::fg::xm::kTpResample)
+                      ? kTransportResample : kTransportCodec;
     g_codec_on = (g_transport == kTransportCodec) || env_bool("MGPU_CODEC", false);
     // H 车道：默认开（HUDless 和 depth 同一条 off-frame 车道）
     g_h_mode = env_bool("MGPU_H_MODE", true);
@@ -3868,3 +3909,30 @@ MgpuProducerApi g_api{ sizeof(MgpuProducerApi), MGPU_PRODUCER_VERSION,
 extern "C" __declspec(dllexport) MgpuProducerApi* MGPU_PRODUCER_CALL
 MgpuProducerGetApi(uint32_t, uint32_t) { return &g_api; }
 #endif  // _WIN32
+
+// ============================================================================
+//  传输协议（生产者侧）的布局重建回调。
+//  由 xm_tx_apply_win.cpp 的 poll() 在消费者请求新协议后调用：
+//    作废当前槽布局，下一次 on_record 会按新的 lane/pct/slots 走 start_slot_init。
+//  注意：这里只"作废"，不重建（重建必须在游戏线程的 on_record 里做）。
+// ============================================================================
+namespace mgpu::fg::xm::tx {
+void on_relayout_request() {
+    g_pending.valid = false;
+    // resample 是显式降级形态：它影响 patch/H 车道的既有 gate，需要同步 g_transport。
+    // raw 仍保持 codec 的 canonical 行为（UI patch + H 车道），所以不降级。
+    if (mgpu::fg::xm::tx::g_kind == mgpu::fg::xm::kTpResample) {
+        g_transport = kTransportResample;
+    }
+    if (g_c != nullptr) {
+        g_c->unsupported = 0u;
+        g_c->unsupported_reason = 0u;
+    }
+    InterlockedExchange(&g_slots_state, 0);
+    InterlockedExchange(&g_init_pending, 0);
+    g_slw = 0u;
+    g_slh = 0u;
+    dbg("tx: relayout requested (protocol change)");
+}
+}  // namespace mgpu::fg::xm::tx
+

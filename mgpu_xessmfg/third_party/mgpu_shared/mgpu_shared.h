@@ -678,6 +678,9 @@ inline constexpr const wchar_t* kConsumerPresentEvent = L"Local\\mgpu_df_consume
 // the producer had to Sleep(1) on df_presented_seq *inside the title's Present*, and the
 // 1-2 ms scheduler quantum landed straight on the game's frame time.
 inline constexpr const wchar_t* kDfAckEvent = L"Local\\mgpu_df_ack_v1";
+// df-v2：`DfSync.df_credit_flags` 的位标志 —— 消费者在 **Run** 态置位，表示
+// "本态允许生产者上 credit 闸"；Measure/1X/退出时清 0（回压关）。
+inline constexpr uint32_t kDfCreditPresented = 1u;
 
 // ============================================================================
 //  df-v2: dedicated synchronisation block
@@ -815,10 +818,6 @@ inline constexpr uint32_t kDfCapBindLimiter = 3;
 // v0.1.77: `DfSync::fg_valid` 的 magic。producer 在第一次写游戏侧 FG 门控时才置它，
 // 消费者看到它才相信 fg_enabled（老 producer 不写 -> 退回停发推断）。
 inline constexpr uint32_t kDfFgFlagValid    = 0x4E474646u;   // 'FFGN'
-// 26_CONSUMER_V2 §26.5：`DfSync::df_credit_flags` 位 —— 消费端确实在写
-// `df_presented_seq`（credit 的 consumed_seq）。老 consumer 不置它，生产端据此
-// **不启用** credit（free-run），所以两侧可以任意组合、不会死锁。
-inline constexpr uint32_t kDfCreditPresented = 1u;
 
 struct alignas(64) DfSync
 {
@@ -942,46 +941,50 @@ struct alignas(64) DfSync
         uint32_t k;
     } pace;
 
-    // ---- v0.2 / 26_CONSUMER_V2 §26.5：**producer credit**（追加字段）---------
-    // 追加在结构尾部：既有字段偏移全部不变，`kDfSyncVersion` 不升，老二进制照常
-    // 读写（它们只是看不到这几项）。credit 只在两侧都显式开启（`MGPU_CREDIT=1`）
-    // 时才真正生效，默认路径一个字节都不读。
-    //
-    // 消费端（A 线程）写：
-    //   df_presented_seq = 已“呈现或丢弃”的最大 pub_seq（单调；§26.14-2/3 禁止
-    //                      只写“呈现”，也禁止在 prep fence 之前推进）；
-    //   df_presented_qpc = 推进那一刻的 **QPC 微秒**（与 pub_qpc 同单位，用于
-    //                      估算 link 延迟；不用 present 间隔，§26.14-1）；
-    //   df_credit_flags  = kDfCreditPresented（能力位，最后写/只置不撤）。
-    // 生产端写（诊断，1/s）：
-    //   df_credit_stall    = credit 等待超时累计（§26.9：50ms 后丢帧继续）
-    //   df_credit_inflight = 当前 in_flight_max
-    //   df_credit_wait_us  = 最近一次 credit 等待时长（µs）
-    uint64_t df_presented_seq;
-    uint64_t df_presented_qpc;
-    uint32_t df_credit_flags;
-    uint32_t df_credit_stall;
-    uint32_t df_credit_inflight;
-    uint32_t df_credit_wait_us;
-    // ★ 独立"全程帧率上限"（消费者启动时写一次，0=关）。与 FG 限帧流程解耦：
-    //   生产者 limiter 取 max(FG目标 tick, 1e6·k/cap_max_hz)，保证**输出全程 ≤ cap_max_hz**
-    //   （1X/菜单/加载也不超过），从而面板恒在 VRR 区间。追加在尾部，旧偏移不变。
+    // ---- v0.1.18x（2026-12-13）：**限帧器专用 k** 与 **全程输出上限** ------------------
+    //   反压契约字段（消费者写、生产者读），见 docs/rewrite/33_ROLE_SESSION_CONTROL_PLANE.md：
+    //   · df_lim_k   升 k 之前的"预限帧"目标：限帧器用它算 fg_tick/cap_tick（0 = 回退 pace.k）。
+    //                消费者在 MEASURE/1X 期间只改它、不动库，避免每次开关都重建 XeFG 资源。
+    //   · cap_max_hz 会话常量（面板/限帧 Hz，0 = 关）：任意状态（含 1X/菜单）输出都 ≤ 它，
+    //                限帧器用它派生 cap = cap_max_hz / k，防止 k·in > cap 的超供。
+    //   追加在末尾 ⇒ 已有字段偏移不变，按本文件既有约定**不升 kDfSyncVersion**。
+    uint32_t df_lim_k;
     uint32_t cap_max_hz;
 
-    // ★★ 握手（连接时一次，standard entry；追加尾部，旧偏移不变）：
-    //   consumer 写 cap_max_hz + hs_k_init + hs_action，然后 hs_req++；
-    //   producer 读到 hs_req 变化（并已按此帧 pace 应用上限/初始档）后置 hs_ack=hs_req。
-    //   consumer 等到 hs_ack==hs_req 再进入常规 measure/run —— 保证"连上先把基线(上限/初始k/动作)落实"。
-    //   hs_action: 0 = 据 fg 门进入 FG(measure/run)；1 = 游戏 FG 关，走 1X 直通(仅受 cap 限)。
-    uint32_t hs_req;        // consumer 每次发起握手 +1（0 = 尚未握手）
-    uint32_t hs_ack;        // producer 已应用到的最新 hs_req
-    uint32_t hs_action;     // 0=FG, 1=1X（握手时由游戏 fg 门决定）
-    uint32_t hs_k_init;     // 握手确定的初始档（限帧基准；run 前 measure 可再改）
+    // ---- v0.1.18x：**回压/信用**与**会话握手**字段（同样追加在末尾，偏移不变）--------
+    //   · cred_*：credit 门的实时状态（消费者写、生产者读）—— 这就是"双卡链路回压"的
+    //     观测面：flags(开/关) / inflight(在飞) / stall(被门挡住的次数) / wait_us(累计等待)。
+    //   · df_presented_*：消费者已呈现的序号与 QPC（从 mailbox 挪进来，便于一次读全）。
+    //   · hs_*：会话握手（消费者发 req/action/k_init，生产者回 ack）。
+    uint32_t df_credit_flags;
+    uint32_t df_credit_inflight;
+    uint32_t df_credit_stall;
+    uint32_t df_credit_wait_us;
+    uint64_t df_presented_seq;
+    uint64_t df_presented_qpc;
+    uint32_t hs_req;
+    uint32_t hs_ack;
+    uint32_t hs_action;
+    uint32_t hs_k_init;
 
-    // 33：限帧器专用 k（与 FG 实际 k 解耦）。0=回退 pace.k。
-    //   生产者 fg_tick/cap_tick 用它 → 可在"FG 仍按 k_cur 出图"时，先把输入预限到 cap/df_lim_k，
-    //   等输入到位再升 FG 的 k，避免 k×输入瞬时超 cap。追加尾部，旧偏移不变。
-    uint32_t df_lim_k;
+    // ---- 传输协议协商（消费者写请求，生产者回 ack；追加在末尾，偏移不变）--------
+    //   tp_req   = magic ^ generation（消费者每次变更 +1；0 = 未请求）
+    //   tp_ack   = 生产者应用后回显 tp_req
+    //   tp_state = kTpState{0=pending,1=applied,2=rejected}
+    //   tp_layout_gen：生产者每次因协议重建布局 +1（消费者据此重开槽）
+    uint64_t tp_req;
+    uint64_t tp_ack;
+    uint32_t tp_kind;
+    uint32_t tp_mv_lane;
+    uint32_t tp_dp_lane;
+    uint32_t tp_ui_lane;
+    uint32_t tp_mv_pct;
+    uint32_t tp_slots;
+    uint32_t tp_flags;
+    uint32_t tp_crc;
+    uint32_t tp_state;
+    uint32_t tp_layout_gen;
+    uint32_t _pad_tp[2];
 };
 
 static_assert(sizeof(DfSync) <= kDfSyncBytes, "DfSync must fit in one 4 KiB page");

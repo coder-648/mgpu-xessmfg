@@ -77,6 +77,9 @@ struct XmStreamShared {
     uint32_t slot_w = 0, slot_h = 0;              // 放置容量（行距来源）
     uint32_t slots = 0;                           // = kMaxSlots
     uint32_t codec = 0;                           // 1 = 槽里是无损码流字节（32x8 tile）
+    // ★ 2026-12-14（传输协议协商）：这条流实际使用的编码 lane（见 xm_transport.h）。
+    //   0 = 未知（老生产者）⇒ 消费者退回自己的 env；1 legacy / 2 fr / 3 raw。
+    uint32_t lane = 0;
 };
 
 struct XmFrameShared {

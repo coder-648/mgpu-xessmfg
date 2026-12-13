@@ -13,6 +13,7 @@
 #include "mgpu/fg/fr_codec_bridge_win.h"
 #include "mgpu/transport/acquire_policy.h"   // 26.12：acquire_next 的纯逻辑策略
 #include "mgpu/transport/xm_session.h"
+#include "mgpu/transport/xm_transport.h"   // ★ 传输协议：流描述里的 lane
 
 namespace mgpu::fg {
 
@@ -636,7 +637,13 @@ bool XmConsumer::copy_to_local(uint32_t slot, ID3D12GraphicsCommandList* cl, uin
         static mgpu::fg::LosslessCodecGpu codec;
         if (src_buf == nullptr || dst == nullptr) { return false; }
         const bool fr_dp = (f == DXGI_FORMAT_R32_FLOAT || f == DXGI_FORMAT_D32_FLOAT);
-        const bool use_fr = mgpu::fg::fr_enabled(fr_dp ? 1 : 0);
+        // ★★ 2026-12-14（传输协议）：生产者已在流描述里发布 lane；有值就以它为准，
+        //   只有 lane==0（老生产者/未协商）才退回本地 env。
+        const uint32_t lane = fr_dp ? c_->streams[xm::kStreamDepth].lane
+                                    : c_->streams[xm::kStreamMv].lane;
+        const bool use_fr = (lane == mgpu::fg::xm::kLaneFrCodec) ||
+                            (lane == mgpu::fg::xm::kLaneUnknown &&
+                             mgpu::fg::fr_enabled(fr_dp ? 1 : 0));
         if (!use_fr && (!codec.init(dev_) || !codec.supports_typed(f))) {
             static bool told = false;
             if (!told) {

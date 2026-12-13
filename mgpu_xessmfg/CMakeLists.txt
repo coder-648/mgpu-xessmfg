@@ -126,7 +126,11 @@ if (WIN32)
     file(MAKE_DIRECTORY ${MGPU_CSO_OUT})
     find_program(MGPU_DXC NAMES dxc)
     find_program(MGPU_FXC NAMES fxc)
-    set(MGPU_SHADER_NAMES colour_convert hudless_reconstruct codec_encode codec_decode xm_marker ui_synth mv_depth_upscale)
+    set(MGPU_SHADER_NAMES colour_convert hudless_reconstruct codec_encode codec_decode xm_marker ui_synth mv_depth_upscale
+        hudless_to_pq hudless_lut_build hudless_lut_build_h hudless_lut_fill hudless_patch_apply
+        hudless_down hudless_compose codec_encode_ui_sparse hudless_snap_down
+        codec_encode_mv codec_encode_depth codec_encode_ui
+        codec_decode_mv codec_decode_depth codec_decode_ui)
     set(MGPU_CSO_FILES "")
     foreach(sh ${MGPU_SHADER_NAMES})
         if (MGPU_DXC)
@@ -167,6 +171,7 @@ if (WIN32)
         src/fg/flip_meter_os_win.cpp       # ★ OptiScaler 式（绝对网格 + 闭环跟随）
         src/fg/amd_flip_meter_win.cpp
         src/fg/antilag2_meter_win.cpp
+        src/fg/xefg_internal_win.cpp      # ★ XeFG 内部 API（Execute）绑定：自持呈现的地基，2026-12-11
         src/fg/mfg_pacing_host_win.cpp)   # 路线 A/M2：上游 sdk_pacing 门面（无上游树时全空操作）
     target_link_libraries(mgpu_win_fg PUBLIC mgpu_core)
     target_include_directories(mgpu_win_fg PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/third_party/xess/inc)
@@ -188,7 +193,8 @@ if (WIN32)
         src/shim/producer_sink_win.cpp      # 方案 A 下为空 TU（回退开关见文件头）
         src/shim/sl_capture_win.cpp
         src/shim/sl_proxy_win.cpp
-        src/shim/ngx_exports_win.cpp)   # P8：DLSSG_* 别名/参数填充/Get* 查询
+        src/shim/ngx_exports_win.cpp    # P8：DLSSG_* 别名/参数填充/Get* 查询
+        src/fg/shader_cso_win.cpp)      # HUDless 快照的 scRGB->PQ CSO（sl_proxy 用）
     target_link_libraries(mgpu_win_shim PUBLIC mgpu_core)
     target_include_directories(mgpu_win_shim PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/third_party/dlss/include
@@ -255,33 +261,53 @@ if (WIN32)
     add_executable(mgpu_vrr_probe src/runtime/vrr_probe_win.cpp)
     target_link_libraries(mgpu_vrr_probe PRIVATE d3d12 dxgi user32 gdi32 winmm)
 
-    # 块 28（P0）：**VRR 宿主** —— 窗口 + 自建链 + 合成测试图 + 判定 + 遥测。
-    #   与探针的区别：它有 host 契约（VrrPolicy/模式切换/遥测/JSONL），是采集与 FG
-    #   将来的容器（28_VRR_HOST §28.5/§28.11）。不含抓取、不含 XeFG、不含双卡。
-    #   P1（MGPU_HOST_SOURCE=game）复用 WGC + 颜色桥，所以还要链 capture/shader。
-    #   MGPU_BUILD_VRR_HOST=OFF 可单独关掉（例如只想验证 v3 时避免它阻塞整条构建）。
-    option(MGPU_BUILD_VRR_HOST "Build the P0 VRR host (28_VRR_HOST)" ON)
+    # ---- v4 消费端（docs/rewrite/37 §2 / 40 §10）--------------------------------
+    #   一个静态库装**全部 host 模块**（上下文 + 五段 + 初始化 + pacer），
+    #   两个入口 exe 只差 HostProfile（见 include/mgpu/runtime/host_ctx.h）：
+    #     mgpu_consumer_v4.exe  = **v4**：H=C / sync=1 / 名义 vblank 锁相 / vsync 带 k 环 /
+    #                             present+worker 拆线程（不依赖 VRR，面板开不开 FreeSync 一致）
+    #     mgpu_vrr_host.exe     = legacy：把上面几项在"用户没显式设"时关掉 → 复现 96e，做 A/B 基线
+    #   MGPU_BUILD_VRR_HOST=OFF 可单独关掉两个 exe（例如只想验证 v3 时避免它阻塞整条构建）。
+    option(MGPU_BUILD_VRR_HOST "Build the v4 consumer + legacy vrr host" ON)
     if (MGPU_BUILD_VRR_HOST)
-        add_executable(mgpu_vrr_host
-            src/runtime/vrr_host_win.cpp
-            src/transport/wgc_capture_win.cpp      # P1：抓游戏窗口
-            src/transport/xm_consumer_win.cpp      # P2b：真 MV/Depth（xm 环）
-            src/fg/shader_cso_win.cpp)             # P1：颜色桥的 colour_convert CSO
-        add_dependencies(mgpu_vrr_host mgpu_shaders)
-        target_link_libraries(mgpu_vrr_host PRIVATE mgpu_core)
-        target_include_directories(mgpu_vrr_host PRIVATE
+        add_library(mgpu_win_host STATIC
+            src/runtime/host_util_win.cpp       # 时基/env/窗口过程/输入转发/速率/DWM
+            src/runtime/host_common_win.cpp     # 会话心跳/提交/barrier/ack/tag/抓取/诊断
+            src/runtime/host_pacer_win.cpp      # V1：名义 vblank 锁相 pacer
+            src/runtime/host_pacing_win.cpp     # stage_pacing（控制面：FSM/gear/band/pace）
+            src/runtime/host_pipeline_win.cpp   # stage_capture + stage_prepare + worker_loop
+            src/runtime/host_present_win.cpp    # stage_present（呈现面）
+            src/runtime/host_window_win.cpp     # stage_window（遥测面）
+            src/runtime/host_init_win.cpp       # host_init_* + host_shutdown
+            src/runtime/own_presenter_win.cpp   # ★ S2 自持呈现（内部 Execute）自检/骨架，2026-12-11
+            src/runtime/host_run_win.cpp        # host_run()（策略 + 循环骨架 + 收尾）
+            src/transport/wgc_capture_win.cpp   # P1：抓游戏窗口
+            src/transport/xm_consumer_win.cpp   # P2b：真 MV/Depth（xm 环）
+            src/fg/shader_cso_win.cpp)          # P1：颜色桥的 colour_convert CSO
+        add_dependencies(mgpu_win_host mgpu_shaders)
+        target_link_libraries(mgpu_win_host PUBLIC mgpu_core mgpu_win_fg)   # P2：XessFgBackend
+        target_include_directories(mgpu_win_host PUBLIC
             ${CMAKE_CURRENT_SOURCE_DIR}/include
-            ${CMAKE_CURRENT_SOURCE_DIR}/third_party/xess/inc)   # P2：XeFG 后端
-        target_link_libraries(mgpu_vrr_host PRIVATE
-            mgpu_win_fg                                        # P2：XessFgBackend
+            ${CMAKE_CURRENT_SOURCE_DIR}/third_party/xess/inc)
+        target_link_libraries(mgpu_win_host PRIVATE
             d3d11 d3d12 d3dcompiler dxgi windowsapp runtimeobject psapi
             user32 gdi32 dwmapi winmm bcrypt)
+
+        add_executable(mgpu_consumer_v4 src/runtime/consumer_v4_win.cpp)
+        target_link_libraries(mgpu_consumer_v4 PRIVATE mgpu_win_host)
+
+        add_executable(mgpu_vrr_host src/runtime/vrr_host_win.cpp)
+        target_link_libraries(mgpu_vrr_host PRIVATE mgpu_win_host)
     endif()
 
     # producer v1（协议 v1，自有代码；部署名 xess_mfg_producer.dll，供 fakerFG 加载）
     add_library(mgpu_producer SHARED
         src/transport/xm_producer_win.cpp
         src/transport/xm_marker_win.cpp
+        src/transport/xm_tx_apply_win.cpp
+        src/transport/xm_tx_codec_win.cpp
+        src/transport/xm_tx_texture_win.cpp
+        src/transport/xm_tx_resample_win.cpp
         src/fg/shader_cso_win.cpp)
     add_dependencies(mgpu_producer mgpu_shaders)
     target_link_libraries(mgpu_producer PRIVATE mgpu_core)
@@ -305,7 +331,8 @@ if (WIN32)
             "/WHOLEARCHIVE:$<TARGET_FILE_NAME:mgpu_win_ngxfront>")
     endif()
     target_include_directories(mgpu_fakerfg PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/third_party/dlss/include)
-    target_link_libraries(mgpu_fakerfg PRIVATE d3d11 d3d12 dxgi)
+    # d3dcompiler：HUDless 快照的 dev-compile 兜底（发布走 CSO，但符号仍要解析）
+    target_link_libraries(mgpu_fakerfg PRIVATE d3d11 d3d12 d3dcompiler dxgi)
     if (MGPU_LEGACY_MVRING)
         target_link_libraries(mgpu_fakerfg PRIVATE mgpu_win_mvring)
     endif ()
@@ -316,7 +343,7 @@ if (WIN32)
     #   M2 起 `mfg_pacing_host_win.cpp` 真的转发 Install/Register/SetFlipQueue。
     #   没有上游树时 MGPU_HAVE_MFG_PACING 未定义 → 门面编译成空操作，行为回到 M1。
     if (MGPU_HAVE_MFG_PACING)
-        foreach(target mgpu_consumer mgpu_consumer_v3 mgpu_win_fg)
+        foreach(target mgpu_consumer mgpu_consumer_v3 mgpu_win_fg mgpu_win_host)
             target_compile_definitions(${target} PRIVATE MGPU_HAVE_MFG_PACING=1)
             # 只有 mfg_pacing_host_win.cpp 需要 sdk_pacing.h
             target_include_directories(${target} PRIVATE ${MGPU_MFG_NATIVE_ROOT}/xess)
@@ -326,8 +353,8 @@ if (WIN32)
         foreach(target mgpu_consumer mgpu_consumer_v3)
             target_link_libraries(${target} PRIVATE mfg_pacing)
         endforeach()
-        if (TARGET mgpu_vrr_host)
-            target_link_libraries(mgpu_vrr_host PRIVATE mfg_pacing)
+        if (TARGET mgpu_win_host)
+            target_link_libraries(mgpu_win_host PUBLIC mfg_pacing)
         endif()
     endif()
 endif()

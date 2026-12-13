@@ -45,6 +45,37 @@ void host_session_tick(HostCtx& h) {
     //   （退役了原来的单条 h.csess 直接驱动；成员表内部用逐级+settle+hold 的 ConsumerSession。）
     h.sreg.sweep(sms, /*publish=*/true);
 
+    // ★★ 2026-12-14（传输协议）：消费者选择传输形态，并在握手时告知生产者。
+    //   写一次（gen=1）；生产者 tx::poll 应用后回 tp_ack。二者都按这份 spec 初始化。
+    if (h.sync != nullptr && h.tp_spec.magic == mgpu::fg::xm::kTpMagic) {
+        if (h.tp_req_gen == 0ull) {
+            h.tp_req_gen = 1ull;
+            h.sync->tp_kind    = h.tp_spec.kind;
+            h.sync->tp_mv_lane = h.tp_spec.mv_lane;
+            h.sync->tp_dp_lane = h.tp_spec.dp_lane;
+            h.sync->tp_ui_lane = h.tp_spec.ui_lane;
+            h.sync->tp_mv_pct  = h.tp_spec.mv_pct;
+            h.sync->tp_slots   = h.tp_spec.slots;
+            h.sync->tp_flags   = h.tp_spec.flags;
+            h.sync->tp_crc     = h.tp_spec.crc;
+            h.sync->tp_state   = mgpu::fg::xm::kTpStatePending;
+            h.sync->tp_layout_gen = 0u;
+            MemoryBarrier();
+            h.sync->tp_req = (static_cast<uint64_t>(mgpu::fg::xm::kTpMagic) << 32) | h.tp_req_gen;
+            std::printf("[host] tx request -> producer: kind=%u mv=%u dp=%u ui=%u pct=%u slots=%u\n",
+                        h.tp_spec.kind, h.tp_spec.mv_lane, h.tp_spec.dp_lane, h.tp_spec.ui_lane,
+                        h.tp_spec.mv_pct, h.tp_spec.slots);
+            std::fflush(stdout);
+        } else if (!h.tp_logged && h.sync->tp_ack == h.sync->tp_req) {
+            h.tp_logged = true;
+            std::printf("[host] tx applied by producer: state=%u kind=%u mv=%u dp=%u "
+                        "layout_gen=%u\n",
+                        h.sync->tp_state, h.sync->tp_kind, h.sync->tp_mv_lane,
+                        h.sync->tp_dp_lane, h.sync->tp_layout_gen);
+            std::fflush(stdout);
+        }
+    }
+
     const mgpu::fg::ConsumerPhase cur = h.sreg.phase(id);
     h.sess_ready = h.sreg.connected(id);
     if (cur != prev) {
