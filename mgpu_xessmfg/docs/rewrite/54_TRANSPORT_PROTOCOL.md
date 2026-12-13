@@ -438,3 +438,54 @@ grep -o '\[rx\] streams:.*' cons.log | head -1
 | raw | mv L4 dp L4 ui L4 | 同左 | 同左 | 4096/4096 | 97.9 |
 
 均 0 DEVICE REMOVED、teardown 一次。
+
+## 16. 本轮收尾总结（2026-12-14）
+
+### 16.1 提交序列（f83ae379 之后）
+
+| 提交 | 内容 |
+|---|---|
+| `7cdc6da0` | 传输按模块/协议拆分（diag / stage / consumer-transport 三个模块） |
+| `78df5626` | marker 注释 unicode 还原（仅注释） |
+| `334c0573` | 共享状态模块 `xm_producer_state` + 布局/资源模块 `xm_tx_layout` |
+| `569d056b` | record / encode / util 三个模块 |
+| `722c7fcf` | 发布模块 `xm_present_publish`（⑤元数据 + ⑥fence + 指标/遥测） |
+| `a479c17b` | 流提交模块 `xm_present_streams` + 生命周期模块 `xm_producer_lifecycle` |
+| `0a52045f` | 文档行数更正 |
+| `a67535e7` | 协议端到端对齐（plan_lane/plan_check/plan_format + 三处日志 + 两个真错位修复） |
+| `7e8b152b` | 计划对齐规则单测（Linux 纯核可跑）+ 协议头可移植 |
+
+### 16.2 最终文件结构（生产者 12 个源文件，全部 < 800 行）
+
+```
+state     xm_producer_state_win.cpp   共享状态唯一拥有者（+ 池）
+util      xm_prod_util_win.cpp        env/QPC/等待/共享页/相机/credit
+layout    xm_tx_layout_win.cpp        队列环/槽布局/anchor/synth/pools
+encode    xm_tx_encode_win.cpp        编码/拷贝（staging -> 槽）
+record    xm_record_win.cpp           Record 回调（游戏 list）
+streams   xm_present_streams_win.cpp  ④ 流提交（codec/raw/resample/H/UI/DMA）
+publish   xm_present_publish_win.cpp  ⑤元数据 + ⑥fence + 指标/遥测/限帧推进
+lifecycle xm_producer_lifecycle_win.cpp api_start/shutdown 等 5 入口
+codec     xm_tx_codec_win.cpp          codec 策略（legacy/fr）
+texture   xm_tx_texture_win.cpp        raw 策略（纹理/buffer）
+resample  xm_tx_resample_win.cpp       resample 策略
+apply     xm_tx_apply_win.cpp          协商（poll/ack/relayout/teardown）
+main      xm_producer_win.cpp          576 行：早退门 + 选槽 + 编排 + API 表 + tx 回调
+```
+
+消费端：`xm_consumer_win.cpp`（会话，459 行）+ `xm_consumer_transport_win.cpp`（按 lane 传输，704 行）。
+
+### 16.3 验证（拆分 + 对齐后）
+
+| 配置 | 三处计划一致 | MV/DP | 输出(k=2) | 设备移除 | teardown |
+|---|---|---|---|---|---|
+| 默认 codec | L1/L2/L4 | 4096/4096 | 101.6 | 0 | 1 |
+| raw | L4/L4/L4 | 4096/4096 | 99.2 | 0 | 1 |
+
+单测：`mgpu_transport_tests` 新增 4 组计划用例（Linux g++ 10/10 通过）。
+
+### 16.4 下一步（新对话）
+
+**不同协议的实测矩阵 + 双卡分环节消耗**：见 `55_PERF_MATRIX_PLAN.md`。
+Phase 1 用现有 CSV/日志即可对比协议；Phase 2 补 GPU 时间戳埋点后，
+按"渲染卡编码/DMA/等待"与"显示卡解码/呈现/等 fence"分列填表。
