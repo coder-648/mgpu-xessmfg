@@ -1,15 +1,15 @@
 // ============================================================================
 //  mgpu_xessmfg / transport / xm_marker_win.cpp
 //
-//  2026-12-12 **\u4e00\u6bd4\u4e00\u79fb\u690d lock_frame** \u7684\u65f6\u7a7a\u7801\u76d6\u7ae0\uff1a
-//    \u4e00\u6b21\u5168\u5c4f**\u56fe\u5f62 pass**\uff0cPS \u7528 SV_Position \u81ea\u5df1\u653e\u7f6e\u56db\u4e2a 6x6 \u89d2\u5757\u5e76 discard \u5176\u4f59\u3002
-//    \uff08lock_frame `faker_fg/passes.cpp:pass_marker_impl` + `shaders/marker.hlsl`\uff09
+//  2026-12-12 **一比一移植 lock_frame** 的时空码盖章：
+//    一次全屏**图形 pass**，PS 用 SV_Position 自己放置四个 6x6 角块并 discard 其余。
+//    （lock_frame `faker_fg/passes.cpp:pass_marker_impl` + `shaders/marker.hlsl`）
 //
-//    \u4e3a\u4ec0\u4e48\u5fc5\u987b\u56fe\u5f62 pass \u800c\u4e0d\u662f compute\uff1a
-//      - \u540e\u7f13\u51b2\u662f R16G16B16A16_FLOAT\uff08\u771f\u673a DXGI 10\uff09\uff0ccompute \u7684
-//        RWTexture2D<uint> \u53ea\u80fd\u5199 32bit/\u50cf\u7d20\uff0cfloat16 \u662f 64bit/\u50cf\u7d20\uff1b
-//      - RTV + PS \u8f93\u51fa float4 \u4e0e\u683c\u5f0f\u65e0\u5173\uff088/10/16F \u90fd\u80fd\u753b\uff09\uff1b
-//      - \u4ed6\u4eec\u5b9e\u6d4b\u201c\u56db\u89d2\u5404\u753b\u4e00\u6b21\u53ea\u6709\u7b2c\u4e00\u89d2\u751f\u6548\u201d\uff0c\u5fc5\u987b**\u4e00\u6b21 draw**\u3002
+//    为什么必须图形 pass 而不是 compute：
+//      - 后缓冲是 R16G16B16A16_FLOAT（真机 DXGI 10），compute 的
+//        RWTexture2D<uint> 只能写 32bit/像素，float16 是 64bit/像素；
+//      - RTV + PS 输出 float4 与格式无关（8/10/16F 都能画）；
+//      - 他们实测“四角各画一次只有第一角生效”，必须**一次 draw**。
 // ============================================================================
 #include "mgpu/transport/xm_marker.h"
 
@@ -75,10 +75,10 @@ void marker_log(const char* line, bool& once) {
     }
 }
 
-// RTV \u53ef\u63a5\u53d7\u7684\u989c\u8272\u683c\u5f0f\uff08\u56fe\u5f62 pass \u672c\u8eab\u4e0e\u683c\u5f0f\u65e0\u5173\uff0c\u8fd9\u91cc\u53ea\u662f\u767d\u540d\u5355\uff09
+// RTV 可接受的颜色格式（图形 pass 本身与格式无关，这里只是白名单）
 bool marker_rtv_supported(DXGI_FORMAT f) {
     switch (f) {
-    case DXGI_FORMAT_R16G16B16A16_FLOAT:   // 10  \u2190 \u771f\u673a
+    case DXGI_FORMAT_R16G16B16A16_FLOAT:   // 10  ← 真机
     case DXGI_FORMAT_R16G16B16A16_UNORM:   // 11
     case DXGI_FORMAT_R10G10B10A2_UNORM:    // 24
     case DXGI_FORMAT_R8G8B8A8_UNORM:       // 28
