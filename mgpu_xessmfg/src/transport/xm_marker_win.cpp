@@ -1,135 +1,109 @@
 // ============================================================================
-//  mgpu_xessmfg / src / transport / xm_marker_win.cpp   （Windows，P2-2）
+//  mgpu_xessmfg / transport / xm_marker_win.cpp
 //
-//  marker 盖章：**只动左上 4×4**。
-//   ① copy 4x4（颜色 -> 我们自己的 UAV 纹理，同格式）
-//   ② compute 写入 marker 通道值（marker_code.h 的 pack 结果 / 格式最大值）
-//   ③ copy 4x4（我们的纹理 -> 颜色）
-//  颜色资源整体状态按记录声明值切换并恢复，不改变其它像素。
+//  2026-12-12 **\u4e00\u6bd4\u4e00\u79fb\u690d lock_frame** \u7684\u65f6\u7a7a\u7801\u76d6\u7ae0\uff1a
+//    \u4e00\u6b21\u5168\u5c4f**\u56fe\u5f62 pass**\uff0cPS \u7528 SV_Position \u81ea\u5df1\u653e\u7f6e\u56db\u4e2a 6x6 \u89d2\u5757\u5e76 discard \u5176\u4f59\u3002
+//    \uff08lock_frame `faker_fg/passes.cpp:pass_marker_impl` + `shaders/marker.hlsl`\uff09
 //
-//  失败即降级：格式不支持 / 资源创建失败 -> 返回 false（每帧只记一次日志）。
+//    \u4e3a\u4ec0\u4e48\u5fc5\u987b\u56fe\u5f62 pass \u800c\u4e0d\u662f compute\uff1a
+//      - \u540e\u7f13\u51b2\u662f R16G16B16A16_FLOAT\uff08\u771f\u673a DXGI 10\uff09\uff0ccompute \u7684
+//        RWTexture2D<uint> \u53ea\u80fd\u5199 32bit/\u50cf\u7d20\uff0cfloat16 \u662f 64bit/\u50cf\u7d20\uff1b
+//      - RTV + PS \u8f93\u51fa float4 \u4e0e\u683c\u5f0f\u65e0\u5173\uff088/10/16F \u90fd\u80fd\u753b\uff09\uff1b
+//      - \u4ed6\u4eec\u5b9e\u6d4b\u201c\u56db\u89d2\u5404\u753b\u4e00\u6b21\u53ea\u6709\u7b2c\u4e00\u89d2\u751f\u6548\u201d\uff0c\u5fc5\u987b**\u4e00\u6b21 draw**\u3002
 // ============================================================================
+#include "mgpu/transport/xm_marker.h"
+
 #ifdef _WIN32
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
 #include <windows.h>
 #include <d3d12.h>
-#include <d3dcompiler.h>
+#include <dxgi.h>
 #include <wrl/client.h>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 #include "mgpu/fg/marker_code.h"
 #include "mgpu/fg/shader_cso.h"
-#include "mgpu/transport/xm_marker.h"
+#include "mgpu/proto/marker_snowflake.h"
+#include "mgpu/transport/xm_protocol.h"
 
 using Microsoft::WRL::ComPtr;
 
 namespace mgpu::fg {
 namespace {
 
-constexpr uint32_t kMarkerSize = 4u;
-
 struct State {
-    ID3D12Device*                    dev = nullptr;
-    ComPtr<ID3D12RootSignature>      rs;
-    ComPtr<ID3D12PipelineState>      pso;
-    ComPtr<ID3D12DescriptorHeap>     heap;      // 1 个 UAV
-    ComPtr<ID3D12Resource>           scratch;   // 4x4，UAV 可写
-    DXGI_FORMAT                      scratch_fmt = DXGI_FORMAT_UNKNOWN;
-    bool                             init_tried = false;
-    bool                             ok = false;
-    bool                             told_fmt = false;
-    bool                             told_fail = false;
+    ID3D12Device*                dev = nullptr;
+    ComPtr<ID3D12RootSignature>  rs;
+    ComPtr<ID3D12PipelineState>  pso;
+    DXGI_FORMAT                  pso_fmt = DXGI_FORMAT_UNKNOWN;
+    ComPtr<ID3D12DescriptorHeap> rtv_heap;
+    bool                         init_tried = false;
+    bool                         ok = false;
+    bool                         told_fmt = false;
+    bool                         told_fail = false;
 };
 
 State g_st{};
 
+static MarkerLogFn g_ext_log = nullptr;
+void set_ext_log(MarkerLogFn fn) { g_ext_log = fn; }
+
 void marker_log(const char* line, bool& once) {
+    if (g_ext_log != nullptr) { g_ext_log(line); }
     if (once) { return; }
     once = true;
     static HANDLE h = INVALID_HANDLE_VALUE;
     if (h == INVALID_HANDLE_VALUE) {
         char dir_a[MAX_PATH]{};
-        if (GetEnvironmentVariableA("MGPU_LOG_DIR", dir_a, MAX_PATH) > 0 && dir_a[0] != '\0') {
+        if (GetEnvironmentVariableA("MGPU_LOG_DIR", dir_a, MAX_PATH) > 0 && dir_a[0] != 0) {
             char full[MAX_PATH * 2]{};
             std::snprintf(full, sizeof(full), "%s%s%s", dir_a,
-                          (dir_a[strlen(dir_a) - 1] == '\\' || dir_a[strlen(dir_a) - 1] == '/') ? "" : "\\",
+                          (dir_a[strlen(dir_a) - 1] == 92 || dir_a[strlen(dir_a) - 1] == 47) ? "" : "\\",
                           "xess_mfg_producer.log");
             wchar_t wf[MAX_PATH]{};
             MultiByteToWideChar(CP_UTF8, 0, full, -1, wf, MAX_PATH);
             h = CreateFileW(wf, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
                             nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-            if (h != INVALID_HANDLE_VALUE) { return; }
         }
-        wchar_t p[MAX_PATH]{};
-        if (GetModuleFileNameW(nullptr, p, MAX_PATH) != 0) {
-            wchar_t* sl = wcsrchr(p, L'\\');
-            if (sl != nullptr) {
-                lstrcpyW(sl + 1, L"xess_mfg_producer.log");
-                h = CreateFileW(p, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
-                                nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-            }
-        }
+        if (h == INVALID_HANDLE_VALUE) { h = nullptr; }
     }
-    if (h != INVALID_HANDLE_VALUE && h != nullptr) {
-        DWORD w = 0;
-        WriteFile(h, line, static_cast<DWORD>(strlen(line)), &w, nullptr);
-        WriteFile(h, "\r\n", 2, &w, nullptr);
+    if (h != nullptr) {
+        DWORD wrote = 0;
+        (void)WriteFile(h, line, static_cast<DWORD>(strlen(line)), &wrote, nullptr);
+        (void)WriteFile(h, "\r\n", 2, &wrote, nullptr);
     }
 }
 
-bool ensure_scratch(DXGI_FORMAT fmt) {
-    if (g_st.scratch && g_st.scratch_fmt == fmt) { return true; }
-    g_st.scratch.Reset();
-    D3D12_RESOURCE_DESC rd{};
-    rd.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-    rd.Width = kMarkerSize; rd.Height = kMarkerSize;
-    rd.DepthOrArraySize = 1; rd.MipLevels = 1;
-    rd.Format = fmt; rd.SampleDesc.Count = 1;
-    rd.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
-    rd.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
-    D3D12_HEAP_PROPERTIES hp{}; hp.Type = D3D12_HEAP_TYPE_DEFAULT;
-    hp.CreationNodeMask = 1; hp.VisibleNodeMask = 1;
-    if (FAILED(g_st.dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd,
-            D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&g_st.scratch)))) {
+// RTV \u53ef\u63a5\u53d7\u7684\u989c\u8272\u683c\u5f0f\uff08\u56fe\u5f62 pass \u672c\u8eab\u4e0e\u683c\u5f0f\u65e0\u5173\uff0c\u8fd9\u91cc\u53ea\u662f\u767d\u540d\u5355\uff09
+bool marker_rtv_supported(DXGI_FORMAT f) {
+    switch (f) {
+    case DXGI_FORMAT_R16G16B16A16_FLOAT:   // 10  \u2190 \u771f\u673a
+    case DXGI_FORMAT_R16G16B16A16_UNORM:   // 11
+    case DXGI_FORMAT_R10G10B10A2_UNORM:    // 24
+    case DXGI_FORMAT_R8G8B8A8_UNORM:       // 28
+    case DXGI_FORMAT_B8G8R8A8_UNORM:       // 87
+        return true;
+    default:
         return false;
     }
-    g_st.scratch_fmt = fmt;
-
-    if (g_st.heap == nullptr) {
-        D3D12_DESCRIPTOR_HEAP_DESC hd{};
-        hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-        hd.NumDescriptors = 1;
-        hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
-        if (FAILED(g_st.dev->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&g_st.heap)))) { return false; }
-    }
-    D3D12_UNORDERED_ACCESS_VIEW_DESC uv{};
-    uv.Format = fmt;
-    uv.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
-    g_st.dev->CreateUnorderedAccessView(g_st.scratch.Get(), nullptr, &uv,
-                                        g_st.heap->GetCPUDescriptorHandleForHeapStart());
-    return true;
 }
 
 bool build_pipeline() {
-    D3D12_DESCRIPTOR_RANGE range{};
-    range.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
-    range.NumDescriptors = 1;
-    range.BaseShaderRegister = 0;
-
-    D3D12_ROOT_PARAMETER params[2]{};
-    params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
-    params[0].Constants.Num32BitValues = 11;      // r,g,b,a,ox,oy,size,mr,mg,mb,ma
-    params[0].Constants.ShaderRegister = 0;
-    params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
-    params[1].DescriptorTable.NumDescriptorRanges = 1;
-    params[1].DescriptorTable.pDescriptorRanges = &range;
-
+    if (g_st.dev == nullptr) { return false; }
+    D3D12_ROOT_PARAMETER p{};
+    p.ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+    p.Constants.ShaderRegister = 0;
+    p.Constants.RegisterSpace = 0;
+    p.Constants.Num32BitValues = 8;
+    p.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
     D3D12_ROOT_SIGNATURE_DESC rsd{};
-    rsd.NumParameters = 2;
-    rsd.pParameters = params;
+    rsd.NumParameters = 1;
+    rsd.pParameters = &p;
+    rsd.Flags = D3D12_ROOT_SIGNATURE_FLAG_DENY_VERTEX_SHADER_ROOT_ACCESS |
+                D3D12_ROOT_SIGNATURE_FLAG_DENY_HULL_SHADER_ROOT_ACCESS |
+                D3D12_ROOT_SIGNATURE_FLAG_DENY_DOMAIN_SHADER_ROOT_ACCESS |
+                D3D12_ROOT_SIGNATURE_FLAG_DENY_GEOMETRY_SHADER_ROOT_ACCESS;
     ComPtr<ID3DBlob> sig, err;
     if (FAILED(D3D12SerializeRootSignature(&rsd, D3D_ROOT_SIGNATURE_VERSION_1, &sig, &err))) {
         return false;
@@ -138,19 +112,45 @@ bool build_pipeline() {
                                              IID_PPV_ARGS(&g_st.rs)))) {
         return false;
     }
-    // P2-2：构建期 CSO（shaders/xm_marker.cso）；发布不 D3DCompile。
-    void* raw = nullptr;
-    const char* how = nullptr;
-    if (!pso_from_cso_or_dev(g_st.dev, g_st.rs.Get(), "xm_marker",
-                             "shaders/xm_marker.hlsl", "main", &raw, &how)) {
-        return false;
-    }
-    g_st.pso.Attach(static_cast<ID3D12PipelineState*>(raw));
-    printf("[marker] pso=%s\n", (how != nullptr) ? how : "?");
+    D3D12_DESCRIPTOR_HEAP_DESC hd{};
+    hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
+    hd.NumDescriptors = 1;
+    if (FAILED(g_st.dev->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&g_st.rtv_heap)))) { return false; }
     return true;
 }
 
+ID3D12PipelineState* pso_for(DXGI_FORMAT fmt, void* vs_data, size_t vs_size,
+                             void* ps_data, size_t ps_size) {
+    if (g_st.pso != nullptr && g_st.pso_fmt == fmt) { return g_st.pso.Get(); }
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC pd{};
+    pd.pRootSignature = g_st.rs.Get();
+    pd.VS.pShaderBytecode = vs_data; pd.VS.BytecodeLength = vs_size;
+    pd.PS.pShaderBytecode = ps_data; pd.PS.BytecodeLength = ps_size;
+    auto& bl = pd.BlendState.RenderTarget[0];
+    bl.BlendEnable = FALSE;
+    bl.SrcBlend = D3D12_BLEND_ONE; bl.DestBlend = D3D12_BLEND_ZERO; bl.BlendOp = D3D12_BLEND_OP_ADD;
+    bl.SrcBlendAlpha = D3D12_BLEND_ZERO; bl.DestBlendAlpha = D3D12_BLEND_ONE;
+    bl.BlendOpAlpha = D3D12_BLEND_OP_ADD;
+    bl.RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_RED | D3D12_COLOR_WRITE_ENABLE_GREEN |
+                               D3D12_COLOR_WRITE_ENABLE_BLUE;
+    pd.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+    pd.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+    pd.RasterizerState.DepthClipEnable = TRUE;
+    pd.SampleMask = UINT_MAX;
+    pd.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+    pd.NumRenderTargets = 1;
+    pd.RTVFormats[0] = fmt;
+    pd.SampleDesc.Count = 1;
+    ComPtr<ID3D12PipelineState> pso;
+    if (FAILED(g_st.dev->CreateGraphicsPipelineState(&pd, IID_PPV_ARGS(&pso)))) { return nullptr; }
+    g_st.pso = pso;
+    g_st.pso_fmt = fmt;
+    return g_st.pso.Get();
+}
+
 }  // namespace
+
+void marker_set_log(MarkerLogFn fn) { set_ext_log(fn); }
 
 bool marker_init(void* device) {
     if (g_st.init_tried) { return g_st.ok; }
@@ -167,89 +167,79 @@ bool marker_ready() { return g_st.ok; }
 bool marker_stamp(void* cmd_raw, void* target_raw, uint32_t dxgi_format,
                   uint32_t target_state, const xm::XmFrameShared& frame,
                   uint32_t out_w, uint32_t out_h) {
+    (void)dxgi_format;
     if (!g_st.ok || cmd_raw == nullptr || target_raw == nullptr) { return false; }
-    const MarkerFormat mf = marker_format_from_dxgi(dxgi_format);
-    if (!marker_format_supported(mf)) {
+    auto* cl = static_cast<ID3D12GraphicsCommandList*>(cmd_raw);
+    auto* target = static_cast<ID3D12Resource*>(target_raw);
+    const DXGI_FORMAT fmt = target->GetDesc().Format;
+    if (!marker_rtv_supported(fmt)) {
         marker_log("marker: colour format unsupported -> stamp skipped", g_st.told_fmt);
         return false;
     }
-    const MarkerRect rect = marker_rect(out_w, out_h, kMarkerSize);
-    if (rect.w == 0u || rect.h == 0u) { return false; }
-    if (!ensure_scratch(static_cast<DXGI_FORMAT>(dxgi_format))) {
-        marker_log("marker: scratch alloc failed (stamp disabled)", g_st.told_fail);
+    size_t vs_size = 0, ps_size = 0;
+    void* vs_data = nullptr;
+    void* ps_data = nullptr;
+    if (!cso_load("xm_marker_vs", &vs_data, &vs_size) ||
+        !cso_load("xm_marker_ps", &ps_data, &ps_size) ||
+        vs_data == nullptr || ps_data == nullptr) {
+        if (vs_data != nullptr) { cso_free(vs_data); }
+        if (ps_data != nullptr) { cso_free(ps_data); }
+        marker_log("marker: cso missing -> stamp skipped", g_st.told_fail);
         g_st.ok = false;
         return false;
     }
-
-    auto* cl = static_cast<ID3D12GraphicsCommandList*>(cmd_raw);
-    auto* target = static_cast<ID3D12Resource*>(target_raw);
-    const auto declared = static_cast<D3D12_RESOURCE_STATES>(target_state);
-
-    auto barrier = [&](ID3D12Resource* r, D3D12_RESOURCE_STATES a, D3D12_RESOURCE_STATES b) {
-        if (r == nullptr || a == b) { return; }
-        D3D12_RESOURCE_BARRIER t{};
-        t.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-        t.Transition.pResource = r;
-        t.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-        t.Transition.StateBefore = a; t.Transition.StateAfter = b;
-        cl->ResourceBarrier(1, &t);
-    };
-    auto copy_region = [&](ID3D12Resource* src, ID3D12Resource* dst) {
-        D3D12_TEXTURE_COPY_LOCATION sc{};
-        sc.pResource = src; sc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX; sc.SubresourceIndex = 0;
-        D3D12_TEXTURE_COPY_LOCATION dc{};
-        dc.pResource = dst; dc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX; dc.SubresourceIndex = 0;
-        const D3D12_BOX box{ 0, 0, 0, rect.w, rect.h, 1 };
-        cl->CopyTextureRegion(&dc, 0, 0, 0, &sc, &box);
-    };
-
-    // ① 颜色 -> scratch
-    barrier(target, declared, D3D12_RESOURCE_STATE_COPY_SOURCE);
-    barrier(g_st.scratch.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
-    copy_region(target, g_st.scratch.Get());
-    barrier(g_st.scratch.Get(), D3D12_RESOURCE_STATE_COPY_DEST,
-            D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-
-    // ② compute 写 marker（通道值按目标格式打包）
-    const uint32_t code = marker_encode(MarkerId{
-        frame.frame_id, static_cast<uint32_t>(frame.qpc_ms & kMarkerMsMask) });
-    const MarkerChannels ch = marker_pack(mf, code);
-    const uint32_t mr = (mf == MarkerFormat::R10G10B10A2) ? 1023u : 255u;
-    const uint32_t ma = (mf == MarkerFormat::R10G10B10A2) ? 3u : 255u;
-    const uint32_t c[11] = { ch.r, ch.g, ch.b, ch.a, rect.x, rect.y, rect.w, mr, mr, mr, ma };
-    ID3D12DescriptorHeap* heaps[1] = { g_st.heap.Get() };
-    cl->SetDescriptorHeaps(1, heaps);
-    cl->SetComputeRootSignature(g_st.rs.Get());
-    cl->SetPipelineState(g_st.pso.Get());
-    cl->SetComputeRoot32BitConstants(0, 11, c, 0);
-    cl->SetComputeRootDescriptorTable(1, g_st.heap->GetGPUDescriptorHandleForHeapStart());
-    cl->Dispatch(1, 1, 1);
-    {
-        D3D12_RESOURCE_BARRIER u{};
-        u.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
-        u.UAV.pResource = g_st.scratch.Get();
-        cl->ResourceBarrier(1, &u);
+    ID3D12PipelineState* pso = pso_for(fmt, vs_data, vs_size, ps_data, ps_size);
+    cso_free(vs_data);
+    cso_free(ps_data);
+    if (pso == nullptr) {
+        marker_log("marker: marker PSO create failed (fmt)", g_st.told_fail);
+        return false;
     }
 
-    // ③ scratch -> 颜色，并恢复声明状态（不改其它像素）
-    barrier(g_st.scratch.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-            D3D12_RESOURCE_STATE_COPY_SOURCE);
-    barrier(target, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
-    copy_region(g_st.scratch.Get(), target);
-    barrier(target, D3D12_RESOURCE_STATE_COPY_DEST, declared);
-    barrier(g_st.scratch.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
+    const uint32_t seq12 = static_cast<uint32_t>(frame.frame_id & 0xFFFu);
+    const uint32_t ms12  = static_cast<uint32_t>(frame.qpc_ms & 0xFFFu);
+    const uint32_t code  = snow::code32(seq12, ms12);
+
+    const auto declared = static_cast<D3D12_RESOURCE_STATES>(target_state);
+    D3D12_RESOURCE_BARRIER b{};
+    b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    b.Transition.pResource = target;
+    b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+    b.Transition.StateBefore = declared;
+    b.Transition.StateAfter  = D3D12_RESOURCE_STATE_RENDER_TARGET;
+    cl->ResourceBarrier(1, &b);
+
+    D3D12_CPU_DESCRIPTOR_HANDLE rtv = g_st.rtv_heap->GetCPUDescriptorHandleForHeapStart();
+    g_st.dev->CreateRenderTargetView(target, nullptr, rtv);
+    cl->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
+    cl->SetGraphicsRootSignature(g_st.rs.Get());
+    const uint32_t mc[8] = { code, out_w, out_h, snow::kMarkerSide, snow::kMarkerCells, 0u, 0u, 0u };
+    cl->SetGraphicsRoot32BitConstants(0, 8, mc, 0);
+    cl->SetPipelineState(pso);
+    D3D12_VIEWPORT vp{};
+    vp.Width = static_cast<float>(out_w);
+    vp.Height = static_cast<float>(out_h);
+    vp.MaxDepth = 1.0f;
+    cl->RSSetViewports(1, &vp);
+    const D3D12_RECT rc{ 0, 0, static_cast<LONG>(out_w), static_cast<LONG>(out_h) };
+    cl->RSSetScissorRects(1, &rc);
+    cl->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    cl->DrawInstanced(3, 1, 0, 0);
+
+    b.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
+    b.Transition.StateAfter  = declared;
+    cl->ResourceBarrier(1, &b);
     return true;
 }
 
 void marker_shutdown() {
     g_st.pso.Reset();
     g_st.rs.Reset();
-    g_st.heap.Reset();
-    g_st.scratch.Reset();
+    g_st.rtv_heap.Reset();
     g_st.dev = nullptr;
     g_st.ok = false;
     g_st.init_tried = false;
-    g_st.scratch_fmt = DXGI_FORMAT_UNKNOWN;
+    g_st.pso_fmt = DXGI_FORMAT_UNKNOWN;
 }
 
 }  // namespace mgpu::fg

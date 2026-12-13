@@ -193,3 +193,48 @@ raw（纹理）在 25/33/50% 一直读到 0，100% 才正常 —— 排除源/�
 - 三种传输（codec / raw / resample）与三条流（MV/Depth/UI）已完全由消费者计划驱动，
   生产者零初始化、握手后创建、消费者结束后析构。
 - 编码与 raw 提交实现都已下沉到各自策略文件；主文件只剩编排与发布。
+
+## 10. 2026-12-14 第五步：按模块/协议拆分（代码级接口，不是 `.inc` 拼接）
+
+### 10.1 拆分结果
+
+```
+include/mgpu/transport/xm_transport.h      传输协议（Kind/Lane/Spec/Plan/CRC/env）
+src/transport/xm_tx_internal.h             生产者侧协议内部（plan 状态 + detail 原语）
+src/transport/xm_tx_apply_win.cpp          协商：poll / ack / relayout / teardown
+src/transport/xm_tx_codec_win.cpp          协议：codec（legacy/fr 编码）
+src/transport/xm_tx_texture_win.cpp        协议：raw（纹理/buffer 承载）
+src/transport/xm_tx_resample_win.cpp       协议：resample
+src/transport/xm_tx_stage.h/.cpp           模块：staging 池（fr/raw 暂存 + 待提交拷贝）
+src/transport/xm_tx_diag.h/.cpp            模块：日志 + 源纹理诊断采样
+src/transport/xm_producer_win.cpp          编排：会话/初始化/record/present/发布
+src/transport/xm_consumer_win.cpp          消费者会话：打开槽/acquire/ack/pair
+src/transport/xm_consumer_transport_win.cpp 消费者传输：copy_to_local / decode_patch（按 lane）
+```
+
+### 10.2 两个新模块的接口
+
+**staging 池**（`xm_tx_stage.h`）—— 主文件不再持有任何暂存资源：
+```cpp
+stage::bind_device(dev);  stage::set_dma_copy(on);
+stage::ensure_fr(stream,bytes);  stage::fr(stream);
+stage::add_copy(stream,slot,dst,bytes,src);  stage::pending_count();
+stage::ensure_raw(stream,bytes);  stage::release_all();
+```
+`MGPU_DMA_COPY` 的开关也从主文件搬进模块（`stage::dma_copy()`）。
+
+**诊断/日志**（`xm_tx_diag.h`）：`xm_tx::dbg()`、`xm_tx::diag_src_block()`，
+被所有传输策略共用（主文件用 `using` 引入，调用点零改动）。
+
+### 10.3 消费者传输模块
+
+`copy_to_local`（codec 解码 legacy/fr、raw 纹理、raw buffer）和 `decode_patch`
+整体搬到 `xm_consumer_transport_win.cpp`，随行的单深度解码作业队列
+（`FrJobQ/FrJobStat`）也一起搬走；`xm_consumer_win.cpp` 只剩会话职责。
+
+### 10.4 回归（拆分后，复现台）
+
+| 配置 | 本地 MV/DP | 输出(k=2) | DEVICE REMOVED | teardown |
+|---|---|---|---|---|
+| 默认 codec | 4096/4096 | 102.5 | 0 | 1 |
+| raw（buffer） | 4096/4096 | 101.4 | 0 | 1 |

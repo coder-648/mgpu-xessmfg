@@ -43,10 +43,15 @@
 #include "mgpu/fg/mv_upscale_win.h"   // §27.17 降尺寸传输用的联合重采样（任意 in/out 尺寸）
 #include "mgpu/fg/shader_cso.h"   // 构建期 CSO（颜色/UI/marker）
 #include "xm_tx_internal.h"       // 传输协议（消费者协商 -> lane/pct/slots）
+#include "xm_tx_diag.h"           // 基础设施：日志 + 源纹理诊断
+#include "xm_tx_stage.h"          // staging 池（fr/raw 暂存 + 待提交拷贝）
 #include "mgpu_shared.h"                     // DfSync（12.6 方案 A 的 pace/ack 页）
 #include "mgpu/runtime/session.h"            // 33：会话/角色/动作表（生命周期 + 动作表）
 
 using namespace mgpu::fg;
+using xm_tx::dbg;             // 日志（xm_tx_diag_win.cpp）
+using xm_tx::diag_src_block;  // 源纹理诊断
+namespace stage = xm_tx::stage;   // staging 池模块
 using Microsoft::WRL::ComPtr;
 
 namespace {
@@ -107,7 +112,6 @@ UINT64  g_fv[N]{};
 uint64_t g_seq = 1;
 
 // ---- P1-3：DfSync（pace/ack）+ 限帧 + 发布间隔统计 + 会话水位 --------------
-void dbg(const char* s);   // 定义在下方（日志文件），这里先用
 
 #ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
 #define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
@@ -545,47 +549,6 @@ void mkname(wchar_t* out, int cap, const char* ansi) { MultiByteToWideChar(CP_UT
 
 // ★ 45 §2（P2）：shim（同一 DLL）的 H 几何发布口 —— 快照据此直出 H 尺寸。
 
-void dbg(const char* s) {
-    static HANDLE h = INVALID_HANDLE_VALUE; static bool tried = false;
-    if (h == INVALID_HANDLE_VALUE && !tried) {
-        tried = true;
-        char dir_a[MAX_PATH]{};
-        if (GetEnvironmentVariableA("MGPU_LOG_DIR", dir_a, MAX_PATH) > 0 && dir_a[0] != '\0') {
-            char full[MAX_PATH * 2]{};
-            std::snprintf(full, sizeof(full), "%s%s%s", dir_a,
-                          (dir_a[strlen(dir_a) - 1] == '\\' || dir_a[strlen(dir_a) - 1] == '/')
-                              ? "" : "\\", "xess_mfg_producer.log");
-            wchar_t wfull[MAX_PATH]{};
-            MultiByteToWideChar(CP_UTF8, 0, full, -1, wfull, MAX_PATH);
-            h = CreateFileW(wfull, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
-                            nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-            if (h != INVALID_HANDLE_VALUE) { return; }
-        }
-        wchar_t p[MAX_PATH]{};
-        if (GetModuleFileNameW(nullptr, p, MAX_PATH) != 0) {
-            wchar_t* sl = wcsrchr(p, L'\\');
-            if (sl != nullptr) {
-                lstrcpyW(sl + 1, L"xm_producer.log");
-                h = CreateFileW(p, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
-                                nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-            }
-        }
-    }
-    if (h != INVALID_HANDLE_VALUE && h != nullptr) {
-        // ★ 45 §5.1：加 `[ms]` 前缀（uptime 毫秒），日志终于能做时序分析（几乎零成本）。
-        char line[1024];
-        const int n = std::snprintf(line, sizeof(line), "[%llu] %s",
-                                   static_cast<unsigned long long>(GetTickCount64()),
-                                   (s != nullptr) ? s : "");
-        if (n > 0) {
-            const DWORD len = static_cast<DWORD>((n < static_cast<int>(sizeof(line)))
-                                                     ? n : static_cast<int>(sizeof(line)) - 1);
-            DWORD w = 0;
-            WriteFile(h, line, len, &w, nullptr);
-            WriteFile(h, "\r\n", 2, &w, nullptr);
-        }
-    }
-}
 
 // ---- 26_CONSUMER_V2 §26.5：producer credit 的运行时接线 ---------------------
 // 设计要点（对应 §26.14 的历史教训）：
@@ -821,36 +784,7 @@ D3D12_RESOURCE_STATES  g_stage_state[3] = { D3D12_RESOURCE_STATE_COMMON,
                                            D3D12_RESOURCE_STATE_COMMON };
 // 槽状态（3 条流 x 槽）：DMA 拷贝把槽留在 COPY_DEST，下一帧要按实际状态发 barrier
 D3D12_RESOURCE_STATES  g_slot_state[3][xm::kMaxSlots] = {};
-// 本帧待提交到拷贝引擎的 bulk copy
-struct PendingCopy { int stream; uint32_t slot; ID3D12Resource* dst; uint64_t bytes;
-                     ID3D12Resource* src = nullptr; };   // src=null → 用 g_stage[stream]
-PendingCopy g_pending_copy[4]{};
-// ★ 2026-12-13：fr codec 的**专用** staging（mv/dp 各一），不与 g_stage[] 共用。
-Microsoft::WRL::ComPtr<ID3D12Resource> g_fr_stage[2];
-// ★ 2026-12-14（raw via buffer）：raw 流的私有 staging（纹理 -> buffer -> DMA -> 共享槽）
-Microsoft::WRL::ComPtr<ID3D12Resource> g_raw_stage[2];
-uint64_t g_raw_stage_bytes[2] = {};
-uint64_t g_fr_stage_bytes[2] = {};
-bool ensure_fr_stage(int stream, uint64_t bytes) {
-    if (stream < 0 || stream > 1) { return false; }
-    if (g_fr_stage[stream] != nullptr && g_fr_stage_bytes[stream] >= bytes) { return true; }
-    D3D12_HEAP_PROPERTIES hp{}; hp.Type = D3D12_HEAP_TYPE_DEFAULT;
-    D3D12_RESOURCE_DESC bd{};
-    bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-    bd.Width = (bytes + 65535ull) & ~65535ull;
-    bd.Height = 1; bd.DepthOrArraySize = 1; bd.MipLevels = 1;
-    bd.Format = DXGI_FORMAT_UNKNOWN; bd.SampleDesc.Count = 1;
-    bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-    bd.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
-    ComPtr<ID3D12Resource> r;
-    if (FAILED(g_dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &bd,
-            D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&r)))) { return false; }
-    g_fr_stage[stream] = r;
-    g_fr_stage_bytes[stream] = bd.Width;
-    return true;
-}
-uint32_t    g_pending_copy_n = 0;
-bool        g_dma_copy_on = true;   // MGPU_DMA_COPY=0 关（回退到 3D 引擎内联拷贝）
+// 本帧待提交的 bulk copy 与 fr/raw staging 全部由 xm_tx_stage_win.cpp 拥有。
 uint32_t g_ui_w = 0, g_ui_h = 0;
 
 bool ensure_synth() {
@@ -1496,6 +1430,7 @@ DWORD WINAPI slot_init_thread(void* p) {
     SlotInitArgs* a = static_cast<SlotInitArgs*>(p);
     if (a == nullptr) { return 1; }
     g_dev = a->dev;
+    stage::bind_device(g_dev);
     const bool ok = ensure_slots_impl(a->w, a->h, a->mvf, a->df, a->pw, a->ph);
     InterlockedExchange(&g_slots_state, ok ? 2 : -1);
     InterlockedExchange(&g_init_pending, 0);
@@ -1548,75 +1483,6 @@ bool ui_sparse_on() {
 
 // A（13 §13.8）：在**游戏的 open list** 上记录 patch（synth + 稀疏码流编码）。
 // 返回 true = 已写入该槽；present 阶段只需写元数据 + signal。
-// ★ 2026-12-12 诊断：读回**源纹理**的一块（64x64），判断"游戏有没有写 MV"。
-//   用拷贝队列（COPY 类型 list）+ READBACK 缓冲，一次性、阻塞 ≤200ms，只在第 150 帧后跑。
-static void diag_src_block(ID3D12Device* dev, ID3D12CommandQueue* cq, ID3D12Resource* tex,
-                           uint32_t w, uint32_t h, const char* tag) {
-    if (dev == nullptr || cq == nullptr || tex == nullptr || w < 64u || h < 64u) { return; }
-    const DXGI_FORMAT fmt = tex->GetDesc().Format;
-    Microsoft::WRL::ComPtr<ID3D12Resource> rb;
-    Microsoft::WRL::ComPtr<ID3D12CommandAllocator> al;
-    Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> cl;
-    Microsoft::WRL::ComPtr<ID3D12Fence> fe;
-    D3D12_RESOURCE_DESC rd{};
-    rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-    rd.Width = 256ull * 64ull;
-    rd.Height = 1; rd.DepthOrArraySize = 1; rd.MipLevels = 1;
-    rd.Format = DXGI_FORMAT_UNKNOWN; rd.SampleDesc.Count = 1;
-    rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-    D3D12_HEAP_PROPERTIES hp{};
-    hp.Type = D3D12_HEAP_TYPE_READBACK;
-    if (FAILED(dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd,
-            D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&rb)))) { return; }
-    D3D12_HEAP_PROPERTIES qhp{};
-    qhp.Type = D3D12_HEAP_TYPE_DEFAULT;
-    if (FAILED(dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY, IID_PPV_ARGS(&al))) ||
-        FAILED(dev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, al.Get(), nullptr,
-                                      IID_PPV_ARGS(&cl))) ||
-        FAILED(dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fe)))) { return; }
-    D3D12_TEXTURE_COPY_LOCATION sc{};
-    sc.pResource = tex; sc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX; sc.SubresourceIndex = 0;
-    D3D12_TEXTURE_COPY_LOCATION dc{};
-    dc.pResource = rb.Get(); dc.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
-    dc.PlacedFootprint.Offset = 0;
-    dc.PlacedFootprint.Footprint.Format = fmt;
-    dc.PlacedFootprint.Footprint.Width = 64;
-    dc.PlacedFootprint.Footprint.Height = 64;
-    dc.PlacedFootprint.Footprint.Depth = 1;
-    dc.PlacedFootprint.Footprint.RowPitch = 256;
-    const UINT bx = w / 4u, by = h / 4u;
-    const D3D12_BOX box{ bx, by, 0, bx + 64u, by + 64u, 1 };
-    cl->CopyTextureRegion(&dc, 0, 0, 0, &sc, &box);
-    if (FAILED(cl->Close())) { return; }
-    ID3D12CommandList* ls[1] = { cl.Get() };
-    cq->ExecuteCommandLists(1, ls);
-    if (FAILED(cq->Signal(fe.Get(), 1))) { return; }
-    if (fe->GetCompletedValue() < 1) {
-        HANDLE ev = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-        if (ev != nullptr) {
-            (void)fe->SetEventOnCompletion(1, ev);
-            (void)WaitForSingleObject(ev, 200);
-            CloseHandle(ev);
-        }
-    }
-    void* mp = nullptr;
-    if (SUCCEEDED(rb->Map(0, nullptr, &mp)) && mp != nullptr) {
-        const uint32_t* u = static_cast<const uint32_t*>(mp);
-        uint32_t nz = 0u, mx = 0u;
-        for (uint32_t i = 0u; i < 64u * 64u; ++i) {
-            const uint32_t v = u[i];
-            if (v != 0u) { ++nz; }
-            const int32_t hi = static_cast<int32_t>(v >> 16);
-            const uint32_t a = static_cast<uint32_t>(hi < 0 ? -hi : hi);
-            if (a > mx) { mx = a; }
-        }
-        char b[192];
-        std::snprintf(b, sizeof(b), "diag src %s: fmt=%u %ux%u block nonzero=%u/4096 maxabs=%u",
-                      tag, static_cast<unsigned>(fmt), w, h, nz, mx);
-        dbg(b);
-        rb->Unmap(0, nullptr);
-    }
-}
 
 // P-3 + DMA：本地编码 -> (内联拷贝 或 交给拷贝引擎)。
 //   stage_idx/stream: 0=MV 1=depth 2=H；allow_dma=false 时保持内联（标题 list 车道）。
@@ -1711,13 +1577,12 @@ bool encode_staged(ID3D12GraphicsCommandList* cl, int stage_idx, int stream, uin
     bar(g_stage[stage_idx].Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
         D3D12_RESOURCE_STATE_COPY_SOURCE);
     bar(dst, slot_before, D3D12_RESOURCE_STATE_COPY_DEST);
-    const bool dma = allow_dma && g_dma_copy_on && g_dma_enabled &&
-                     g_pending_copy_n < 4u &&
+    const bool dma = allow_dma && stage::dma_copy() && g_dma_enabled &&
+                     stage::pending_count() < 4u &&
                      cl->GetType() != D3D12_COMMAND_LIST_TYPE_COPY;
     if (dma) {
         // 交给拷贝引擎（3D 引擎不发这次跨卡写；状态已在本 list 上转好）
-        PendingCopy& pc = g_pending_copy[g_pending_copy_n++];
-        pc.stream = stream; pc.slot = slot; pc.dst = dst; pc.bytes = need;
+        (void)stage::add_copy(stream, slot, dst, need, nullptr);
         g_stage_state[stage_idx] = D3D12_RESOURCE_STATE_COPY_SOURCE;
         g_slot_state[stream][slot] = D3D12_RESOURCE_STATE_COPY_DEST;
     } else {
@@ -2025,9 +1890,11 @@ void MGPU_FG_CALL on_record(const MgpuFgFrame* f, void* /*user*/) {
         Microsoft::WRL::ComPtr<ID3D12Device> dv;
         if (SUCCEEDED(mv->GetDevice(IID_PPV_ARGS(&dv))) && dv) {
             g_dev = dv.Detach();
+            stage::bind_device(g_dev);
             char b[64]; std::snprintf(b, sizeof(b), "dev: from MV (not f->device)"); dbg(b);
         } else if (f->device != nullptr) {
             g_dev = static_cast<ID3D12Device*>(f->device);
+            stage::bind_device(g_dev);
             dbg("dev: from f->device");
         }
     }
@@ -3173,7 +3040,7 @@ void MGPU_PRODUCER_CALL api_present(void* queue_raw) {
                             "warn: mv codec FAILED (input frame dropped): dma_ok=%d "
                             "stage_ok=%d enc_ok=%d %ux%u pending=%u",
                             fr_dma_ok ? 1 : 0, fr_stage_ok ? 1 : 0, fr_enc_ok ? 1 : 0,
-                            mv_w, mv_h, g_pending_copy_n);
+                            mv_w, mv_h, stage::pending_count());
                         dbg(b);
                     }
                 }
@@ -3285,7 +3152,7 @@ void MGPU_PRODUCER_CALL api_present(void* queue_raw) {
                                 "warn: dp codec FAILED (input frame dropped): dma_ok=%d "
                                 "stage_ok=%d enc_ok=%d %ux%u pending=%u",
                                 fr_dma_ok ? 1 : 0, fr_stage_ok ? 1 : 0, fr_enc_ok ? 1 : 0,
-                                dp_w, dp_h, g_pending_copy_n);
+                                dp_w, dp_h, stage::pending_count());
                             dbg(b);
                         }
                     }
@@ -3410,7 +3277,7 @@ void MGPU_PRODUCER_CALL api_present(void* queue_raw) {
             static_cast<uint64_t>(GetTickCount64()) > g_sync->hb_consumer_ms + 1000ull) {
             g_pending.valid = false;
             ++g_m.skip_no_consumer;
-            g_pending_copy_n = 0u;
+            stage::clear_pending();
             (void)list->Close();          // 已 Close 但未执行：下帧可 Reset
             static uint64_t s_nc2_ms = 0ull;
             const uint64_t now2 = static_cast<uint64_t>(GetTickCount64());
@@ -3440,7 +3307,7 @@ void MGPU_PRODUCER_CALL api_present(void* queue_raw) {
         //   ★ P1：DMA 也按环槽（与 DIRECT 同一个 cs），只等本槽上次提交。
         // ★ dma_abort 提到块外：本次 DMA 若被放弃，后面必须**禁止发布**该槽。
         bool dma_abort = false;
-        if (g_pending_copy_n > 0u && g_dma_enabled && g_dma_copy_on &&
+        if (stage::pending_count() > 0u && g_dma_enabled && stage::dma_copy() &&
             g_dma_q && g_dma_alloc[cs] && g_dma_list[cs] && g_dma_done) {
             if (g_dma_ev == nullptr) { g_dma_ev = CreateEventW(nullptr, FALSE, FALSE, nullptr); }
             if (g_dma_ev != nullptr && g_dma_slot_val[cs] != 0ull &&
@@ -3476,8 +3343,8 @@ void MGPU_PRODUCER_CALL api_present(void* queue_raw) {
                           SUCCEEDED(g_dma_alloc[cs]->Reset()) &&
                           SUCCEEDED(g_dma_list[cs]->Reset(g_dma_alloc[cs].Get(), nullptr));
             if (dma_ok) {
-                for (uint32_t i = 0; i < g_pending_copy_n; ++i) {
-                    const PendingCopy& pc = g_pending_copy[i];
+                for (uint32_t i = 0; i < stage::pending_count(); ++i) {
+                    const stage::PendingCopy& pc = stage::pending(i);
                     ID3D12Resource* ssrc = (pc.src != nullptr) ? pc.src
                                              : g_stage[pc.stream].Get();
                     if (pc.dst == nullptr || ssrc == nullptr) { continue; }
@@ -3502,7 +3369,7 @@ void MGPU_PRODUCER_CALL api_present(void* queue_raw) {
                 dma_abort = true;   // 槽没填上 => 禁止发布
             }
         }
-        g_pending_copy_n = 0u;
+        stage::clear_pending();
         if (dma_abort) {
             // 槽没有被填上：把本帧降级为"无数据帧"（published=0 => 消费端不会解它）。
             published_val = 0ull;
@@ -3583,7 +3450,7 @@ void MGPU_PRODUCER_CALL api_present(void* queue_raw) {
                     "pending_copy=%u pub=%llu fail_dma=%llu",
                     static_cast<unsigned long>(rr),
                     static_cast<unsigned long long>(g_seq), slot,
-                    g_pending_copy_n,
+                    stage::pending_count(),
                     static_cast<unsigned long long>(g_m.pub),
                     static_cast<unsigned long long>(g_m.fail_dma));
                 dbg(b);
@@ -3744,7 +3611,7 @@ int MGPU_PRODUCER_CALL api_start(const void* fg_api) {
     g_codec_on = false;
     // H 车道：默认开（HUDless 和 depth 同一条 off-frame 车道）
     g_h_mode = env_bool("MGPU_H_MODE", true);
-    g_dma_copy_on = env_bool("MGPU_DMA_COPY", true);
+    stage::set_dma_copy(env_bool("MGPU_DMA_COPY", true));
     if (const char* e = std::getenv("MGPU_H_DIV")) {
         const int v = std::atoi(e);
         if (v == 2 || v == 4) { g_h_div = static_cast<uint32_t>(v); }
@@ -3951,18 +3818,10 @@ void on_teardown_request() {
         g_slot[i] = Slot{};
         g_fv[i] = 0;
     }
-    g_fr_stage[0].Reset();
-    g_fr_stage[1].Reset();
-    g_fr_stage_bytes[0] = 0ull;
-    g_fr_stage_bytes[1] = 0ull;
-    g_raw_stage[0].Reset();
-    g_raw_stage[1].Reset();
-    g_raw_stage_bytes[0] = 0ull;
-    g_raw_stage_bytes[1] = 0ull;
+    stage::release_all();   // fr/raw staging + 待提交拷贝
     g_slw = 0u; g_slh = 0u;
     g_hmvf = DXGI_FORMAT_UNKNOWN;
     g_hdf  = DXGI_FORMAT_UNKNOWN;
-    g_pending_copy_n = 0u;
     InterlockedExchange(&g_slots_state, 0);
     InterlockedExchange(&g_init_pending, 0);
     dbg("tx: transport torn down (all stream resources released)");
@@ -3986,18 +3845,16 @@ uint64_t slot_width(uint32_t s) {
     return (r != nullptr) ? r->GetDesc().Width : 0ull;
 }
 bool dma_copy_enabled() {
-    return g_dma_enabled && g_dma_copy_on && g_pending_copy_n < 4u;
+    return g_dma_enabled && stage::dma_copy() && stage::pending_count() < 4u;
 }
-bool ensure_fr_stage(int st, uint64_t bytes) { return ::ensure_fr_stage(st, bytes); }
+bool ensure_fr_stage(int st, uint64_t bytes) { return stage::ensure_fr(st, bytes); }
 ID3D12Resource* fr_stage(int st) {
-    return (st >= 0 && st <= 1) ? g_fr_stage[st].Get() : nullptr;
+    return stage::fr(st);
 }
 bool add_pending_copy(int stream, uint32_t slot, ID3D12Resource* dst,
                       ID3D12Resource* src, uint64_t bytes) {
-    if (g_pending_copy_n >= 4u || dst == nullptr || src == nullptr) { return false; }
-    PendingCopy& pc = g_pending_copy[g_pending_copy_n++];
-    pc.stream = stream; pc.slot = slot; pc.dst = dst; pc.src = src; pc.bytes = bytes;
-    return true;
+    if (src == nullptr) { return false; }
+    return stage::add_copy(stream, slot, dst, bytes, src);
 }
 bool legacy_encode(ID3D12GraphicsCommandList* list, int stage_idx, int stream, uint32_t slot,
                    ID3D12Resource* src, uint32_t src_state, DXGI_FORMAT fmt,
@@ -4007,25 +3864,7 @@ bool legacy_encode(ID3D12GraphicsCommandList* list, int stage_idx, int stream, u
 }
 void note_enc_fail() { ++g_m.fail_enc; }
 ID3D12Resource* ensure_raw_stage(int stream, uint64_t bytes) {
-    if (stream < 0 || stream > 1 || bytes == 0ull || g_dev == nullptr) { return nullptr; }
-    if (g_raw_stage[stream] != nullptr && g_raw_stage_bytes[stream] >= bytes) {
-        return g_raw_stage[stream].Get();
-    }
-    g_raw_stage[stream].Reset();
-    D3D12_HEAP_PROPERTIES hp{}; hp.Type = D3D12_HEAP_TYPE_DEFAULT;
-    D3D12_RESOURCE_DESC bd{};
-    bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-    bd.Width = (bytes + 65535ull) & ~65535ull;
-    bd.Height = 1; bd.DepthOrArraySize = 1; bd.MipLevels = 1;
-    bd.Format = DXGI_FORMAT_UNKNOWN; bd.SampleDesc.Count = 1;
-    bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-    if (FAILED(g_dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &bd,
-            D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&g_raw_stage[stream])))) {
-        g_raw_stage_bytes[stream] = 0ull;
-        return nullptr;
-    }
-    g_raw_stage_bytes[stream] = bd.Width;
-    return g_raw_stage[stream].Get();
+    return stage::ensure_raw(stream, bytes);
 }
 void bar(ID3D12GraphicsCommandList* list, ID3D12Resource* r,
          uint32_t before, uint32_t after) {

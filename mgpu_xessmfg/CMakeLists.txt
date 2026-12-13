@@ -224,6 +224,7 @@ if (WIN32)
         src/runtime/consumer_main_win.cpp
         src/transport/wgc_capture_win.cpp
         src/transport/xm_consumer_win.cpp
+        src/transport/xm_consumer_transport_win.cpp   # 消费者传输：解码/raw 拷贝（按 lane）
         src/fg/xess_fg_backend_win.cpp
         src/fg/xefg_pacing_win.cpp
         src/fg/flip_queue_win.cpp          # flip queue（GPU 侧闸门，xefg_pacing 的 Detour 依赖它）
@@ -243,6 +244,7 @@ if (WIN32)
         src/runtime/consumer_v3_win.cpp
         src/transport/wgc_capture_win.cpp
         src/transport/xm_consumer_win.cpp
+        src/transport/xm_consumer_transport_win.cpp   # 消费者传输：解码/raw 拷贝（按 lane）
         src/fg/xess_fg_backend_win.cpp
         src/fg/xefg_pacing_win.cpp
         src/fg/flip_queue_win.cpp          # flip queue（同上；v3 也直接编译 fg 源，不链 mgpu_win_fg）
@@ -250,6 +252,7 @@ if (WIN32)
         src/fg/flip_meter_sw_win.cpp       # ★ 软件级：FSR3 式 presenter
         src/fg/flip_meter_os_win.cpp       # ★ OptiScaler 式（绝对网格 + 闭环跟随）
         src/fg/mfg_pacing_host_win.cpp      # 路线 A/M2：上游 sdk_pacing 门面
+        src/transport/xm_consumer_transport_win.cpp   # 消费者传输：解码/raw 拷贝（按 lane）
         src/fg/shader_cso_win.cpp)
     add_dependencies(mgpu_consumer_v3 mgpu_shaders)
     target_link_libraries(mgpu_consumer_v3 PRIVATE mgpu_core)
@@ -283,6 +286,7 @@ if (WIN32)
             src/runtime/host_run_win.cpp        # host_run()（策略 + 循环骨架 + 收尾）
             src/transport/wgc_capture_win.cpp   # P1：抓游戏窗口
             src/transport/xm_consumer_win.cpp   # P2b：真 MV/Depth（xm 环）
+            src/transport/xm_consumer_transport_win.cpp   # 传输实现：解码/raw 拷贝（按 lane）
             src/fg/shader_cso_win.cpp)          # P1：颜色桥的 colour_convert CSO
         add_dependencies(mgpu_win_host mgpu_shaders)
         target_link_libraries(mgpu_win_host PUBLIC mgpu_core mgpu_win_fg)   # P2：XessFgBackend
@@ -304,6 +308,8 @@ if (WIN32)
     add_library(mgpu_producer SHARED
         src/transport/xm_producer_win.cpp
         src/transport/xm_marker_win.cpp
+        src/transport/xm_tx_diag_win.cpp
+        src/transport/xm_tx_stage_win.cpp
         src/transport/xm_tx_apply_win.cpp
         src/transport/xm_tx_codec_win.cpp
         src/transport/xm_tx_texture_win.cpp
