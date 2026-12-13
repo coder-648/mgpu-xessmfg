@@ -2244,3 +2244,46 @@ batch=40.7/s  **out=120.0/s**  in=40.0  present=24.86ms  drainfail=0
 
 那是**自持呈现 + 软件 floor**下的结论。换成库 pacing 后 k=3 能到 120.0。
 ⇒ **"自持呈现"本身是性能负担**（每帧 4K copy + 双重节流），lock_frame 的选择是对的。
+
+### 7.54 k=3 稳定化：`MGPU_WGC_RETRY`（颜色晚到 1-3ms 吸收掉）
+
+#### 问题
+
+k=3 的批节奏 25ms 与颜色 40fps（25ms）**严格同频**，相位抖动 1-2ms 就 `next_latest` 空手
+⇒ `drainfail 19-35/10s` ⇒ out 从 120 掉到 103-112。
+
+#### 修法
+
+`drain_game` 在 `next_latest` 失败时**短重试**（最多 3 次 × 1ms）。
+drain_game 在 worker 里（不持锁），Sleep 安全；worker 有 30% 余量。
+`MGPU_WGC_RETRY=0` 可关。
+
+#### 实测（与 §7.53 同一配置）
+
+| 指标 | 无重试 | **有重试** |
+|---|---|---|
+| out | 102.9–111.7 | **116.8–118.2** |
+| drainfail | 19–35/10s | **7–13/10s** |
+| present | 24.9–26.3ms | 24.85–25.16ms |
+
+#### 结论与剩余 2.5%
+
+out ≈117（峰值 120.0），`in≈38-39`（不是 40）—— 差的 1-2 帧/s 来自剩余的 drainfail。
+要严格 120 需要"内容队列（深度 2，worker 提前缓冲颜色）"，属下一步。
+
+#### 复现台最终推荐配置（k=3 / 40×3，100% MV/depth，真双卡）
+
+```bat
+set MGPU_PRESENT_OWNER=library   rem 不自持呈现（库的 swapchain）
+set MGPU_PACER=1                 rem frameRenderTime = k/C（库自己 pacing）
+set MGPU_VRR_PRESENT=3           rem Present(0)
+set MGPU_FRAME_FLOOR=0           rem 关我们的 floor（避免双重节流）
+set MGPU_PRESENT_NOWAIT=1        rem 不等 frameWaitable
+set MGPU_WGC_RETRY=1             rem 颜色 1-3ms 抖动吸收（默认开）
+set MGPU_HOST_FG_K=3
+set MGPU_MV_SCALE_PCT=100
+set MGPU_WGC_LAGMARK=1
+set MGPU_XM_SLOTS=8
+set MGPU_PF_THREAD=1
+```
+⇒ `out 116.8–118.2（峰值 120.0）、present 24.9ms、drainfail 7–13`

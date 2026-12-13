@@ -161,7 +161,23 @@ bool drain_game(HostCtx& h, uint32_t max_frames) {
     // ★ NOFAST 也走 next_latest —— 不抽干由 next_latest 内部处理（保持延迟 marker，
     //   避免旧 emit 的同步 Map）。见 wgc_capture_win.cpp 的 lagmark 分支。
     (void)nofast;
-    const bool got1 = h.cap.next_latest(fa);
+    bool got1 = h.cap.next_latest(fa);
+    // ★★ 2026-12-13（**drainfail 的最后一块**）：颜色帧到达与批节奏同频（k=3 时都是 25ms），
+    //   相位抖动 1-2ms 就会让 next_latest 空手 ⇒ drainfail 2-3.5/s ⇒ out 从 120 掉到 103-112。
+    //   worker 有 30% 余量，这里**短重试**（最多 3ms，每次 1ms）吸收抖动；
+    //   注意：drain_game 在 worker 里调用（不持任何锁），Sleep 是安全的。
+    if (!got1) {
+        static const bool retry_on = [] {
+            const char* e = std::getenv("MGPU_WGC_RETRY");
+            return (e == nullptr) || (e[0] != '0');
+        }();
+        if (retry_on) {
+            for (int i = 0; i < 3 && !got1; ++i) {
+                Sleep(1);
+                got1 = h.cap.next_latest(fa);
+            }
+        }
+    }
     if (got1 && fa.native != nullptr &&
         h.colour.update(static_cast<ID3D11Texture2D*>(fa.native))) {
         any = true;
