@@ -1192,15 +1192,18 @@ bool ensure_slots_impl(uint32_t w, uint32_t h, DXGI_FORMAT mvf, DXGI_FORMAT df,
         if (out_align != nullptr) { *out_align = a; }
         return align_up(ai.SizeInBytes, a);
     };
+    // ★★ 2026-12-14（缺陷修复）：槽的物理大小按**内容尺寸**算（w_s/h_s），
+    //   不是渲染尺寸。raw 33/50% 时共享纹理按内容几何放置，按 4K 算会与
+    //   消费端的行距/偏移契约不一致（raw 粗分辨率那条一直不通的嫌疑点）。
     const uint64_t mv_slot = codec_mv
-        ? xm::align64k(mgpu::fg::LosslessCodecGpu::bytes(w, h))
-        : ((alloc_al(mvf_c, &al_mv) > g_layout.streams[xm::kStreamMv].slot_bytes)
-               ? align_up(alloc_al(mvf_c, &al_mv), al_mv)
+        ? xm::align64k(mgpu::fg::LosslessCodecGpu::bytes(w_s, h_s))
+        : ((alloc_al(mvf_c, &al_mv, w_s, h_s) > g_layout.streams[xm::kStreamMv].slot_bytes)
+               ? align_up(alloc_al(mvf_c, &al_mv, w_s, h_s), al_mv)
                : align_up(g_layout.streams[xm::kStreamMv].slot_bytes, al_mv));
     const uint64_t dp_slot = codec_depth
-        ? xm::align64k(mgpu::fg::LosslessCodecGpu::bytes(w, h))
-        : ((alloc_al(df_c, &al_dp) > g_layout.streams[xm::kStreamDepth].slot_bytes)
-               ? align_up(alloc_al(df_c, &al_dp), al_dp)
+        ? xm::align64k(mgpu::fg::LosslessCodecGpu::bytes(w_s, h_s))
+        : ((alloc_al(df_c, &al_dp, w_s, h_s) > g_layout.streams[xm::kStreamDepth].slot_bytes)
+               ? align_up(alloc_al(df_c, &al_dp, w_s, h_s), al_dp)
                : align_up(g_layout.streams[xm::kStreamDepth].slot_bytes, al_dp));
     const bool ui_on = g_layout.streams[xm::kStreamUi].slots != 0u;
     const uint32_t ui_slots = ui_on ? g_layout.streams[xm::kStreamUi].slots : 0u;
@@ -2093,6 +2096,11 @@ void MGPU_FG_CALL on_record(const MgpuFgFrame* f, void* /*user*/) {
     // patch 几何（输出/面板尺寸）：首帧/分辨率变化都从这里取，重建判据也包含它。
     uint32_t pw = 0, ph = 0;
     patch_dims_from_frame(f, rw, rh, &pw, &ph);
+    // ★★ 2026-12-14（传输计划）：UI 流的显式尺寸（0 = 用输出/面板尺寸）。
+    if (mgpu::fg::xm::tx::plan_ready()) {
+        const auto& us = mgpu::fg::xm::tx::spec(mgpu::fg::xm::kStreamUi);
+        if (us.width != 0u && us.height != 0u) { pw = us.width; ph = us.height; }
+    }
     const bool render_changed = (rw != g_slw || rh != g_slh || md.Format != g_hmvf);
     const bool patch_changed  = (pw != g_patch_w || ph != g_patch_h);
     if (st == 2 && (render_changed || patch_changed)) {
@@ -3125,39 +3133,16 @@ void MGPU_PRODUCER_CALL api_present(void* queue_raw) {
                         (void)WaitForSingleObject(s_fr_ev, 20u);
                     }
                 }
-                const bool fr_dma_ok = g_dma_enabled && g_dma_copy_on && g_pending_copy_n < 4u;
-                // ★★ 2026-12-14（**"看起来像 keep2x" 的根因**）：`MGPU_FR_CODEC=d`
-                //   （只开 depth）时，fr_encode 对 MV 直接返回 false —— 原代码于是把
-                //   `g_pending.valid=false`，但同一帧仍会发布 ⇒ 共享 MV 槽**从未被写**
-                //   （全 0）⇒ XeFG 没有任何运动矢量，插值退化成交叉淡入/近似复制。
-                //   修法：fr 没开 MV 时走**旧 lossless codec**（消费端 `!fr_enabled(0)`
-                //   本来就用旧解码，两端一致），保证 MV 数据真的在流里。
-                const bool fr_mv_on = mgpu::fg::xm::tx::codec_mv_is_fr();
-                bool fr_mv_ok = false;
-                bool fr_stage_ok = false, fr_enc_ok = false;
-                if (fr_mv_on) {
-                    fr_stage_ok = ensure_fr_stage(0, g_slot[slot].mv->GetDesc().Width);
-                    fr_enc_ok = fr_stage_ok &&
-                        mgpu::fg::fr_encode(list, g_dev, mv_src, static_cast<uint32_t>(mv_st),
-                                            g_fr_stage[0].Get(), mv_w, mv_h,
-                                            /*depth=*/false, /*final_copy=*/false);
-                    fr_mv_ok = fr_dma_ok && fr_enc_ok;
-                    if (fr_mv_ok && g_pending_copy_n < 4u) {
-                        PendingCopy& pc = g_pending_copy[g_pending_copy_n++];
-                        pc.stream = 0; pc.slot = slot;
-                        pc.dst    = g_slot[slot].mv.Get();
-                        pc.src    = g_fr_stage[0].Get();
-                        pc.bytes  = static_cast<uint64_t>(mgpu::fg::FrCodecGpu::tiles(mv_w, mv_h)) *
-                                    mgpu::fg::FrCodecGpu::kSlotWords * 4ull;
-                    }
-                } else {
-                    fr_mv_ok = encode_to_slot_staged(
-                        list, /*stage_idx=*/0, /*stream=*/0, slot, mv_src,
-                        mv_st,
-                        rsp_ok ? DXGI_FORMAT_R16G16_FLOAT : g_pending.mvf,
-                        g_slot[slot].mv.Get(), mv_w, mv_h);
-                    fr_enc_ok = fr_mv_ok;
-                }
+                // ★★ 2026-12-14（下沉）：编码函数体在 xm_tx_codec_win.cpp（按 lane 选 fr/legacy）。
+                mgpu::fg::xm::tx::StreamIo mv_io{};
+                mv_io.list = list; mv_io.slot = slot; mv_io.src = mv_src;
+                mv_io.src_state = static_cast<uint32_t>(mv_st);
+                mv_io.w = mv_w; mv_io.h = mv_h;
+                mv_io.fmt = rsp_ok ? DXGI_FORMAT_R16G16_FLOAT : g_pending.mvf;
+                const bool fr_mv_ok = mgpu::fg::xm::tx::codec_encode_mv(mv_io);
+                const bool fr_stage_ok = fr_mv_ok;
+                const bool fr_enc_ok = fr_mv_ok;
+                const bool fr_dma_ok = fr_mv_ok;
                 if (!fr_mv_ok) {
                     // ★★ 2026-12-13（**"卡死几秒→突发→再卡→TDR" 的根因**）：
                     //   **绝不允许回退旧 codec**。流描述符里 `codec=1` 是常量，消费端永远用
@@ -3292,33 +3277,13 @@ void MGPU_PRODUCER_CALL api_present(void* queue_raw) {
                     declare_unsupported(xm::kXmUnsupportedCodecFmt);
                 } else {
                     // ★★ 2026-12-14（传输协议）：depth 的编码器由协商后的 lane 决定。
-                    const bool fr_dp_lane = mgpu::fg::xm::tx::codec_dp_is_fr();
-                    bool dp_ok = false;
-                    bool fr_dma_ok = false, fr_stage_ok = false, fr_enc_ok = false;
-                    if (!fr_dp_lane) {
-                        // lane = legacy：旧 LosslessCodecGpu（消费端同样走旧解码）
-                        dp_ok = encode_to_slot_staged(
-                            list, /*stage_idx=*/1, /*stream=*/1, slot, dp_src, dp_st,
-                            rsp_ok ? DXGI_FORMAT_R32_FLOAT : g_pending.df,
-                            g_slot[slot].dp.Get(), dp_w, dp_h);
-                        fr_enc_ok = dp_ok;
-                    } else {
-                        fr_dma_ok = g_dma_enabled && g_dma_copy_on && g_pending_copy_n < 4u;
-                        fr_stage_ok = ensure_fr_stage(1, g_slot[slot].dp->GetDesc().Width);
-                        fr_enc_ok = fr_stage_ok &&
-                            mgpu::fg::fr_encode(list, g_dev, dp_src, static_cast<uint32_t>(dp_st),
-                                                g_fr_stage[1].Get(), dp_w, dp_h,
-                                                /*depth=*/true, /*final_copy=*/false);
-                        dp_ok = fr_dma_ok && fr_enc_ok;
-                        if (dp_ok && g_pending_copy_n < 4u) {
-                            PendingCopy& pc = g_pending_copy[g_pending_copy_n++];
-                            pc.stream = 1; pc.slot = slot;
-                            pc.dst    = g_slot[slot].dp.Get();
-                            pc.src    = g_fr_stage[1].Get();
-                            pc.bytes  = static_cast<uint64_t>(mgpu::fg::FrCodecGpu::tiles(dp_w, dp_h)) *
-                                        mgpu::fg::FrCodecGpu::kSlotWords * 4ull;
-                        }
-                    }
+                    mgpu::fg::xm::tx::StreamIo dp_io{};
+                    dp_io.list = list; dp_io.slot = slot; dp_io.src = dp_src;
+                    dp_io.src_state = static_cast<uint32_t>(dp_st);
+                    dp_io.w = dp_w; dp_io.h = dp_h;
+                    dp_io.fmt = rsp_ok ? DXGI_FORMAT_R32_FLOAT : g_pending.df;
+                    const bool dp_ok = mgpu::fg::xm::tx::codec_encode_dp(dp_io);
+                    const bool fr_dma_ok = dp_ok, fr_stage_ok = dp_ok, fr_enc_ok = dp_ok;
                     if (!dp_ok) {
                         // ★ 同 MV：绝不回退旧 codec（否则槽里混格式 ⇒ 消费端乱读）。
                         g_pending.valid = false;
@@ -4006,4 +3971,43 @@ void on_teardown_request() {
     dbg("tx: transport torn down (all stream resources released)");
 }
 }  // namespace mgpu::fg::xm::tx
+
+
+// ============================================================================
+//  传输策略文件用的**薄原语**（不把 g_* 全局直接暴露给策略实现）。
+// ============================================================================
+namespace mgpu::fg::xm::tx::detail {
+ID3D12Device* device() { return g_dev; }
+ID3D12Resource* slot_mv(uint32_t s) {
+    return (s < static_cast<uint32_t>(N)) ? g_slot[s].mv.Get() : nullptr;
+}
+ID3D12Resource* slot_dp(uint32_t s) {
+    return (s < static_cast<uint32_t>(N)) ? g_slot[s].dp.Get() : nullptr;
+}
+uint64_t slot_width(uint32_t s) {
+    ID3D12Resource* r = slot_mv(s);
+    return (r != nullptr) ? r->GetDesc().Width : 0ull;
+}
+bool dma_copy_enabled() {
+    return g_dma_enabled && g_dma_copy_on && g_pending_copy_n < 4u;
+}
+bool ensure_fr_stage(int st, uint64_t bytes) { return ::ensure_fr_stage(st, bytes); }
+ID3D12Resource* fr_stage(int st) {
+    return (st >= 0 && st <= 1) ? g_fr_stage[st].Get() : nullptr;
+}
+bool add_pending_copy(int stream, uint32_t slot, ID3D12Resource* dst,
+                      ID3D12Resource* src, uint64_t bytes) {
+    if (g_pending_copy_n >= 4u || dst == nullptr || src == nullptr) { return false; }
+    PendingCopy& pc = g_pending_copy[g_pending_copy_n++];
+    pc.stream = stream; pc.slot = slot; pc.dst = dst; pc.src = src; pc.bytes = bytes;
+    return true;
+}
+bool legacy_encode(ID3D12GraphicsCommandList* list, int stage_idx, int stream, uint32_t slot,
+                   ID3D12Resource* src, uint32_t src_state, DXGI_FORMAT fmt,
+                   ID3D12Resource* dst, uint32_t w, uint32_t h) {
+    return encode_to_slot_staged(list, stage_idx, stream, slot, src,
+                                 static_cast<D3D12_RESOURCE_STATES>(src_state), fmt, dst, w, h);
+}
+void note_enc_fail() { ++g_m.fail_enc; }
+}  // namespace mgpu::fg::xm::tx::detail
 

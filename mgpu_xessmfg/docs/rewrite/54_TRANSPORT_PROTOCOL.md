@@ -128,3 +128,34 @@ producer: [tx] producer transport torn down (consumer gone)   ← 恰好 1 次
    需要按 `streams[Ui].lane` 选择（UI impl=fr 时）。
 3. raw 33% 的共享槽问题（§8.3）与协议无关，修好即可任意流选择 raw。
 
+
+## 8. 2026-12-14 第三步：编码实现下沉 + 缺陷修复
+
+### 8.1 已下沉
+
+- **MV/Depth 编码函数体**已从 `xm_producer_win.cpp` 移到 `xm_tx_codec_win.cpp`
+  （`codec_encode_mv/dp`：按 lane 选 fr_encode+PendingCopy 或 encode_to_slot_staged）。
+  主文件只填 `StreamIo{list,slot,src,src_state,w,h,fmt}` 并调用；通过
+  `tx::detail::{device,slot_mv,slot_dp,slot_width,dma_copy_enabled,ensure_fr_stage,
+  fr_stage,add_pending_copy,legacy_encode,note_enc_fail}` 这些薄原语访问内部状态，
+  不再把 g_* 全局暴露给策略文件。
+- raw 纹理拷贝仍在主文件（texture 策略文件负责协议判定）；下一步继续下沉。
+
+### 8.2 已修缺陷
+
+| 缺陷 | 修复 |
+|---|---|
+| UI 流的显式尺寸字段没生效 | `on_record` 里按 `plan.s[Ui].width/height` 覆盖 patch 尺寸 |
+| 消费者 UI patch 总是用 legacy codec | `decode_patch` 按 `streams[Ui].lane` 选 fr_decode（私有 buffer + UAV 状态） |
+| 槽的物理大小按渲染尺寸算 | 改为按内容尺寸 `w_s/h_s`（raw 33/50% 的偏移/行距契约更一致） |
+
+### 8.3 仍未解决
+
+- **raw 粗分辨率（25/33/50%）MV 仍为 0**：100% 正常；内容尺寸分配已改仍不通，
+  说明剩余问题在共享纹理在非 4K 尺寸下的拷贝/行距契约（与协议无关）。
+- raw 纹理拷贝的函数体还留在主文件。
+
+### 8.4 回归
+
+默认（codec）复现台：`[tx] applied plan: mv(proto=1 impl=0) dp(proto=1 impl=1)` →
+`cur.mv=4096/4096`、out 99.1 @k=2；raw 计划：`mv(proto=2)` 生效、out 103.1（MV 仍 0）。

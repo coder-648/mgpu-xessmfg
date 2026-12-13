@@ -1001,6 +1001,49 @@ bool XmConsumer::decode_patch(uint32_t slot, ID3D12GraphicsCommandList* cl) {
         t.Transition.StateAfter  = b;
         cl->ResourceBarrier(1, &t);
     };
+    // ★★ 2026-12-14（传输计划）：UI 流按发布出来的 lane 选解码器。
+    //   lane=kLaneFrCodec -> fr_decode（槽 buffer 先拷到私有 buffer，再解到 R10 patch）。
+    if (us.lane == mgpu::fg::xm::kLaneFrCodec) {
+        static Microsoft::WRL::ComPtr<ID3D12Resource> priv;
+        const uint64_t nb = ui_[uslot]->GetDesc().Width;
+        if (!priv || priv->GetDesc().Width < nb) {
+            priv.Reset();
+            D3D12_HEAP_PROPERTIES hp{}; hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+            D3D12_RESOURCE_DESC pd{};
+            pd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER; pd.Width = nb;
+            pd.Height = 1; pd.DepthOrArraySize = 1; pd.MipLevels = 1;
+            pd.Format = DXGI_FORMAT_UNKNOWN; pd.SampleDesc.Count = 1;
+            pd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+            if (FAILED(dev_->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &pd,
+                    D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&priv)))) {
+                return false;
+            }
+        }
+        bar(ui_[uslot].Get(), D3D12_RESOURCE_STATE_COPY_DEST,
+            D3D12_RESOURCE_STATE_COPY_SOURCE);
+        bar(priv.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+        cl->CopyBufferRegion(priv.Get(), 0, ui_[uslot].Get(), 0, nb);
+        bar(priv.Get(), D3D12_RESOURCE_STATE_COPY_DEST,
+            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        bar(patch_local_.Get(), D3D12_RESOURCE_STATE_COMMON,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        if (!mgpu::fg::fr_decode(cl, dev_, priv.Get(), patch_local_.Get(), w, h, false)) {
+            return false;
+        }
+        {
+            D3D12_RESOURCE_BARRIER u{};
+            u.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+            u.UAV.pResource = patch_local_.Get();
+            cl->ResourceBarrier(1, &u);
+        }
+        bar(patch_local_.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_COMMON);
+        bar(priv.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+            D3D12_RESOURCE_STATE_COMMON);
+        bar(ui_[uslot].Get(), D3D12_RESOURCE_STATE_COPY_SOURCE,
+            D3D12_RESOURCE_STATE_COPY_DEST);
+        return true;
+    }
     bar(ui_[uslot].Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     bar(patch_local_.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     codec.decode(cl, dev_, ui_[uslot].Get(), patch_local_.Get(), w, h,

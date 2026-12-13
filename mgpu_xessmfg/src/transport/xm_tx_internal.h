@@ -5,6 +5,11 @@
 //  由 xm_tx_apply_win.cpp 维护；xm_producer_win.cpp 只按这些值做数据路径决策。
 // ============================================================================
 #pragma once
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <d3d12.h>
 #include <cstdint>
 #include "mgpu/transport/xm_transport.h"
 
@@ -40,7 +45,37 @@ inline bool proto_is_raw(uint32_t id)         { return proto_is(id, kSpRawTextur
 inline bool proto_is_resample(uint32_t id)    { return proto_is(id, kSpResample); }
 inline bool impl_is_fr(uint32_t id)           { return plan_ready() && spec(id).impl == kImplFr; }
 
-// ---- 三种传输模式各自的策略（实现分别在 xm_tx_codec/texture/resample_win.cpp）----
+// ---- 一条流的提交上下文（主文件填好；策略文件只做编码/拷贝）----
+struct StreamIo {
+    ID3D12GraphicsCommandList* list = nullptr;
+    uint32_t slot = 0;
+    ID3D12Resource* src = nullptr;
+    uint32_t src_state = 0;       // D3D12_RESOURCE_STATES
+    uint32_t w = 0, h = 0;
+    DXGI_FORMAT fmt = DXGI_FORMAT_UNKNOWN;
+};
+
+// 主文件提供的薄原语（策略文件不直接碰 g_* 全局）。
+namespace detail {
+ID3D12Device*   device();
+ID3D12Resource* slot_mv(uint32_t slot);
+ID3D12Resource* slot_dp(uint32_t slot);
+uint64_t        slot_width(uint32_t slot);
+bool            dma_copy_enabled();
+bool            ensure_fr_stage(int stream, uint64_t bytes);
+ID3D12Resource* fr_stage(int stream);
+bool            add_pending_copy(int stream, uint32_t slot, ID3D12Resource* dst,
+                                 ID3D12Resource* src, uint64_t bytes);
+bool            legacy_encode(ID3D12GraphicsCommandList* list, int stage_idx, int stream,
+                              uint32_t slot, ID3D12Resource* src, uint32_t src_state,
+                              DXGI_FORMAT fmt, ID3D12Resource* dst, uint32_t w, uint32_t h);
+void            note_enc_fail();
+}  // namespace detail
+
+// 码流形态的编码入口（实现在 xm_tx_codec_win.cpp）。
+bool codec_encode_mv(const StreamIo& io);
+bool codec_encode_dp(const StreamIo& io);
+
 bool codec_mv_enabled();
 bool codec_dp_enabled();
 bool codec_mv_is_fr();
