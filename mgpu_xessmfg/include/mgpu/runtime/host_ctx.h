@@ -367,6 +367,11 @@ struct HostCtx {
     int      fg_target_k = 1;      // 预限帧期间的目标档（fg_k 此时=1，settle 后 fg_k=目标）
     bool     mv_starve1x = false; // 生产者停发(MV 环饿)时的"颜色直通"状态(菜单/加载)
     uint32_t mv_starve_run = 0;   // 连续 acquire 失败计数(达到阈值才切 1X，避免瞬时抖动)
+    // ★★ 2026-12-14：等"下一个 publication"的连续空转计数。
+    //   生产者停发（菜单/暂停/切场景/DLSS-FG 被关）时 published 永不前进；
+    //   原来无条件 Skip ⇒ worker 不填队列 ⇒ 主线程阻塞在 take() ⇒ 覆盖层冻在
+    //   最后一帧（把游戏菜单整块挡住）= 真机"开菜单画面卡死"。超阈值切颜色直通。
+    uint32_t pub_stall_run = 0;
     bool     pace_pub = false;
     mgpu::fg::ConsumerControl ctl{};
     mgpu::fg::ConsumerSession csess{};   // 33：会话生命周期（Searching/Handshaking/ConnectedRun）

@@ -70,6 +70,7 @@ StageResult stage_capture(LoopState& lc) {
     //   否则 k=1 / mv_starve1x 直通时 present 循环每个 iteration 都 present（按 CPU 循环速率
     //   ~100+/s 重复同一张颜色）→ 起飞阶段 over-present（面板顶 116/120），切 MV 后又骤降出 80 谷。
     bool have_content = false;
+    bool pub_stall = false;
     if (h.mv_on && wg_k > 1 && !wg_fg1x) {
         uint32_t fid_mv = 0;
         // ★ 节拍（对齐 lock_frame 的 `TryGetNextFrame` 语义）：**等一个新的 publication**。
@@ -77,10 +78,36 @@ StageResult stage_capture(LoopState& lc) {
         //   那会让同一 publication 被消费 k 次 ⇒ 每批 Present k 次 ⇒ 往 120Hz 面板灌
         //   ~k×120 帧 ⇒ 抖动/重影/闪烁/掉帧。这里以**生产者的发布**为节拍。
         if (h.pair_last_seq != 0ull && h.ring.published() <= h.pair_last_seq) {
-            { const double ti = now_ms(); Sleep(1);
-              h.loop_sum_idle += (now_ms() - ti); ++h.loop_idle_n; }
-            return StageResult::Skip;
+            // ★★ 2026-12-14（真机"打开菜单画面卡死"的根因）：
+            //   生产者停发（菜单/暂停/切场景/DLSS-FG 被关）时 published 永不前进，
+            //   原来这里**无条件 Skip** ⇒ worker 永远不填队列 ⇒ 主线程阻塞在
+            //   pf_q.take()（看门狗打出 `[wd] ... stage=pacing`）⇒ 自绘覆盖层停在
+            //   最后一帧、把游戏菜单整块挡住 = 看起来"画面卡死"。
+            //   ⇒ 只等 ~60 个循环（≈60-120ms）；超时后切 1X 颜色直通，让 WGC 的
+            //      实时画面（菜单）继续 Present；生产者恢复后自动回 FG。
+            if (h.pub_stall_run < 60u) {
+                ++h.pub_stall_run;
+                { const double ti = now_ms(); Sleep(1);
+                  h.loop_sum_idle += (now_ms() - ti); ++h.loop_idle_n; }
+                return StageResult::Skip;
+            }
+            pub_stall = true;
+            if (!h.mv_starve1x) {
+                h.mv_starve1x = true;
+                // ★ 1X **只关 enabled，不动 interp**（见 host_ctx.h / 47：改 count 会重建
+                //   XeFG 资源，真机开关菜单冻 4–6 s，竞态时表现为卡死）。
+                h.fg1x_k = h.fg_k;
+                (void)h.fg.set_enabled(false);
+                std::printf("[host] pub stall %llu -> 1X present colour (menu/paused), "
+                            "interp KEPT at k=%d\n",
+                            static_cast<unsigned long long>(h.ring.published()), h.fg1x_k);
+                std::fflush(stdout);
+            }
+        } else if (h.pub_stall_run != 0u) {
+            h.pub_stall_run = 0u;   // 有新 publication：退出停发状态（下面会恢复 FG）
         }
+        // pub_stall：本迭代跳过配对/取帧（否则 dup/acquire 分支还会继续空转 Skip）
+        if (!pub_stall) {
         // ★ 2026-12-11（**照 lock_frame 的配对规则**，110_pair_dump.inc:24-37）：
         //   取"**最新的、且时间戳不晚于这一帧颜色**"的 publication：
         //       dt = colour_ms - pub_ms,  要求 -2 <= dt <= 250,  取 dt 最小者。
@@ -243,9 +270,15 @@ StageResult stage_capture(LoopState& lc) {
             if (!h.mv_starve1x) {
                 if (++h.mv_starve_run >= 60u) {
                     h.mv_starve1x = true;
+                    // ★★ 2026-12-14（真机"开菜单冻 4–6 s / 卡死"的根因）：
+                    //   1X **只关 enabled，不动 interp** —— SetNumInterpolatedFrames
+                    //   会让 XeFG 重建资源（模型/描述符/历史），原来进菜单 set_interp(0)、
+                    //   出菜单再 set_interp(k-1) ⇒ 每次开关菜单冻 4–6 s，与 present
+                    //   竞态时直接卡死。OptiScaler 的 1X 也只调 SetEnabled。
+                    h.fg1x_k = h.fg_k;
                     (void)h.fg.set_enabled(false);
-                    (void)h.fg.set_interp(0u);
-                    std::printf("[host] ring starve -> 1X present colour (menu/loading)\n");
+                    std::printf("[host] ring starve -> 1X present colour (menu/loading), "
+                                "interp KEPT at k=%d\n", h.fg1x_k);
                 } else {
                     // ★ 2026-12-11：这里原来 `Sleep(1)`。供给被限帧器钉成 30.000 之后，
                     //   "等下一个 publication"就是关键路径上的最后一段余量（实测 take≈11ms）；
@@ -264,8 +297,15 @@ StageResult stage_capture(LoopState& lc) {
             if (h.mv_starve1x) {
                 h.mv_starve1x = false;
                 (void)h.fg.set_enabled(true);
-                (void)h.fg.set_interp(wg_k > 1u ? static_cast<uint32_t>(wg_k - 1) : 0u);
-                std::printf("[host] ring resumed -> FG on\n");
+                // 只有目标 k 与"进 1X 时的 k"不同才改 interp（正常菜单开关 ⇒ 一次也不改）
+                const uint32_t cfgk = (h.fg_k > 1) ? static_cast<uint32_t>(h.fg_k) : 1u;
+                const uint32_t wask = (h.fg1x_k > 1) ? static_cast<uint32_t>(h.fg1x_k) : 1u;
+                const bool need_int = (cfgk != wask);
+                if (need_int) {
+                    (void)h.fg.set_interp(cfgk > 1 ? (cfgk - 1u) : 0u);
+                }
+                std::printf("[host] ring resumed -> FG on (k=%u interp_changed=%d)\n",
+                            cfgk, need_int ? 1 : 0);
             }
         }
         if (!h.mv_starve1x) {
@@ -321,6 +361,7 @@ StageResult stage_capture(LoopState& lc) {
             }
         }
         }   // end if (!h.mv_starve1x)
+        }   // end if (!pub_stall)
     }
     if (h.game_mode) {
         // ★ present 节奏由"是否有新内容"驱动：新 MV(acquire 成功) 或 新颜色(got_col)。

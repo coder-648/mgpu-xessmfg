@@ -3024,11 +3024,12 @@ void MGPU_PRODUCER_CALL api_present(void* queue_raw) {
                     }
                 }
                 const bool fr_dma_ok = g_dma_enabled && g_dma_copy_on && g_pending_copy_n < 4u;
-                const bool fr_mv_ok = fr_dma_ok &&
-                    (ensure_fr_stage(0, g_slot[slot].mv->GetDesc().Width) &&
-                     mgpu::fg::fr_encode(list, g_dev, mv_src, static_cast<uint32_t>(mv_st),
+                const bool fr_stage_ok = ensure_fr_stage(0, g_slot[slot].mv->GetDesc().Width);
+                const bool fr_enc_ok = fr_stage_ok &&
+                    mgpu::fg::fr_encode(list, g_dev, mv_src, static_cast<uint32_t>(mv_st),
                                         g_fr_stage[0].Get(), mv_w, mv_h,
-                                        /*depth=*/false, /*final_copy=*/false));
+                                        /*depth=*/false, /*final_copy=*/false);
+                const bool fr_mv_ok = fr_dma_ok && fr_enc_ok;
                 if (fr_mv_ok && g_pending_copy_n < 4u) {
                     PendingCopy& pc = g_pending_copy[g_pending_copy_n++];
                     pc.stream = 0; pc.slot = slot;
@@ -3045,6 +3046,20 @@ void MGPU_PRODUCER_CALL api_present(void* queue_raw) {
                     //   跑不了 codec 就**整帧不发布**。
                     g_pending.valid = false;
                     ++g_m.fail_enc;
+                    // ★★ 2026-12-14（诊断）：把"编码失败"拆成 dma/stage/encode 三个原因，
+                    //   否则只能靠猜（真机 40fps 掉到 30fps 就是这条路径在丢帧）。
+                    static uint64_t s_enc_warn_ms = 0ull;
+                    const uint64_t noww = static_cast<uint64_t>(GetTickCount64());
+                    if (noww - s_enc_warn_ms >= 1000ull) {
+                        s_enc_warn_ms = noww;
+                        char b[192];
+                        std::snprintf(b, sizeof(b),
+                            "warn: mv codec FAILED (input frame dropped): dma_ok=%d "
+                            "stage_ok=%d enc_ok=%d %ux%u pending=%u",
+                            fr_dma_ok ? 1 : 0, fr_stage_ok ? 1 : 0, fr_enc_ok ? 1 : 0,
+                            mv_w, mv_h, g_pending_copy_n);
+                        dbg(b);
+                    }
                 }
                 {
                     static int told_enc = 0;
@@ -3124,11 +3139,12 @@ void MGPU_PRODUCER_CALL api_present(void* queue_raw) {
                     declare_unsupported(xm::kXmUnsupportedCodecFmt);
                 } else {
                     const bool fr_dma_ok = g_dma_enabled && g_dma_copy_on && g_pending_copy_n < 4u;
-                    const bool fr_dp_ok = fr_dma_ok &&
-                        (ensure_fr_stage(1, g_slot[slot].dp->GetDesc().Width) &&
-                         mgpu::fg::fr_encode(list, g_dev, dp_src, static_cast<uint32_t>(dp_st),
+                    const bool fr_stage_ok = ensure_fr_stage(1, g_slot[slot].dp->GetDesc().Width);
+                    const bool fr_enc_ok = fr_stage_ok &&
+                        mgpu::fg::fr_encode(list, g_dev, dp_src, static_cast<uint32_t>(dp_st),
                                             g_fr_stage[1].Get(), dp_w, dp_h,
-                                            /*depth=*/true, /*final_copy=*/false));
+                                            /*depth=*/true, /*final_copy=*/false);
+                    const bool fr_dp_ok = fr_dma_ok && fr_enc_ok;
                     if (fr_dp_ok && g_pending_copy_n < 4u) {
                         PendingCopy& pc = g_pending_copy[g_pending_copy_n++];
                         pc.stream = 1; pc.slot = slot;
@@ -3141,6 +3157,18 @@ void MGPU_PRODUCER_CALL api_present(void* queue_raw) {
                         // ★ 同 MV：绝不回退旧 codec（否则槽里混格式 ⇒ 消费端乱读）。
                         g_pending.valid = false;
                         ++g_m.fail_enc;
+                        static uint64_t s_enc_warn_ms2 = 0ull;
+                        const uint64_t noww2 = static_cast<uint64_t>(GetTickCount64());
+                        if (noww2 - s_enc_warn_ms2 >= 1000ull) {
+                            s_enc_warn_ms2 = noww2;
+                            char b[192];
+                            std::snprintf(b, sizeof(b),
+                                "warn: dp codec FAILED (input frame dropped): dma_ok=%d "
+                                "stage_ok=%d enc_ok=%d %ux%u pending=%u",
+                                fr_dma_ok ? 1 : 0, fr_stage_ok ? 1 : 0, fr_enc_ok ? 1 : 0,
+                                dp_w, dp_h, g_pending_copy_n);
+                            dbg(b);
+                        }
                     }
                 }
             }
