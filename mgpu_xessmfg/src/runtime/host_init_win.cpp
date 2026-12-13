@@ -1047,6 +1047,9 @@ int host_init_inputs(HostCtx& h, HostInitParams& p, HostSetup& s) {
     if (p.want_fg && (h.k_auto || h.fg_k > 1) &&
         mgpu::env_flag_value(std::getenv("MGPU_HOST_FG_MV"), false)) {
         for (int i = 0; i < 600 && h.ring.slots() == 0u; ++i) {   // 最多 ~30s
+            // ★★ 2026-12-14（传输计划）：生产者要等我们的 plan 才会建布局；
+            //   在这个等待循环里持续发送（幂等），否则双方互等。
+            host_publish_plan(h);
             (void)h.ring.init(h.dev.Get());
             if (h.ring.slots() == 0u) { Sleep(50); }
         }

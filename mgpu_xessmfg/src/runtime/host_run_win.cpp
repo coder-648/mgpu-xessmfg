@@ -54,9 +54,9 @@ int host_run(const HostRunDesc& desc) {
     HostInitParams p;
     HostSetup      setup;
     HostCtx        h;
-    // ★★ 2026-12-14（传输协议）：消费者在这里选择传输形态（env 只是默认），
-    //   握手时由 host_publish_session 发布给生产者；双方按同一 spec 初始化。
-    h.tp_spec = mgpu::fg::xm::tp_from_env();
+    // ★★ 2026-12-14（传输计划）：消费者在这里**决定每条流**的协议与参数；
+    //   握手时下发，生产者只按计划创建资源。
+    h.tp_plan = mgpu::fg::xm::plan_from_env();
 
     int rc = host_init_params(p);
     if (rc != 0) { return rc; }
@@ -136,8 +136,8 @@ int host_run(const HostRunDesc& desc) {
     rc = host_init_device(h, p, setup);   if (rc != 0) { return rc; }
     rc = host_init_chain(h, p, setup);    if (rc != 0) { return rc; }
     rc = host_init_targets(h, p, setup);  if (rc != 0) { return rc; }
-    rc = host_init_inputs(h, p, setup);   if (rc != 0) { return rc; }
     rc = host_init_session(h, p, setup);  if (rc != 0) { return rc; }
+    rc = host_init_inputs(h, p, setup);   if (rc != 0) { return rc; }
     rc = host_init_overlay(h, p, setup);  if (rc != 0) { return rc; }
     rc = host_init_capture(h, p, setup);  if (rc != 0) { return rc; }
 

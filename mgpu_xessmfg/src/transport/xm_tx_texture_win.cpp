@@ -9,7 +9,7 @@
 
 namespace mgpu::fg::xm::tx {
 
-bool texture_mv_raw() { return (g_kind != kTpCodec) || (g_mv_lane == kLaneRawTexture); }
-bool texture_dp_raw() { return (g_kind != kTpCodec) || (g_dp_lane == kLaneRawTexture); }
+bool texture_mv_raw() { return plan_ready() && !proto_is_codec(kStreamMv); }
+bool texture_dp_raw() { return plan_ready() && !proto_is_codec(kStreamDepth); }
 
 }  // namespace mgpu::fg::xm::tx

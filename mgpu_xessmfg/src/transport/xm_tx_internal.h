@@ -12,34 +12,41 @@ namespace mgpu { struct DfSync; }
 
 namespace mgpu::fg::xm::tx {
 
-// 协商后的传输参数（消费者请求应用后写在这里）。
-extern uint32_t g_kind;       // TransportKind（默认 kTpCodec）
-extern uint32_t g_mv_lane;    // TransportLane
-extern uint32_t g_dp_lane;
-extern uint32_t g_ui_lane;
-extern uint32_t g_mv_pct;     // 0 = auto
-extern uint32_t g_slots;      // 0 = auto
-extern uint64_t g_applied_req;
+// 协商后的传输计划（消费者在握手时下发；生产者只按它执行）。
+extern TransportPlan g_plan;
+extern bool          g_ready;        // 计划已应用（在此之前生产者不建任何传输资源）
+extern uint64_t      g_plan_req;     // 最近一次应用的请求 token
 
-// 主文件实现：把布局标记为需要重建（下一次 on_record 走 start_slot_init）。
-void on_relayout_request();
+// 主文件实现：
+void on_relayout_request();   // 作废布局（下次 on_record 重建）
+void on_teardown_request();   // 释放全部传输资源（消费者结束）
 
-// 生产者启动时从 env 初始化（未协商前的默认，保持既有行为）。
-void init_from_env();
+// 生产者启动：**不做任何传输初始化**（等消费者计划）。
+void init_no_transport();
 
-// 每帧/每次记录前调用：读 DfSync 的 tp_*，校验并应用，回写 ack/state。
+// 每帧/每次记录前调用：读 DfSync 的 tp_plan_*，校验并应用，回写 ack/state。
 void poll(mgpu::DfSync* sync);
 
+// 消费者长时间不在 => 析构（由主文件在 no-consumer 门里调用）。
+void teardown();
+
+inline bool plan_ready() { return g_ready; }
+inline const StreamSpec& spec(uint32_t id) {
+    return g_plan.s[(id < kStreamCount) ? id : 0u];
+}
+inline bool proto_is(uint32_t id, StreamProtocol p) { return plan_ready() && spec(id).protocol == p; }
+inline bool proto_is_codec(uint32_t id)       { return proto_is(id, kSpCodec); }
+inline bool proto_is_raw(uint32_t id)         { return proto_is(id, kSpRawTexture); }
+inline bool proto_is_resample(uint32_t id)    { return proto_is(id, kSpResample); }
+inline bool impl_is_fr(uint32_t id)           { return plan_ready() && spec(id).impl == kImplFr; }
+
 // ---- 三种传输模式各自的策略（实现分别在 xm_tx_codec/texture/resample_win.cpp）----
-// codec：MV/Depth 是否走码流、以及是否用 fr（否则旧 lossless codec）
 bool codec_mv_enabled();
 bool codec_dp_enabled();
 bool codec_mv_is_fr();
 bool codec_dp_is_fr();
-// texture：是否 raw 纹理槽
 bool texture_mv_raw();
 bool texture_dp_raw();
-// resample：是否为显式降级（升降采样）形态
 bool resample_kind();
 
 }  // namespace mgpu::fg::xm::tx

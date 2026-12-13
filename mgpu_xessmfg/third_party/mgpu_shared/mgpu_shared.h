@@ -985,6 +985,24 @@ struct alignas(64) DfSync
     uint32_t tp_state;
     uint32_t tp_layout_gen;
     uint32_t _pad_tp[2];
+
+    // ---- 传输计划（按流：MV / Depth / UI 各自协议+参数；消费者写、生产者回 ack）----
+    //   生产者**不**预设任何传输：tp_plan_req==0 时它不创建任何槽/编解码资源。
+    uint64_t tp_plan_req;         // (consumer_pid << 32) | generation
+    uint64_t tp_plan_ack;
+    uint32_t tp_plan_state;       // kTpState{0 pending,1 applied,2 rejected}
+    uint32_t tp_plan_gen;         // 生产者每次应用 +1
+    uint32_t tp_plan_count;       // = 3
+    uint32_t tp_plan_version;     // kPlanVersion
+    uint32_t tp_s_proto[3];
+    uint32_t tp_s_impl[3];
+    uint32_t tp_s_w[3];
+    uint32_t tp_s_h[3];
+    uint32_t tp_s_pct[3];
+    uint32_t tp_s_slots[3];
+    uint32_t tp_s_flags[3];
+    uint32_t tp_plan_crc;
+    uint32_t _pad_plan[3];
 };
 
 static_assert(sizeof(DfSync) <= kDfSyncBytes, "DfSync must fit in one 4 KiB page");

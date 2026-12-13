@@ -9,6 +9,8 @@
 
 namespace mgpu::fg::xm::tx {
 
-bool resample_kind() { return g_kind == kTpResample; }
+bool resample_kind() {
+    return plan_ready() && (proto_is_resample(kStreamMv) || proto_is_resample(kStreamDepth));
+}
 
 }  // namespace mgpu::fg::xm::tx

@@ -21,6 +21,44 @@ namespace mgpu::host {
 //   · ConsumerSession::step：Searching→Handshaking 时 send_baseline 落基线(cap/k_init/action/pace)+hs_req++；
 //     ack 到达→ConnectedRun，置 sess_ready 才允许启动模式 FSM；生产者失联→回 Searching 并清 ready。
 //   · 超时重发由 ConsumerSession 内部（kHandshakeTimeoutMs）处理，这里只负责"落基线"落盘动作。
+// ★★ 2026-12-14（传输计划）：消费者选择"每条流用什么协议/参数"，握手时下发。
+//   幂等：只在第一次发送；生产者应用到新布局后回 tp_plan_ack 时打一行日志。
+void host_publish_plan(HostCtx& h) {
+    if (h.sync == nullptr || h.tp_plan.magic != mgpu::fg::xm::kPlanMagic) { return; }
+    if (h.tp_plan_gen == 0ull) {
+        h.tp_plan_gen = 1ull;
+        h.sync->tp_plan_version = h.tp_plan.version;
+        h.sync->tp_plan_count   = h.tp_plan.count;
+        for (uint32_t i = 0; i < mgpu::fg::xm::kStreamCount; ++i) {
+            h.sync->tp_s_proto[i] = h.tp_plan.s[i].protocol;
+            h.sync->tp_s_impl[i]  = h.tp_plan.s[i].impl;
+            h.sync->tp_s_w[i]     = h.tp_plan.s[i].width;
+            h.sync->tp_s_h[i]     = h.tp_plan.s[i].height;
+            h.sync->tp_s_pct[i]   = h.tp_plan.s[i].pct;
+            h.sync->tp_s_slots[i] = h.tp_plan.s[i].slots;
+            h.sync->tp_s_flags[i] = h.tp_plan.s[i].flags;
+        }
+        h.sync->tp_plan_crc   = h.tp_plan.crc;
+        h.sync->tp_plan_state = mgpu::fg::xm::kTpStatePending;
+        h.sync->tp_plan_gen   = 0u;
+        MemoryBarrier();
+        const uint64_t pid = static_cast<uint64_t>(GetCurrentProcessId());
+        h.sync->tp_plan_req = (pid << 32) | h.tp_plan_gen;
+        std::printf("[host] plan -> producer: mv(proto=%u impl=%u pct=%u slots=%u) "
+                    "dp(proto=%u impl=%u) ui(proto=%u impl=%u)\n",
+                    h.tp_plan.s[0].protocol, h.tp_plan.s[0].impl,
+                    h.tp_plan.s[0].pct, h.tp_plan.s[0].slots,
+                    h.tp_plan.s[1].protocol, h.tp_plan.s[1].impl,
+                    h.tp_plan.s[2].protocol, h.tp_plan.s[2].impl);
+        std::fflush(stdout);
+    } else if (!h.tp_plan_logged && h.sync->tp_plan_ack == h.sync->tp_plan_req) {
+        h.tp_plan_logged = true;
+        std::printf("[host] plan applied by producer: state=%u gen=%u\n",
+                    h.sync->tp_plan_state, h.sync->tp_plan_gen);
+        std::fflush(stdout);
+    }
+}
+
 void host_session_tick(HostCtx& h) {
     if (h.sync == nullptr) { return; }
     const uint64_t sms = static_cast<uint64_t>(GetTickCount64());
@@ -45,36 +83,8 @@ void host_session_tick(HostCtx& h) {
     //   （退役了原来的单条 h.csess 直接驱动；成员表内部用逐级+settle+hold 的 ConsumerSession。）
     h.sreg.sweep(sms, /*publish=*/true);
 
-    // ★★ 2026-12-14（传输协议）：消费者选择传输形态，并在握手时告知生产者。
-    //   写一次（gen=1）；生产者 tx::poll 应用后回 tp_ack。二者都按这份 spec 初始化。
-    if (h.sync != nullptr && h.tp_spec.magic == mgpu::fg::xm::kTpMagic) {
-        if (h.tp_req_gen == 0ull) {
-            h.tp_req_gen = 1ull;
-            h.sync->tp_kind    = h.tp_spec.kind;
-            h.sync->tp_mv_lane = h.tp_spec.mv_lane;
-            h.sync->tp_dp_lane = h.tp_spec.dp_lane;
-            h.sync->tp_ui_lane = h.tp_spec.ui_lane;
-            h.sync->tp_mv_pct  = h.tp_spec.mv_pct;
-            h.sync->tp_slots   = h.tp_spec.slots;
-            h.sync->tp_flags   = h.tp_spec.flags;
-            h.sync->tp_crc     = h.tp_spec.crc;
-            h.sync->tp_state   = mgpu::fg::xm::kTpStatePending;
-            h.sync->tp_layout_gen = 0u;
-            MemoryBarrier();
-            h.sync->tp_req = (static_cast<uint64_t>(mgpu::fg::xm::kTpMagic) << 32) | h.tp_req_gen;
-            std::printf("[host] tx request -> producer: kind=%u mv=%u dp=%u ui=%u pct=%u slots=%u\n",
-                        h.tp_spec.kind, h.tp_spec.mv_lane, h.tp_spec.dp_lane, h.tp_spec.ui_lane,
-                        h.tp_spec.mv_pct, h.tp_spec.slots);
-            std::fflush(stdout);
-        } else if (!h.tp_logged && h.sync->tp_ack == h.sync->tp_req) {
-            h.tp_logged = true;
-            std::printf("[host] tx applied by producer: state=%u kind=%u mv=%u dp=%u "
-                        "layout_gen=%u\n",
-                        h.sync->tp_state, h.sync->tp_kind, h.sync->tp_mv_lane,
-                        h.sync->tp_dp_lane, h.sync->tp_layout_gen);
-            std::fflush(stdout);
-        }
-    }
+    // ★★ 2026-12-14（传输计划）：消费者选择"每条流用什么协议/参数"，握手时下发。
+    host_publish_plan(h);
 
     const mgpu::fg::ConsumerPhase cur = h.sreg.phase(id);
     h.sess_ready = h.sreg.connected(id);

@@ -384,11 +384,11 @@ struct HostCtx {
     uint32_t sess_member = 1u;           // sreg 里该渲染 worker 的成员 id
     uint64_t sreg_mm_ms  = 0;            // 影子/真值不一致的限速日志
     mgpu::DfSync* sync = nullptr;
-    // ★★ 2026-12-14（传输协议）：消费者在握手时把这份 spec 发给生产者；
-    //   两者按同一协议初始化（生产者的槽布局 + 双方的 lane/参数）。
-    mgpu::fg::xm::TransportSpec tp_spec{};
-    uint64_t tp_req_gen = 0;      // 0 = 还没发布；>0 = 已发（req = magic|gen）
-    bool     tp_logged  = false;  // 生产者 ack 打过了
+    // ★★ 2026-12-14（传输计划）：消费者决定"每条流用什么协议/参数"，握手时下发；
+    //   生产者只按计划创建资源，消费者断开后析构。
+    mgpu::fg::xm::TransportPlan tp_plan{};
+    uint64_t tp_plan_gen = 0;      // 0 = 还没发布
+    bool     tp_plan_logged = false;
     uint64_t ctl_ms = 0;
     uint64_t meas_start_ms = 0;
     double   w_s[4]{};
@@ -622,6 +622,8 @@ HWND create_osd_window();
 int parse_rates(int (&rates)[12]);
 double dwm_comp_period_ms();
 void host_session_tick(HostCtx& h);
+// ★★ 2026-12-14：把消费者的 TransportPlan 发给生产者（幂等；握手/初始化等待循环都会调）。
+void host_publish_plan(HostCtx& h);
 bool submit_and_wait(HostCtx& h);
 HWND find_game_window(const wchar_t* exe);
 bool tag_backbuffer_rect(mgpu::fg::XessFgBackend& fg, uint32_t pid, uint32_t w, uint32_t h);

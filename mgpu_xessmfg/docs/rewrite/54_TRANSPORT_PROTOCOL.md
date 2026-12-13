@@ -74,3 +74,57 @@ TransportSpec { magic, kind, mv_lane, dp_lane, ui_lane, mv_pct, slots, flags, cr
 1. 把 MV/Depth 的**编码/拷贝函数体**从 `xm_producer_win.cpp` 继续下沉到
    `xm_tx_codec_win.cpp` / `xm_tx_texture_win.cpp`（当前先解耦了策略与文件，函数体仍在主文件）。
 2. 修 raw 33% 的共享槽（`mv_slot/al_mv` 按内容尺寸分配/对齐），之后 `MGPU_TRANSPORT_MODE=raw` 即可上线。
+
+## 7. 2026-12-14 第二步：按流的 TransportPlan（消费者完全拥有传输定义）
+
+> 目标：**传什么、怎么传由消费者决定**；生产者在握手前不做任何传输初始化，
+> 收到计划后才创建，消费者结束后析构。
+
+### 7.1 协议升级：从"全局 spec"到"按流计划"
+
+```cpp
+StreamProtocol : kSpCodec(1) / kSpRawTexture(2) / kSpResample(3)
+StreamImpl     : kImplLegacy(0) / kImplFr(1)
+StreamSpec     : {protocol, impl, width, height, pct, slots, flags}   // 0 = 自动
+TransportPlan  : { magic, version, count=3, StreamSpec s[3], crc }
+                  s[0]=MV, s[1]=Depth, s[2]=UI patch —— **任意流 × 任意协议 × 任意参数**
+```
+
+### 7.2 握手/生命周期
+
+```
+消费者: plan_from_env()  ->  host_publish_plan()  ->  DfSync.tp_plan_*（req=(pid<<32)|gen）
+生产者: tx::poll() 每帧:
+          req 未变 -> 什么都不做
+          校验失败 -> tp_plan_state=rejected
+          与当前计划相同 -> 只 ack（不重建）
+          不同 -> g_plan=...; g_ready=true; ack; tp_plan_gen++; on_relayout_request()
+消费者: 等待期间（host_init_inputs 的 ring 等待循环）**持续重发**计划（幂等）；
+        生产者建好布局后 ring.init 成功，继续正常流程。
+消费者结束: 心跳过期 5s -> tx::teardown() -> on_teardown_request() 释放
+        映射/堆/槽/围栏/fr staging；保留"已见 token"防止在无消费者时反复重放。
+```
+
+**关键修复（鸡生蛋）**：消费者原本在 `host_init_inputs` 里等生产者布局，
+而生产者要等计划。现在初始化顺序改为 `session -> inputs`，并在 ring 等待循环里
+持续 `host_publish_plan()` ⇒ 双方都能推进。
+
+### 7.3 验证（复现台）
+
+```
+producer: [tx] producer transport: idle (waiting for consumer plan)
+producer: [tx] applied plan: mv(proto=1 impl=0) dp(proto=1 impl=1) ui(proto=1 impl=0)
+consumer: [host] plan -> producer ... / [host] plan applied by producer: state=1 gen=1
+producer: slots: ok ...（1 次）；cur.mv=4096/4096；out 82.6 @k=2
+producer: [tx] producer transport torn down (consumer gone)   ← 恰好 1 次
+```
+
+### 7.4 仍待完成（下一步）
+
+1. 把 MV/Depth 的**编码/拷贝函数体**与**槽资源创建**继续下沉到
+   `xm_tx_codec_win.cpp` / `xm_tx_texture_win.cpp`（当前已把"策略/参数/生命周期"
+   完全解耦，函数体仍在主文件）。
+2. UI patch 的 lane 已在协议里，但消费者 `decode_patch` 仍固定用 legacy codec；
+   需要按 `streams[Ui].lane` 选择（UI impl=fr 时）。
+3. raw 33% 的共享槽问题（§8.3）与协议无关，修好即可任意流选择 raw。
+

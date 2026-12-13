@@ -1051,8 +1051,12 @@ bool ensure_slots_impl(uint32_t w, uint32_t h, DXGI_FORMAT mvf, DXGI_FORMAT df,
                 slots = static_cast<uint32_t>(n);
             }
         }
-        // ★ 2026-12-14（传输协议）：消费者握手时可以覆盖槽数（0 = 用 env/默认）。
-        if (mgpu::fg::xm::tx::g_slots != 0u) { slots = mgpu::fg::xm::tx::g_slots; }
+        // ★ 2026-12-14（传输计划）：槽数由消费者计划决定（0 = 用上面的 env/默认）。
+        if (mgpu::fg::xm::tx::plan_ready() &&
+            mgpu::fg::xm::tx::spec(mgpu::fg::xm::kStreamMv).slots != 0u) {
+            const uint32_t n = mgpu::fg::xm::tx::spec(mgpu::fg::xm::kStreamMv).slots;
+            if (n >= 2u && n <= xm::kMaxSlots) { slots = n; }
+        }
         uint32_t k = 2u;
         if (g_sync != nullptr && g_sync->pace.valid == mgpu::kDfPaceClockValid &&
             g_sync->pace.k >= 1u) {
@@ -1069,15 +1073,10 @@ bool ensure_slots_impl(uint32_t w, uint32_t h, DXGI_FORMAT mvf, DXGI_FORMAT df,
     g_patch_w = eff_pw;
     g_patch_h = eff_ph;
     g_ui_w = g_patch_w; g_ui_h = g_patch_h;
-    // ---- 传输形态（13 §13.8）----
-    //   canonical：MV/depth/patch **全部**码流，100% 内容，独立队列，完整元数据。
-    //   resample ：显式降级实验（MGPU_TRANSPORT=resample），才允许纹理槽/降采样。
-    const bool canonical = (mgpu::fg::xm::tx::g_kind == mgpu::fg::xm::kTpCodec);
-    g_codec_on = canonical || env_bool("MGPU_CODEC", false);
-    // ★★ 2026-12-14（传输协议）：MV/Depth 的形态完全由协商后的 lane 决定。
-    //   kTpCodec      : 码流槽（lane=legacy/fr 决定编码器）
-    //   kTpRawTexture : raw 纹理槽（无编解码）
-    //   kTpResample   : 升降采样纹理槽（degraded）
+    // ---- 传输形态（由消费者的 TransportPlan 决定；生产者无默认）----
+    const bool canonical = mgpu::fg::xm::tx::plan_ready() &&
+                           mgpu::fg::xm::tx::proto_is_codec(mgpu::fg::xm::kStreamMv);
+    g_codec_on = mgpu::fg::xm::tx::plan_ready();
     const bool codec_mv    = mgpu::fg::xm::tx::codec_mv_enabled();
     const bool codec_depth = mgpu::fg::xm::tx::codec_dp_enabled();
     if (canonical) {
@@ -1131,7 +1130,9 @@ bool ensure_slots_impl(uint32_t w, uint32_t h, DXGI_FORMAT mvf, DXGI_FORMAT df,
     //   注意：不能再用 static 缓存 —— 协议切换/重建布局时必须重新计算。
     uint32_t g_scale_pct = 0u;
     {
-        uint32_t pct = mgpu::fg::xm::tx::g_mv_pct;
+        // ★ 2026-12-14（传输计划）：比例来自消费者计划（0 = env/auto）。
+        uint32_t pct = mgpu::fg::xm::tx::plan_ready()
+                           ? mgpu::fg::xm::tx::spec(mgpu::fg::xm::kStreamMv).pct : 0u;
         if (pct == 0u) {
             if (const char* e = std::getenv("MGPU_MV_SCALE_PCT")) {
                 const int v = std::atoi(e);
@@ -1160,10 +1161,16 @@ bool ensure_slots_impl(uint32_t w, uint32_t h, DXGI_FORMAT mvf, DXGI_FORMAT df,
             dbg(sb);
         }
     }
-    const uint32_t w_s = (g_scale_pct >= 100u) ? w
-        : static_cast<uint32_t>(std::max<int64_t>(1, (static_cast<int64_t>(w) * g_scale_pct) / 100));
-    const uint32_t h_s = (g_scale_pct >= 100u) ? h
-        : static_cast<uint32_t>(std::max<int64_t>(1, (static_cast<int64_t>(h) * g_scale_pct) / 100));
+    const uint32_t g_scale_pct_ = g_scale_pct;
+    uint32_t w_s = (g_scale_pct_ >= 100u) ? w
+        : static_cast<uint32_t>(std::max<int64_t>(1, (static_cast<int64_t>(w) * g_scale_pct_) / 100));
+    uint32_t h_s = (g_scale_pct_ >= 100u) ? h
+        : static_cast<uint32_t>(std::max<int64_t>(1, (static_cast<int64_t>(h) * g_scale_pct_) / 100));
+    // ★ 2026-12-14（传输计划）：消费者可以指定 MV/DP 的精确内容尺寸（0 = 用上面的 pct/auto）。
+    if (mgpu::fg::xm::tx::plan_ready()) {
+        const auto& ms = mgpu::fg::xm::tx::spec(mgpu::fg::xm::kStreamMv);
+        if (ms.width != 0u && ms.height != 0u) { w_s = ms.width; h_s = ms.height; }
+    }
     // §27.15d 实测：共享堆上只能放 ROW_MAJOR + ALLOW_CROSS_ADAPTER 的纹理
     //   （UNKNOWN 布局 4K 下 CreatePlacedResource 直接失败，与对齐无关）。
     //   本次唯一改动是「格式」：typeless -> 具体格式。偏移/槽大小仍按驱动 Alignment 排布。
@@ -1265,10 +1272,14 @@ bool ensure_slots_impl(uint32_t w, uint32_t h, DXGI_FORMAT mvf, DXGI_FORMAT df,
     g_c->streams[xm::kStreamMv].codec = codec_mv ? 1u : 0u;
     g_c->streams[xm::kStreamDepth].codec = codec_depth ? 1u : 0u;
     // ★★ 2026-12-14（传输协议）：把**实际 lane** 发布出去，消费者据此选解码器。
-    g_c->streams[xm::kStreamMv].lane =
-        codec_mv ? mgpu::fg::xm::tx::g_mv_lane : mgpu::fg::xm::kLaneRawTexture;
-    g_c->streams[xm::kStreamDepth].lane =
-        codec_depth ? mgpu::fg::xm::tx::g_dp_lane : mgpu::fg::xm::kLaneRawTexture;
+    g_c->streams[xm::kStreamMv].lane = codec_mv
+        ? (mgpu::fg::xm::tx::impl_is_fr(mgpu::fg::xm::kStreamMv)
+               ? mgpu::fg::xm::kLaneFrCodec : mgpu::fg::xm::kLaneLegacyCodec)
+        : mgpu::fg::xm::kLaneRawTexture;
+    g_c->streams[xm::kStreamDepth].lane = codec_depth
+        ? (mgpu::fg::xm::tx::impl_is_fr(mgpu::fg::xm::kStreamDepth)
+               ? mgpu::fg::xm::kLaneFrCodec : mgpu::fg::xm::kLaneLegacyCodec)
+        : mgpu::fg::xm::kLaneRawTexture;
     // patch 流（stream UI）：几何 = patch/输出尺寸；语义 = HUDless patch（不是游戏 UI）。
     // ★ 2026-12-12 修顺序 bug：`slot_w/slot_h` 原来在 `g_h_w/g_h_h` 计算**之前**发布 ⇒
     //   首次建布局时它们是 0（H 模式下之后再没写过）⇒ 消费端 `open_slots()` 用
@@ -1295,8 +1306,10 @@ bool ensure_slots_impl(uint32_t w, uint32_t h, DXGI_FORMAT mvf, DXGI_FORMAT df,
     g_c->streams[xm::kStreamUi].height = g_h_mode ? g_h_h : g_patch_h;
     g_c->streams[xm::kStreamUi].format = (uint32_t)DXGI_FORMAT_R10G10B10A2_UNORM;
     g_c->streams[xm::kStreamUi].codec = codec_ui ? 1u : 0u;
-    g_c->streams[xm::kStreamUi].lane =
-        codec_ui ? mgpu::fg::xm::tx::g_ui_lane : mgpu::fg::xm::kLaneRawTexture;
+    g_c->streams[xm::kStreamUi].lane = codec_ui
+        ? (mgpu::fg::xm::tx::impl_is_fr(mgpu::fg::xm::kStreamUi)
+               ? mgpu::fg::xm::kLaneFrCodec : mgpu::fg::xm::kLaneLegacyCodec)
+        : mgpu::fg::xm::kLaneRawTexture;
     g_c->streams[xm::kStreamHudless].offset = 0;
 
     g_c->streams[xm::kStreamHudless].slot_size = dh_slot;
@@ -1950,6 +1963,12 @@ void MGPU_FG_CALL on_record(const MgpuFgFrame* f, void* /*user*/) {
     ++g_dbg_rec;
     // ★ 2026-12-14（传输协议）：记录路径也要应用协商（有些标题在没有 Present 时也记录）。
     mgpu::fg::xm::tx::poll(g_sync);
+    // ★★ 生产者**不做任何传输初始化**：没有消费者的 TransportPlan 就不建槽/不记录。
+    if (!mgpu::fg::xm::tx::plan_ready()) {
+        g_pending.valid = false;
+        ++g_dbg_e_state;
+        return;
+    }
     if ((g_dbg_rec % 240ull) == 0ull) {
         char b[320];
         std::snprintf(b, sizeof(b),
@@ -2540,9 +2559,22 @@ void MGPU_PRODUCER_CALL api_present(void* queue_raw) {
     // ★ 46：指标——每帧入口（含所有早退），并在返回前统一 `metrics_log_1s()`。
     ++g_m.frames;
     g_t_enter_us = qpc_us_now();
-    // ★★ 2026-12-14（传输协议）：消费者可能在运行中重新协商（换 mode/参数）。
-    //   放到最前面：若协议变了，本帧就按新 layout 重建（on_relayout_request）。
+    // ★★ 2026-12-14（传输计划）：消费者可能在运行中重新协商（换流/协议/参数）。
+    //   放到最前面：若计划变了，本帧就按新 layout 重建（on_relayout_request）。
     mgpu::fg::xm::tx::poll(g_sync);
+    // ★★ 生产者**不做任何传输初始化**：没有消费者的 TransportPlan 就什么都不提交/发布。
+    //   ★ 但不能在这里 return —— 会话/握手推进就在下面的 `!g_pending.valid` 早退分支里，
+    //     否则消费者永远收不到 hs_ack、也就永远发不出 plan（互等）。
+    if (!mgpu::fg::xm::tx::plan_ready()) {
+        g_pending.valid = false;
+        ++g_m.skip_no_pending;
+        static uint64_t s_idle_ms = 0ull;
+        const uint64_t nowi = static_cast<uint64_t>(GetTickCount64());
+        if (nowi - s_idle_ms >= 2000ull) {
+            s_idle_ms = nowi;
+            dbg("prod: no consumer transport plan -> idle (nothing submitted)");
+        }
+    }
     // 26_CONSUMER_V2 §26.5：on_record 已经被 credit 挡掉（mode 2 没有记录拷贝）。
     // 必须在 `!g_pending.valid` 的早退**之前**清标志，否则标志会残留到下一帧。
     if (g_credit_drop_frame) {
@@ -2574,6 +2606,12 @@ void MGPU_PRODUCER_CALL api_present(void* queue_raw) {
                               "prod: no consumer (hb %llums) -> skip all GPU work/publish",
                               static_cast<unsigned long long>(now_hb0 - g_sync->hb_consumer_ms));
                 dbg(nb);
+            }
+            // ★★ 2026-12-14（消费者结束后的析构）：心跳过期 5s 仍不在 => 释放全部
+            //   传输资源（槽/堆/映射/编解码 staging）；新消费者会带新 req 重新下发计划。
+            if (now_hb0 > g_sync->hb_consumer_ms + 5000ull &&
+                mgpu::fg::xm::tx::plan_ready()) {
+                mgpu::fg::xm::tx::teardown();
             }
         }
     }
@@ -3741,13 +3779,11 @@ int MGPU_PRODUCER_CALL api_start(const void* fg_api) {
             g_transport = kTransportResample;
         }
     }
-    // ★★ 2026-12-14（传输协议）：env 只是"未协商前的默认"；消费者在握手时
-    //   通过 DfSync 的 tp_* 请求（mode + lane + pct + slots），tx::poll 应用后
-    //   g_kind/g_lane 就以消费者为准。这里先按 env 初始化一次。
-    mgpu::fg::xm::tx::init_from_env();
-    g_transport = (mgpu::fg::xm::tx::g_kind == mgpu::fg::xm::kTpResample)
-                      ? kTransportResample : kTransportCodec;
-    g_codec_on = (g_transport == kTransportCodec) || env_bool("MGPU_CODEC", false);
+    // ★★ 2026-12-14（传输计划）：env 不再是传输默认；生产者启动时**不建任何传输资源**，
+    //   等消费者握手时下发 TransportPlan 才创建。g_transport 仅代表"canonical 行为"。
+    mgpu::fg::xm::tx::init_no_transport();
+    g_transport = kTransportCodec;
+    g_codec_on = false;
     // H 车道：默认开（HUDless 和 depth 同一条 off-frame 车道）
     g_h_mode = env_bool("MGPU_H_MODE", true);
     g_dma_copy_on = env_bool("MGPU_DMA_COPY", true);
@@ -3921,8 +3957,10 @@ void on_relayout_request() {
     g_pending.valid = false;
     // resample 是显式降级形态：它影响 patch/H 车道的既有 gate，需要同步 g_transport。
     // raw 仍保持 codec 的 canonical 行为（UI patch + H 车道），所以不降级。
-    if (mgpu::fg::xm::tx::g_kind == mgpu::fg::xm::kTpResample) {
+    if (mgpu::fg::xm::tx::resample_kind()) {
         g_transport = kTransportResample;
+    } else {
+        g_transport = kTransportCodec;
     }
     if (g_c != nullptr) {
         g_c->unsupported = 0u;
@@ -3933,6 +3971,39 @@ void on_relayout_request() {
     g_slw = 0u;
     g_slh = 0u;
     dbg("tx: relayout requested (protocol change)");
+}
+}  // namespace mgpu::fg::xm::tx
+
+
+// ============================================================================
+//  消费者结束后的**析构**（由 tx::teardown() 调用）：
+//  释放全部传输资源（共享映射/堆/槽/围栏/编解码 staging），生产者回到"无传输"状态。
+//  新消费者连接时带新的 plan req，会重新创建。
+// ============================================================================
+namespace mgpu::fg::xm::tx {
+void on_teardown_request() {
+    g_pending.valid = false;
+    if (g_c != nullptr) { UnmapViewOfFile(g_c); g_c = nullptr; }
+    if (g_map != nullptr) { CloseHandle(g_map); g_map = nullptr; }
+    g_heap.Reset();
+    for (int i = 0; i < N; ++i) {
+        if (g_slot[i].mv_h != nullptr) { CloseHandle(g_slot[i].mv_h); g_slot[i].mv_h = nullptr; }
+        if (g_slot[i].dp_h != nullptr) { CloseHandle(g_slot[i].dp_h); g_slot[i].dp_h = nullptr; }
+        if (g_slot[i].fe_h != nullptr) { CloseHandle(g_slot[i].fe_h); g_slot[i].fe_h = nullptr; }
+        g_slot[i] = Slot{};
+        g_fv[i] = 0;
+    }
+    g_fr_stage[0].Reset();
+    g_fr_stage[1].Reset();
+    g_fr_stage_bytes[0] = 0ull;
+    g_fr_stage_bytes[1] = 0ull;
+    g_slw = 0u; g_slh = 0u;
+    g_hmvf = DXGI_FORMAT_UNKNOWN;
+    g_hdf  = DXGI_FORMAT_UNKNOWN;
+    g_pending_copy_n = 0u;
+    InterlockedExchange(&g_slots_state, 0);
+    InterlockedExchange(&g_init_pending, 0);
+    dbg("tx: transport torn down (all stream resources released)");
 }
 }  // namespace mgpu::fg::xm::tx
 

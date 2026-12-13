@@ -11,9 +11,9 @@
 
 namespace mgpu::fg::xm::tx {
 
-bool codec_mv_enabled() { return g_kind == kTpCodec && g_mv_lane != kLaneRawTexture; }
-bool codec_dp_enabled() { return g_kind == kTpCodec && g_dp_lane != kLaneRawTexture; }
-bool codec_mv_is_fr()   { return g_mv_lane == kLaneFrCodec; }
-bool codec_dp_is_fr()   { return g_dp_lane == kLaneFrCodec; }
+bool codec_mv_enabled() { return proto_is_codec(kStreamMv); }
+bool codec_dp_enabled() { return proto_is_codec(kStreamDepth); }
+bool codec_mv_is_fr()   { return impl_is_fr(kStreamMv); }
+bool codec_dp_is_fr()   { return impl_is_fr(kStreamDepth); }
 
 }  // namespace mgpu::fg::xm::tx

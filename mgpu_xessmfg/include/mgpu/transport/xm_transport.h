@@ -21,6 +21,8 @@
 #include <cstdlib>
 #include <cstring>
 
+#include "mgpu/transport/xm_protocol.h"   // kStreamMv / kStreamDepth / kStreamUi
+
 namespace mgpu::fg::xm {
 
 enum TransportKind : uint32_t {
@@ -37,9 +39,144 @@ enum TransportLane : uint32_t {
 };
 
 inline constexpr uint32_t kTpMagic = 0x4D525054u;   // 'TPRM'
+inline constexpr uint32_t kPlanMagic = 0x4E414C50u; // 'PLAN'（0x504C414E? 小端）
+inline constexpr uint32_t kPlanVersion = 1u;
 inline constexpr uint32_t kTpStatePending   = 0;
 inline constexpr uint32_t kTpStateApplied   = 1;
 inline constexpr uint32_t kTpStateRejected  = 2;
+
+// ---- 按流（per-stream）协议：MV / Depth / UI patch 各自独立选择 ----
+//   流 id 复用 xm_protocol.h 的 kStreamMv/kStreamDepth/kStreamUi；这里只加计数常量。
+inline constexpr uint32_t kStreamCount = 3u;
+
+enum StreamProtocol : uint32_t {
+    kSpCodec      = 1,   // 码流（buffer 槽）
+    kSpRawTexture = 2,   // raw 纹理槽
+    kSpResample   = 3,   // 升降采样纹理槽
+};
+
+enum StreamImpl : uint32_t {
+    kImplLegacy = 0,     // 旧 LosslessCodecGpu
+    kImplFr     = 1,     // fr_codec（CSO）
+};
+
+// 一条流的完整描述（消费者决定：协议、编码器实现、尺寸/比例、槽数、标志）。
+struct StreamSpec {
+    uint32_t protocol = kSpCodec;
+    uint32_t impl     = kImplLegacy;
+    uint32_t width    = 0;   // 0 = 自动（MV/DP: 按 pct 或渲染尺寸；UI: 输出尺寸）
+    uint32_t height   = 0;
+    uint32_t pct      = 0;   // 0 = 自动
+    uint32_t slots    = 0;   // 0 = 生产者默认
+    uint32_t flags    = 0;
+};
+
+struct TransportPlan {
+    uint32_t magic   = kPlanMagic;
+    uint32_t version = kPlanVersion;
+    uint32_t count   = kStreamCount;
+    uint32_t reserved = 0;
+    StreamSpec s[kStreamCount];
+    uint32_t crc = 0;
+};
+
+inline uint32_t plan_crc(const TransportPlan& p) {
+    const uint8_t* b = reinterpret_cast<const uint8_t*>(&p);
+    uint32_t h = 2166136261u;
+    const size_t n = offsetof(TransportPlan, crc);
+    for (size_t i = 0; i < n; ++i) { h ^= b[i]; h *= 16777619u; }
+    return h;
+}
+inline bool plan_seal(TransportPlan& p) {
+    if (p.magic != kPlanMagic) { return false; }
+    p.crc = 0;
+    p.crc = plan_crc(p);
+    return true;
+}
+inline bool plan_validate(TransportPlan& p) {
+    if (p.magic != kPlanMagic || p.version != kPlanVersion) { return false; }
+    const uint32_t want = p.crc;
+    p.crc = 0;
+    const uint32_t got = plan_crc(p);
+    p.crc = got;
+    return (want == 0u) || (want == got);
+}
+inline bool plan_valid_proto(uint32_t p) { return p >= kSpCodec && p <= kSpResample; }
+inline bool plan_valid_impl(uint32_t i) { return i == kImplLegacy || i == kImplFr; }
+
+inline StreamProtocol sp_from_name(const char* v, StreamProtocol def) {
+    if (v == nullptr || v[0] == '\0') { return def; }
+    if (_stricmp(v, "codec") == 0) { return kSpCodec; }
+    if (_stricmp(v, "raw") == 0 || _stricmp(v, "texture") == 0) { return kSpRawTexture; }
+    if (_stricmp(v, "resample") == 0) { return kSpResample; }
+    return def;
+}
+inline StreamImpl impl_from_name(const char* v, StreamImpl def) {
+    if (v == nullptr || v[0] == '\0') { return def; }
+    if (_stricmp(v, "fr") == 0) { return kImplFr; }
+    if (_stricmp(v, "legacy") == 0 || _stricmp(v, "lossless") == 0) { return kImplLegacy; }
+    return def;
+}
+
+// ---- 消费者侧：从 env 生成整个 TransportPlan（默认 = 旧主路径）----
+inline TransportPlan plan_from_env() {
+    TransportPlan p{};
+    // 兼容旧开关：MGPU_TRANSPORT=resample -> 全部 resample
+    bool all_resample = false;
+    if (const char* e = std::getenv("MGPU_TRANSPORT")) {
+        if (_stricmp(e, "resample") == 0 || _stricmp(e, "texture") == 0) { all_resample = true; }
+    }
+    // 兼容：MGPU_FR_CODEC=1/d/m 决定默认 impl
+    StreamImpl mv_impl = kImplLegacy, dp_impl = kImplLegacy, ui_impl = kImplLegacy;
+    if (const char* e = std::getenv("MGPU_FR_CODEC")) {
+        if (e[0] == '1') { mv_impl = dp_impl = ui_impl = kImplFr; }
+        else if (e[0] == 'd' || e[0] == 'D') { dp_impl = kImplFr; }
+        else if (e[0] == 'm' || e[0] == 'M') { mv_impl = kImplFr; }
+    }
+    // 兼容：MGPU_MV_RAW=1 -> MV/DP raw
+    bool mv_raw = false;
+    if (const char* e = std::getenv("MGPU_MV_RAW")) { mv_raw = (e[0] == '1'); }
+
+    StreamProtocol mv_p = all_resample ? kSpResample : (mv_raw ? kSpRawTexture : kSpCodec);
+    StreamProtocol dp_p = all_resample ? kSpResample : (mv_raw ? kSpRawTexture : kSpCodec);
+    StreamProtocol ui_p = all_resample ? kSpResample : kSpCodec;
+    if (const char* e = std::getenv("MGPU_TRANSPORT_MODE")) {
+        if (_stricmp(e, "raw") == 0 || _stricmp(e, "texture") == 0) {
+            mv_p = dp_p = kSpRawTexture;
+        } else if (_stricmp(e, "resample") == 0) {
+            mv_p = dp_p = ui_p = kSpResample;
+        } else if (_stricmp(e, "codec") == 0) {
+            mv_p = dp_p = ui_p = kSpCodec;
+        }
+    }
+    p.s[kStreamMv].protocol    = sp_from_name(std::getenv("MGPU_MV_PROTO"), mv_p);
+    p.s[kStreamMv].impl        = impl_from_name(std::getenv("MGPU_MV_IMPL"), mv_impl);
+    p.s[kStreamDepth].protocol = sp_from_name(std::getenv("MGPU_DP_PROTO"), dp_p);
+    p.s[kStreamDepth].impl     = impl_from_name(std::getenv("MGPU_DP_IMPL"), dp_impl);
+    p.s[kStreamUi].protocol    = sp_from_name(std::getenv("MGPU_UI_PROTO"), ui_p);
+    p.s[kStreamUi].impl        = impl_from_name(std::getenv("MGPU_UI_IMPL"), ui_impl);
+
+    // 尺寸/比例（0 = 自动）。兼容 MGPU_MV_SCALE_PCT 作用于 MV/DP 两条。
+    if (const char* e = std::getenv("MGPU_MV_SCALE_PCT")) {
+        const int v = std::atoi(e);
+        if (v >= 25 && v <= 100) {
+            p.s[kStreamMv].pct = static_cast<uint32_t>(v);
+            p.s[kStreamDepth].pct = static_cast<uint32_t>(v);
+        }
+    }
+    if (const char* e = std::getenv("MGPU_XM_SLOTS")) {
+        const int v = std::atoi(e);
+        if (v >= 2 && v <= 16) {
+            p.s[kStreamMv].slots = p.s[kStreamDepth].slots = static_cast<uint32_t>(v);
+        }
+    }
+    if (const char* e = std::getenv("MGPU_FUSE_ENC")) {
+        if (e[0] == '1') { p.s[kStreamMv].flags |= 1u; p.s[kStreamDepth].flags |= 1u; }
+    }
+    (void)plan_seal(p);
+    return p;
+}
+
 
 struct TransportSpec {
     uint32_t magic   = kTpMagic;
