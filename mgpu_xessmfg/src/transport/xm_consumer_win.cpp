@@ -207,7 +207,13 @@ bool XmConsumer::open_slots() {
                                                  &bd, D3D12_RESOURCE_STATE_COMMON, nullptr,
                                                  IID_PPV_ARGS(&mv_[s]));
             } else {
-                (void)place(mv_off + static_cast<uint64_t>(s) * mv_sz, mvf_, mv_[s]);
+                // ★★ 2026-12-14（MGPU_MV_RAW）：raw 槽必须按**码流几何**放置
+                //   （生产者就是 w_s x h_s 放的；用 rend_w_/rend_h_ 会越界/错位，
+                //    raw 拷贝只写到本地纹理左上角 ⇒ [diag3] cur.mv=0）。
+                const uint32_t sw = c_->streams[xm::kStreamMv].slot_w;
+                const uint32_t sh = c_->streams[xm::kStreamMv].slot_h;
+                (void)place(mv_off + static_cast<uint64_t>(s) * mv_sz, mvf_, mv_[s],
+                            (sw != 0u) ? sw : rend_w_, (sh != 0u) ? sh : rend_h_);
             }
         }
         if (!dp_[s]) {
@@ -222,7 +228,10 @@ bool XmConsumer::open_slots() {
                                                  &bd, D3D12_RESOURCE_STATE_COMMON, nullptr,
                                                  IID_PPV_ARGS(&dp_[s]));
             } else {
-                (void)place(dp_off + static_cast<uint64_t>(s) * dp_sz, df_, dp_[s]);
+                const uint32_t sw = c_->streams[xm::kStreamDepth].slot_w;
+                const uint32_t sh = c_->streams[xm::kStreamDepth].slot_h;
+                (void)place(dp_off + static_cast<uint64_t>(s) * dp_sz, df_, dp_[s],
+                            (sw != 0u) ? sw : rend_w_, (sh != 0u) ? sh : rend_h_);
             }
         }
         if (ui_sz != 0 && s < ui_n && !ui_[s]) {
@@ -319,12 +328,19 @@ bool XmConsumer::init(ID3D12Device* device, const wchar_t* /*name*/) {
     df_ = concrete_fmt(static_cast<DXGI_FORMAT>(c_->streams[xm::kStreamDepth].format));
     (void)open_slots();
     if (rend_w_ && rend_h_ && mvf_ != DXGI_FORMAT_UNKNOWN) {
+        // ★★ 2026-12-14（MGPU_MV_RAW / 33% MV）：本地 MV/Depth 必须是**码流几何**
+        //   （1267x712），不是渲染尺寸。否则 raw texcopy / decode 只写左上角，
+        //   XeFG 读到的中心区域是 0（[diag3] cur.mv=0，画面像 keep2x）。
+        const uint32_t lw = (c_ != nullptr && c_->streams[xm::kStreamMv].slot_w != 0u)
+                                ? c_->streams[xm::kStreamMv].slot_w : rend_w_;
+        const uint32_t lh = (c_ != nullptr && c_->streams[xm::kStreamMv].slot_h != 0u)
+                                ? c_->streams[xm::kStreamMv].slot_h : rend_h_;
         // ★ L5（2026-12-11，对齐 lock_frame 的 --prefetch-inputs）：本地 MV/Depth
         //   **双缓冲**。预取要解下一槽，而本批的 Execute 可能还在读本槽的解码结果
         //   （100% 传输时 stage_record_own 直接 tag 这两张 local），单缓冲会撕裂。
         for (int i = 0; i < 4; ++i) {
-            (void)make_local(mvf_, rend_w_, rend_h_, mv_local_[i]);
-            (void)make_local(DXGI_FORMAT_R32_FLOAT, rend_w_, rend_h_, depth_local_[i]);
+            (void)make_local(mvf_, lw, lh, mv_local_[i]);
+            (void)make_local(DXGI_FORMAT_R32_FLOAT, lw, lh, depth_local_[i]);
         }
     }
     return true;
@@ -516,12 +532,55 @@ bool XmConsumer::copy_to_local(uint32_t slot, ID3D12GraphicsCommandList* cl, uin
     (void)parity;   // 1:1 对齐 lock_frame：本地纹理每槽一份，parity 参数已废弃
     const uint32_t par = slot;
     if (slot >= mv_.size() || !mv_[slot]) { return false; }
-    if (!mv_local_[par] || !depth_local_[par]) {
+    {
         const uint32_t lw = c_->streams[xm::kStreamMv].width;
         const uint32_t lh = c_->streams[xm::kStreamMv].height;
         if (lw == 0u || lh == 0u || mvf_ == DXGI_FORMAT_UNKNOWN) { return false; }
-        if (!make_local(mvf_, lw, lh, mv_local_[par])) { return false; }
-        if (!make_local(DXGI_FORMAT_R32_FLOAT, lw, lh, depth_local_[par])) { return false; }
+        // ★★ 2026-12-14：**按实际几何校验**本地纹理（不是只看非空）。
+        //   init 时流布局可能还没发布 ⇒ 本地被按 4K 建出来；raw/decode 只写
+        //   左上角 1267x712 ⇒ XeFG 中心读 0（[diag3] cur.mv=0，画面像 keep2x）。
+        auto wrong_geom = [&](ID3D12Resource* r) {
+            if (r == nullptr) { return true; }
+            const D3D12_RESOURCE_DESC d = r->GetDesc();
+            return static_cast<uint32_t>(d.Width) != lw ||
+                   static_cast<uint32_t>(d.Height) != lh;
+        };
+        if (wrong_geom(mv_local_[par].Get())) {
+            if (!make_local(mvf_, lw, lh, mv_local_[par])) { return false; }
+        }
+        if (wrong_geom(depth_local_[par].Get())) {
+            if (!make_local(DXGI_FORMAT_R32_FLOAT, lw, lh, depth_local_[par])) { return false; }
+        }
+    }
+    // ★★ 2026-12-14（**raw / 旧 codec 读到全 0 的根因**）：这里原来**不等生产者的槽 fence**。
+    //   fr 的 inline 路径在解码前有 `fence(slot)` 有界等待，所以 =1 时 MV 非零；
+    //   而 raw / 旧 lossless codec 直接开拷 ⇒ 槽还没写完就读（全 0）⇒ XeFG 无运动矢量。
+    //   这里补上同一份等待：等不到就返回 false（本批跳过/走 1X），绝不读半填的槽。
+    if (ID3D12Fence* wf = fence(slot); wf != nullptr && fence_value(slot) != 0ull) {
+        if (wf->GetCompletedValue() < fence_value(slot)) {
+            static const DWORD s_wait_ms = [] {
+                const char* e = std::getenv("MGPU_FR_WAIT_MS");
+                const int v = (e != nullptr) ? std::atoi(e) : 20;
+                return static_cast<DWORD>((v >= 1 && v <= 50) ? v : 20);
+            }();
+            HANDLE wev = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+            bool ready = false;
+            if (wev != nullptr) {
+                (void)wf->SetEventOnCompletion(fence_value(slot), wev);
+                ready = (WaitForSingleObject(wev, s_wait_ms) == WAIT_OBJECT_0);
+                (void)CloseHandle(wev);
+            }
+            if (!ready) {
+                static int told_wait = 0;
+                if (told_wait < 5) { ++told_wait;
+                    std::printf("[xm] raw/prep wait timeout: slot=%u val=%llu done=%llu\n",
+                                slot, static_cast<unsigned long long>(fence_value(slot)),
+                                static_cast<unsigned long long>(wf->GetCompletedValue()));
+                    std::fflush(stdout);
+                }
+                return false;
+            }
+        }
     }
     auto bar = [&](ID3D12Resource* r, D3D12_RESOURCE_STATES a, D3D12_RESOURCE_STATES b) {
         if (r == nullptr || a == b) { return; }
@@ -532,15 +591,23 @@ bool XmConsumer::copy_to_local(uint32_t slot, ID3D12GraphicsCommandList* cl, uin
     };
     const bool dp_codec = (c_->streams[xm::kStreamDepth].codec != 0u);
     const bool mv_codec = (c_->streams[xm::kStreamMv].codec != 0u);
-    if (!mv_codec) { bar(mv_[slot].Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE); }
-    if (!dp_codec) { bar(dp_[slot].Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE); }
+    // ★★ 2026-12-14（MGPU_MV_RAW）：生产端把 raw 槽留在 **COPY_DEST**（DMA/纹理拷贝目标），
+    //   消费者读它时声明 COPY_DEST -> COPY_SOURCE，读完还原 COPY_DEST（不是 COMMON）。
+    if (!mv_codec) { bar(mv_[slot].Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE); }
+    if (!dp_codec) { bar(dp_[slot].Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE); }
     auto texcopy = [&](ID3D12Resource* src, ID3D12Resource* dst) {
         if (src == nullptr || dst == nullptr) { return; }
         D3D12_TEXTURE_COPY_LOCATION sc{};
         sc.pResource = src; sc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX; sc.SubresourceIndex = 0;
         D3D12_TEXTURE_COPY_LOCATION dc{};
         dc.pResource = dst; dc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX; dc.SubresourceIndex = 0;
-        const D3D12_BOX box{ 0, 0, 0, rend_w_, rend_h_, 1 };
+        // ★★ 2026-12-14（MGPU_MV_RAW）：拷贝几何 = **槽/码流几何**（33% 时 1267x712），
+        //   不是渲染尺寸（按 4K 拷会越界 ⇒ 设备移除）。
+        const uint32_t cw = (c_ != nullptr && c_->streams[xm::kStreamMv].width != 0u)
+                                ? c_->streams[xm::kStreamMv].width : rend_w_;
+        const uint32_t chh = (c_ != nullptr && c_->streams[xm::kStreamMv].height != 0u)
+                                ? c_->streams[xm::kStreamMv].height : rend_h_;
+        const D3D12_BOX box{ 0, 0, 0, cw, chh, 1 };
         cl->CopyTextureRegion(&dc, 0, 0, 0, &sc, &box);
     };
     // v4 canonical：码流解码必须走 **typed** 变体（直接写目标格式）。
@@ -827,7 +894,36 @@ bool XmConsumer::copy_to_local(uint32_t slot, ID3D12GraphicsCommandList* cl, uin
     const uint32_t dec_h = c_->streams[xm::kStreamMv].height;
     if (dec_w == 0u || dec_h == 0u) { return false; }
     if (!mv_codec) {
+        // ★★ 2026-12-14：raw 拷贝的目标（本地 MV 纹理）必须先转到 COPY_DEST。
+        //   之前没有任何状态迁移 ⇒ AMD 上 CopyTextureRegion 被静默丢弃（本地永远 0）。
+        static D3D12_RESOURCE_STATES s_mvst[xm::kMaxSlots] = {};
+        static D3D12_RESOURCE_STATES s_dpst[xm::kMaxSlots] = {};
+        const uint32_t si = (par < xm::kMaxSlots) ? par : 0u;
+        {
+            static int told_rawc = 0;
+            if (told_rawc < 3) { ++told_rawc;
+                const D3D12_RESOURCE_DESC sd = mv_[slot]->GetDesc();
+                const D3D12_RESOURCE_DESC dd = mv_local_[par]->GetDesc();
+                std::printf("[xm] raw mv copy: slot=%u src=%ux%u dst=%ux%u fmt=%d\n",
+                            slot, static_cast<unsigned>(sd.Width), static_cast<unsigned>(sd.Height),
+                            static_cast<unsigned>(dd.Width), static_cast<unsigned>(dd.Height),
+                            static_cast<int>(sd.Format));
+                std::fflush(stdout);
+            }
+        }
+        bar(mv_local_[par].Get(), s_mvst[si], D3D12_RESOURCE_STATE_COPY_DEST);
+        bar(depth_local_[par].Get(), s_dpst[si], D3D12_RESOURCE_STATE_COPY_DEST);
         texcopy(mv_[slot].Get(), mv_local_[par].Get());
+        texcopy(dp_[slot].Get(), depth_local_[par].Get());
+        bar(mv_local_[par].Get(), D3D12_RESOURCE_STATE_COPY_DEST,
+            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        bar(depth_local_[par].Get(), D3D12_RESOURCE_STATE_COPY_DEST,
+            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        s_mvst[si] = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+        s_dpst[si] = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+        if (!mv_codec) { bar(mv_[slot].Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST); }
+        if (!dp_codec) { bar(dp_[slot].Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST); }
+        return true;
     } else {
         static Microsoft::WRL::ComPtr<ID3D12Resource> scratch_mv;
         mv_ok = decode_to_local(mv_[slot].Get(), mvf_, scratch_mv, mv_local_[par].Get(),
@@ -841,8 +937,8 @@ bool XmConsumer::copy_to_local(uint32_t slot, ID3D12GraphicsCommandList* cl, uin
         dp_ok = decode_to_local(dp_[slot].Get(), DXGI_FORMAT_R32_FLOAT, scratch_dp,
                                 depth_local_[par].Get(), dec_w, dec_h);
     }
-    if (!mv_codec) { bar(mv_[slot].Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON); }
-    if (!dp_codec) { bar(dp_[slot].Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON); }
+    if (!mv_codec) { bar(mv_[slot].Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST); }
+    if (!dp_codec) { bar(dp_[slot].Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST); }
     return mv_ok && dp_ok;
 }
 

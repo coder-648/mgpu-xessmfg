@@ -1438,8 +1438,14 @@ void DiagReadback(OwnPresenter* p) {
         dc.PlacedFootprint.Footprint.Height = 64;
         dc.PlacedFootprint.Footprint.Depth = 1;
         dc.PlacedFootprint.Footprint.RowPitch = 256;
-        const UINT bx = (p->W > 64u) ? (p->W / 2u - 32u) : 0u;
-        const UINT by = (p->H > 64u) ? (p->H / 2u - 32u) : 0u;
+        // ★★ 2026-12-14：采样框必须按**该资源自己的尺寸**取中心。
+        //   原来写死 presenter 输出尺寸（4K），而 MV/Depth 本地纹理是码流几何
+        //   （1267x712）⇒ 越界拷贝 ⇒ [diag3] cur.mv 永远 0（假阴性，误导排查）。
+        const D3D12_RESOURCE_DESC rd = src->GetDesc();
+        const UINT rw = static_cast<UINT>(rd.Width);
+        const UINT rh = static_cast<UINT>(rd.Height);
+        const UINT bx = (rw > 64u) ? (rw / 2u - 32u) : 0u;
+        const UINT by = (rh > 64u) ? (rh / 2u - 32u) : 0u;
         const D3D12_BOX box{ bx, by, 0, bx + 64u, by + 64u, 1 };
         p->diagList->CopyTextureRegion(&dc, 0, 0, 0, &sc, &box);
         Bar(p->diagList, src, D3D12_RESOURCE_STATE_COPY_SOURCE, from);

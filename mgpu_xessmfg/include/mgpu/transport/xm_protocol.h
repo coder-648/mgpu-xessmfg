@@ -14,7 +14,16 @@
 
 namespace mgpu::fg::xm {
 
-inline constexpr uint32_t kVersion     = 3u;   // §27.16 池共享句柄
+// v4（2026-12-11 定版，13 §13.8 canonical）：
+//   · 传输形态声明：`codec_required / unsupported / unsupported_reason / degraded`。
+//     默认形态 = **100% + 无损码流 + 独立队列 + 完整元数据 + UI patch**（消费者重建
+//     HUDless）。生产者或消费者做不到这一形态时，**直接声明不支持**并停在上屏
+//     （1X），不允许静默退回"纹理槽 / 升降采样拷贝"；降级方案要等我们这边测完
+//     再显式打开（`degraded=1`）。
+//   · `XmFrameShared` 补齐验证版 FrameShared 的完整元数据（output / pub_seq /
+//     present_id / frame_time / 相机三轴 / 前后帧 clip 矩阵）。
+//   · 游戏自己提供的 UI 流不再使用：stream UI 的语义固定为 **HUDless patch**。
+inline constexpr uint32_t kVersion     = 4u;   // §27.16 池句柄 + 13 §13.8 canonical
 inline constexpr uint32_t kMagic       = 0x31564D58u;   // 'XMV1'
 inline constexpr uint32_t kFlavor      = 0x584D4647u;   // 'XMFG'
 inline constexpr const char* kName     = "Local\\mgpu_xessmfg_v1";
@@ -82,6 +91,22 @@ struct XmFrameShared {
     uint32_t flags = 0;
     uint64_t published = 0;                       // 该槽 fence 值（就绪依据；无 ready 字段）
     uint64_t qpc_us = 0;                          // 真实 QPC 微秒（跨进程同一时钟；D/延迟用它）
+    // ---- v4：完整元数据（对齐验证版 FrameShared；见 12 §12.2.6 / 13 §13.8）----
+    //   规则：**先写本结构体，最后才 Signal 槽 fence**（验证版 4725-4727 的顺序），
+    //   否则消费端拿到新 fence 时可能读到上一次发布留下的相机/抖动 → 插值抖一帧。
+    uint32_t output_w = 0, output_h = 0;          // 上采样输出（= 颜色/面板尺寸）
+    uint32_t present_id = 0;                      // 帧呈现令牌（配对/诊断）
+    uint32_t _pad_v4 = 0;
+    uint64_t pub_seq = 0;                         // 全局发布序号（唯一排序键，ACL 用）
+    uint64_t matrix_tick_ms = 0;                  // view_to_clip 的采样时刻（0 = 无效）
+    float    frame_time_ms = 0.0f;                // 生产者测得的帧间隔（EMA）
+    float    mv_invalid_value = 0.0f;             // MV 无效值（游戏声明，缺省 0）
+    float    camera_pos[3]{};                     // 相机三轴（Streamline sl::Constants）
+    float    camera_up[3]{};
+    float    camera_right[3]{};
+    float    camera_fwd[3]{};
+    float    clip_to_prev_clip[16]{};              // 上一帧 clip 矩阵（DLSSG.ClipToPrevClip）
+    float    prev_clip_to_clip[16]{};              // 上一帧 -> 本帧
 };
 
 struct XmControl {
@@ -116,7 +141,72 @@ struct XmControl {
     // 诊断
     uint64_t frames_published = 0;
     uint32_t overrun = 0, no_slot = 0;
+    // ---- v4：传输形态声明（13 §13.8）----
+    //   `codec_required=1` 是生产者写下的"本次会话按 canonical 形态生产"。
+    //   `unsupported=1` 表示生产者自己判定当前硬件/组合做不到（reason 见 kXmUnsupported*），
+    //   此时它**不会**退回纹理槽/升降采样；消费端看到后直接上屏（1X）并打印原因。
+    //   `degraded=1` 是显式打开的降级实验路径（升降采样拷贝 / 内联拷贝），默认永远 0。
+    uint32_t codec_required = 0;
+    uint32_t unsupported = 0;
+    uint32_t unsupported_reason = 0;
+    uint32_t degraded = 0;
 };
+
+// ---------------------------------------------------------------- canonical 判定
+// 13 §13.8（2026-12-11 定版）：无损码流是**唯一的默认传输形态**。
+//   · 100% 内容（不降采样；升降采样拷贝属于"测完再开"的降级方案）；
+//   · MV / depth / UI patch 三条流都必须是码流字节槽（codec=1）；
+//   · UI 流的语义固定为 HUDless patch（游戏自己的 UI 流不使用）；
+//   · 任何一条不满足 = **不支持**，调用方直接告知，不得静默降级。
+inline constexpr uint32_t kXmUnsupportedNone        = 0u;
+inline constexpr uint32_t kXmUnsupportedCodecInit   = 1u;   // 码流 CSO/PSO 不可用
+inline constexpr uint32_t kXmUnsupportedCodecSlot   = 2u;   // 码流字节槽放置失败
+inline constexpr uint32_t kXmUnsupportedPatchSlot   = 3u;   // patch 流（UI 槽）不可用
+inline constexpr uint32_t kXmUnsupportedConsumerTex = 4u;   // 拿到纹理槽 = 非码流
+inline constexpr uint32_t kXmUnsupportedVersion     = 5u;   // 协议版本不匹配
+inline constexpr uint32_t kXmUnsupportedNoPatch     = 6u;   // 没有 patch 流（ui_slots=0）
+inline constexpr uint32_t kXmUnsupportedCodecFmt    = 7u;   // 源格式不是 32bit/像素（宽 depth 等）
+
+inline const char* unsupported_text(uint32_t r) {
+    switch (r) {
+        case kXmUnsupportedCodecInit:   return "lossless codec unavailable (CSO/PSO init failed)";
+        case kXmUnsupportedCodecSlot:   return "lossless codec slot placement failed";
+        case kXmUnsupportedPatchSlot:   return "hudless patch slot (stream UI) unavailable";
+        case kXmUnsupportedConsumerTex: return "peer is on texture slots, codec transport required";
+        case kXmUnsupportedVersion:     return "protocol version mismatch";
+        case kXmUnsupportedNoPatch:     return "no hudless patch stream (ui_slots=0)";
+        case kXmUnsupportedCodecFmt:    return "source format is not 32-bit/pixel (wide depth needs a convert pass)";
+        default:                        return "none";
+    }
+}
+
+struct CanonicalCheck {
+    bool     ok = true;
+    uint32_t reason = kXmUnsupportedNone;
+};
+
+// 消费端入口：现在这条会话是不是 canonical 形态？不是就**直接告知**（13 §13.8）。
+inline CanonicalCheck check_canonical(const XmControl& c) {
+    CanonicalCheck r{};
+    if (c.version != kVersion) { r.ok = false; r.reason = kXmUnsupportedVersion; return r; }
+    if (c.unsupported != 0u) {
+        r.ok = false;
+        r.reason = (c.unsupported_reason != 0u) ? c.unsupported_reason : kXmUnsupportedCodecInit;
+        return r;
+    }
+    if (c.streams[kStreamMv].codec == 0u || c.streams[kStreamDepth].codec == 0u) {
+        // ★★ 2026-12-14（MGPU_MV_RAW 实验）：MV/Depth 允许 **raw 纹理槽**（codec=0）。
+        //   消费者有完整的 texcopy 路径（槽 COPY_DEST -> 本地纹理），不再判 UNSUPPORTED。
+        //   canonical 的其它要求（version / unsupported / UI patch）不变。
+        //   原判定：r.ok=false; r.reason=kXmUnsupportedConsumerTex; return r;
+    }
+    // H/patch 流（stream UI）不要求码流：它只承载"降采样 HUDless 的派生图"，用 raw R10
+    // 纹理槽时生产者/消费者各少一个编/解码 pass（2026-12-11）。
+    // ★★ 2026-12-12：UI 流**可选**（`MGPU_UI_PATCH=0`，XeFG 用 uiMode=NONE）。
+    //   由**生产者**通过 `c.unsupported` 权威判定（它只在真的需要 patch 时才声明不支持）；
+    //   消费者不再自行要求 UI 槽，否则合法的"无 UI 流"会话会被误判并整体停摆。
+    return r;
+}
 
 // 纹理数据起点（控制块之后，64KB 对齐）
 inline constexpr uint64_t kDataStart = align64k(sizeof(XmControl));

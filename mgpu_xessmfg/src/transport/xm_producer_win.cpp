@@ -117,6 +117,7 @@ mgpu::DfSync*  g_sync = nullptr;
 uint64_t       g_seen_session = 0;
 bool           g_pace_on = false;    // MGPU_PACE（按值解析，20.3）
 bool           g_codec_on = false;    // ★ 默认开（MGPU_CODEC 可关）
+bool           g_mvd_raw  = false;    // ★ 2026-12-14：MGPU_MV_RAW=1 -> MV/Depth 走 raw 纹理槽（不编/解码）
 uint64_t       g_frame_begin_us = 0; // frame_begin() 时间戳（P2-5 用）
 uint64_t       g_last_stats_ms = 0;
 mgpu::fg::ProducerPacer g_pacer;
@@ -1071,8 +1072,12 @@ bool ensure_slots_impl(uint32_t w, uint32_t h, DXGI_FORMAT mvf, DXGI_FORMAT df,
     //   resample ：显式降级实验（MGPU_TRANSPORT=resample），才允许纹理槽/降采样。
     const bool canonical = (g_transport == kTransportCodec);
     g_codec_on = canonical || env_bool("MGPU_CODEC", false);
-    const bool codec_mv    = g_codec_on;
-    const bool codec_depth = g_codec_on;
+    // ★★ 2026-12-14（复现台实验）：MV/Depth 直接纹理槽（raw），不做编解码。
+    //   33% 时 MV/depth 各 3.6MB/帧（合计 7.2MB，30fps≈216MB/s，PCIe 25GB/s 完全够），
+    //   省掉生产者 encode + 消费者 decode；UI patch 仍走码流（canonical 不变）。
+    g_mvd_raw = env_bool("MGPU_MV_RAW", false);
+    const bool codec_mv    = g_codec_on && !g_mvd_raw;
+    const bool codec_depth = g_codec_on && !g_mvd_raw;
     if (canonical) {
         dbg("transport: canonical = 100% + lossless codec (mv/depth/patch) + own queue");
     }
@@ -3131,6 +3136,26 @@ void MGPU_PRODUCER_CALL api_present(void* queue_raw) {
                 }
             }
         } else if (!mv_codec_stream) {
+            // ★★ 2026-12-14（MGPU_MV_RAW）：raw 纹理槽拷贝。槽的"声明状态"由消费者
+            //   在解/拷后还原成 COPY_DEST；首帧是 COMMON。这里必须显式迁移，
+            //   否则 CopyTextureRegion 在错误状态下执行（AMD 上会丢数据/移除设备）。
+            if (!use_pool) {
+                bar(mv_dst, g_slot_state[0][slot], D3D12_RESOURCE_STATE_COPY_DEST);
+                g_slot_state[0][slot] = D3D12_RESOURCE_STATE_COPY_DEST;
+            }
+            {
+                static int told_raw = 0;
+                if (told_raw < 3) { ++told_raw;
+                    char rb[200];
+                    std::snprintf(rb, sizeof(rb),
+                        "raw mv copy: slot=%u rsp=%d %ux%u -> %ux%u srcfmt=%d dstfmt=%d dst=%p",
+                        slot, rsp_ok ? 1 : 0, rsp_ok ? sw : g_pending.w,
+                        rsp_ok ? sh : g_pending.h, sw, sh,
+                        static_cast<int>(rsp_ok ? DXGI_FORMAT_R16G16_FLOAT : g_pending.mvf),
+                        static_cast<int>(mv_df), static_cast<void*>(mv_dst));
+                    dbg(rb);
+                }
+            }
             texcopy(rsp_ok ? g_rsp.mv() : g_pending.mv, mv_dst,
                     rsp_ok ? DXGI_FORMAT_R16G16_FLOAT : g_pending.mvf, mv_df,
                     rsp_ok ? sw : g_pending.w, rsp_ok ? sh : g_pending.h);
@@ -3230,6 +3255,10 @@ void MGPU_PRODUCER_CALL api_present(void* queue_raw) {
         } else if (g_bisect == 2) {
             // bisect：码流槽里没有数据，不做纹理拷贝（那会是非法 CopyTextureRegion）
         } else {
+            if (!dp_codec_stream && !use_pool) {
+                bar(dp_dst, g_slot_state[1][slot], D3D12_RESOURCE_STATE_COPY_DEST);
+                g_slot_state[1][slot] = D3D12_RESOURCE_STATE_COPY_DEST;
+            }
             texcopy(rsp_ok ? g_rsp.dep() : g_pending.dp, dp_dst,
                     rsp_ok ? DXGI_FORMAT_R32_FLOAT : g_pending.df, dp_df,
                     rsp_ok ? sw : g_pending.w, rsp_ok ? sh : g_pending.h);
