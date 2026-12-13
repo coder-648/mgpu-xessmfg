@@ -556,7 +556,10 @@ bool XmConsumer::copy_to_local(uint32_t slot, ID3D12GraphicsCommandList* cl, uin
     //   fr 的 inline 路径在解码前有 `fence(slot)` 有界等待，所以 =1 时 MV 非零；
     //   而 raw / 旧 lossless codec 直接开拷 ⇒ 槽还没写完就读（全 0）⇒ XeFG 无运动矢量。
     //   这里补上同一份等待：等不到就返回 false（本批跳过/走 1X），绝不读半填的槽。
-    if (ID3D12Fence* wf = fence(slot); wf != nullptr && fence_value(slot) != 0ull) {
+    //   ★ 只对 raw/旧 codec 生效：fr inline 路径在 decode_to_local 里已有一份同样的等待，
+    //     不要在这里重复阻塞主路径。
+    ID3D12Fence* wf = fence(slot);
+    if (wf != nullptr && fence_value(slot) != 0ull) {
         if (wf->GetCompletedValue() < fence_value(slot)) {
             static const DWORD s_wait_ms = [] {
                 const char* e = std::getenv("MGPU_FR_WAIT_MS");
