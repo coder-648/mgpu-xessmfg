@@ -321,3 +321,34 @@ orchestr.  xm_producer_win.cpp         init/session/启动停止/present/API 表
 | raw（buffer） | 4096/4096 | 102.9 | 0 | 1 |
 
 主文件：2925 -> **1790 行**（本轮共 3897 -> 1790）。
+
+## 13. 2026-12-14 第八步：发布模块（present tail）
+
+### 13.1 拆出 `xm_present_publish.{h,cpp}`（260 行）
+
+`api_present` 的后半段整体搬出，保持**顺序纪律**在一个函数里：
+
+| 段 | 内容 |
+|---|---|
+| ④b | credit live 且无数据槽 -> 抑制发布（返回 false，调用方直接 return） |
+| ⑤ | 写 `g_meta`（frame_key/pub_seq/qpc/flag/published）+ `frames[slot]` + head |
+| ⑥ | **最后** Signal 槽 fence（独立队列 / 游戏队列） |
+| 指标 | 整帧 CPU 时长、pub 计数、每帧设备丢失检查 |
+| 推进 | 限帧 `after_present`、三时间戳、cap 发布、心跳、acc |
+| 遥测 | 1 Hz JSONL（pace/credit/cap/sess）+ 状态行 + 前 5 帧 marker |
+
+`metrics_log_1s` / `metrics_reset_window` 也一并搬进该模块（它只依赖 state + 日志）。
+
+调用点变成一行：
+```cpp
+if (!xm_pub::publish_frame(slot, published_val, sig_q, sig_f)) { return; }
+```
+
+### 13.2 回归
+
+| 配置 | 本地 MV/DP | 输出(k=2) | DEVICE REMOVED | teardown |
+|---|---|---|---|---|
+| 默认 codec | 4096/4096 | 101.6 | 0 | 1 |
+| raw（buffer） | 4096/4096 | 102.4 | 0 | 1 |
+
+主文件：1790 -> **1400 行**（累计 3897 -> 1400）。
