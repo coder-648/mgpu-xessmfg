@@ -112,6 +112,20 @@ class MetricTest(unittest.TestCase):
             self.assertEqual(stats["fail_rows"], 0)
 
 
+class StageTest(unittest.TestCase):
+    def test_read_stage_skips_warmup_and_medians(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "perf_stage.csv")
+            write(p, "t_s,side,stage,us_per_frame\n"
+                     "5,P,enc_mv,300\n"
+                     "12,P,enc_mv,500\n"
+                     "12,P,enc_mv,700\n"
+                     "12,C,dec_up2,2000\n")
+            st = sm.read_stage(p, 10.0)
+            self.assertEqual(st[("P", "enc_mv")], 600.0)
+            self.assertEqual(st[("C", "dec_up2")], 2000.0)
+
+
 class EndToEndTest(unittest.TestCase):
     def _make_run(self, root, name, meta, prod, cons, plan, metrics):
         d = os.path.join(root, name)

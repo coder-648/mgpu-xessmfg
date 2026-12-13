@@ -64,18 +64,22 @@ harness_producer_console.log
 
 ## 5. Phase 2：埋点落地后的扩展
 
-埋点按 55 §4 写 `logs/perf_stage.csv`，建议列：
+埋点按 55 §4 写 `logs/perf_stage.csv`，当前实现（55 §4.4）：
 
 ```
-t_s,side,proto,stage,us_per_frame
-12.0,P,fr,enc_mv,412
-12.0,P,fr,dma,1180
-12.0,C,fr,dec_mv,360
+t_s,side,stage,us_per_frame
+12,P,enc_mv,95        # 渲染卡：MV 段（legacy/fr=编码，raw=tex→buffer 拷贝，rs=0）
+12,P,enc_dp,85
+12,P,enc_tail,0
+12,C,conv,1836        # 显示卡：按**批**（k 帧）计
+12,C,dec_up2,4699
+12,C,hud,1
+12,C,pres_copy,0
+12,C,pres_exec,15718
 ```
 
-`summarize_matrix.py` 自动按 `(side, stage)` 取中位数填进 §5 表的
-`enc_mv/enc_dp/enc_h/dma/wait_slot` 与 `dec_mv/dec_dp/dec_patch/present_gpu/fence_wait`；
-没有该文件时这些列输出 `-`（Phase 1 的正常形态）。
+`summarize_matrix.py` 自动按 `(side, stage)` 取中位数：§5 表里的 `mv_seg/dp_seg`
+与第三张"GPU 分段"表都来自它；没有该文件时输出 `-`。
 
 ## 7. Windows 复现台（`E:\mgpu_trackb_test`）直接跑
 

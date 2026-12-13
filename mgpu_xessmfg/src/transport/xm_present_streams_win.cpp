@@ -26,6 +26,8 @@
 #include "mgpu/runtime/pace_view.h"
 #include "mgpu/runtime/frame_times.h"
 #include "mgpu/runtime/work_sampler.h"
+#include "mgpu/runtime/gpu_timer.h"        // 55 §4：编码分段 GPU 时间戳
+#include "mgpu/runtime/perf_stage.h"       // 55 §4：perf_stage.csv
 #include "mgpu/runtime/cap.h"                // publish_cap
 #include "mgpu/proto/camera_fill.h"
 #include "mgpu/metrics/acc_stats.h"          // acc_p50 / acc_p90
@@ -67,6 +69,24 @@ bool submit_streams(void* queue_raw, SubmitCtx& ctx) {
     uint64_t& published_val = ctx.published_val;
     ID3D12CommandQueue*& sig_q = ctx.sig_q;
     ID3D12Fence*& sig_f = ctx.sig_f;
+    // ★ 55 §4（Phase 2）：编码/尾段的 GPU 时间（渲染卡，g_copyq DIRECT 队列）。
+    //   GpuTimer 的 ring 是 4 帧；collect() 读"两帧前"的结果（此时 GPU 已完成）。
+    //   段：[0]=MV 编码（含重采样）、[1]=DP 编码、[2]=H/UI/收尾。
+    static mgpu::host::GpuTimer s_gtp;
+    static bool s_gtp_init = false;
+    if (!s_gtp_init && g_dev != nullptr && g_copyq != nullptr) {
+        s_gtp_init = true;
+        (void)s_gtp.init(g_dev, g_copyq.Get());
+    }
+    if (s_gtp.ready) {
+        double ms[16]{};
+        uint32_t nseg = 0;
+        if (s_gtp.collect(ms, &nseg)) {
+            mgpu::perf::stage_add("P", "enc_mv", ms[0] * 1000.0);
+            if (nseg > 1u) { mgpu::perf::stage_add("P", "enc_dp", ms[1] * 1000.0); }
+            if (nseg > 2u) { mgpu::perf::stage_add("P", "enc_tail", ms[2] * 1000.0); }
+        }
+    }
     // ④ 按模式决定 GPU 工作（P8 排查：默认 0 = 完全不碰游戏资源）
     //   0 = 只发元数据（published=0，消费端不配对；画面应与原生一致）
     //   1 = present-staged：自己的队列拷贝（跨队列改写游戏资源，可能花屏）
@@ -260,6 +280,9 @@ bool submit_streams(void* queue_raw, SubmitCtx& ctx) {
             bar(mv_dst, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
             bar(dp_dst, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
         }
+        // 55 §4：开始本帧分段计时（t0）
+        s_gtp.begin_frame();
+        s_gtp.stamp(list);
         // 内核必须先 init（CSO 加载）再判 supports_encode，否则第一帧会把
         // "PSO 还没建"误判成"格式不支持"（2026-12-11 真机：false UNSUPPORTED）。
         const bool codec_ready = g_codec.init(g_dev);
@@ -292,6 +315,13 @@ bool submit_streams(void* queue_raw, SubmitCtx& ctx) {
         // ★ 2026-12-14：codec 字段语义：0=纹理, 1=码流, 2=raw-buffer。
         //   只有 1 才是"码流"，2 必须走 raw 提交（之前 !=0 会把 2 误判成码流）。
         const bool mv_codec_stream = (g_c->streams[xm::kStreamMv].codec == 1u);
+        // ★★ 2026-12-14（resample 假失败）：codec=0 有两种承载——
+        //   raw(lane 4) 的槽是 **buffer**，要走 staging+DMA（texture_copy_mv）；
+        //   resample(lane 3) 的槽是 **纹理**，数据走 pool/rsp 路径，
+        //   这里**不能**调 raw-buffer 拷贝（copy_one 里 proto_is_raw 会拒绝，
+        //   每帧白记 2 次 fail_enc）。44s 实测 rs：enc=5106 就是这么来的。
+        const bool mv_raw_buf = mgpu::fg::xm::tx::proto_is_raw(mgpu::fg::xm::kStreamMv);
+        const bool dp_raw_buf = mgpu::fg::xm::tx::proto_is_raw(mgpu::fg::xm::kStreamDepth);
         // ★ 2026-12-13（TDR 防御，51 §7.4）：**没有 consumer 就不跑 codec**。
         //   三次 TDR 全落在 consumer 启动/退出窗口；`fr_codec.hlsl` 里 **0 个循环**
         //   ⇒ 不是 shader 活锁，而是 codec 的**单份共享 scratch**（e_hist/e_mask/e_out）
@@ -398,7 +428,7 @@ bool submit_streams(void* queue_raw, SubmitCtx& ctx) {
                     }
                 }
             }
-        } else if (!mv_codec_stream) {
+        } else if (mv_raw_buf) {
             // ★★ 2026-12-14（raw via buffer，已下沉到 xm_tx_texture_win.cpp）：
             //   纹理 -> 私有 staging buffer -> DMA -> 共享 buffer。
             mgpu::fg::xm::tx::StreamIo raw_io{};
@@ -413,6 +443,8 @@ bool submit_streams(void* queue_raw, SubmitCtx& ctx) {
                 ++g_m.fail_enc;
             }
         }
+        // 55 §4：t1 = MV 段结束（编码/重采样/raw 拷贝 + barrier，均在 list 上）
+        s_gtp.stamp(list);
         const bool dp_codec_stream = (g_c->streams[xm::kStreamDepth].codec == 1u);
         // ★ 2026-12-12 诊断：读回游戏给的 MV/Depth **源纹理**一块（第 150 帧后一次）
         {
@@ -500,7 +532,7 @@ bool submit_streams(void* queue_raw, SubmitCtx& ctx) {
             }
         } else if (g_bisect == 2) {
             // bisect：码流槽里没有数据，不做纹理拷贝（那会是非法 CopyTextureRegion）
-        } else {
+        } else if (dp_raw_buf) {
             // ★★ 2026-12-14（raw via buffer，已下沉）：depth 同样走 staging buffer + DMA。
             mgpu::fg::xm::tx::StreamIo raw_io{};
             raw_io.list = list; raw_io.slot = slot;
@@ -514,6 +546,8 @@ bool submit_streams(void* queue_raw, SubmitCtx& ctx) {
                 ++g_m.fail_enc;
             }
         }
+        // 55 §4：t2 = DP 段结束
+        s_gtp.stamp(list);
         // ---- H 车道（默认）：HUDless 降采样+PQ -> 码流 -> 槽，**present 之后**跑 ----
         //   渲染卡帧内 0 个 pass（H 也是本帧产物，但和 depth 一样有 ~1ms 的读窗口）。
         if (g_h_mode && g_patch_pending == false &&
@@ -606,6 +640,9 @@ bool submit_streams(void* queue_raw, SubmitCtx& ctx) {
             bar(mv_dst, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
             bar(dp_dst, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
         }
+        // 55 §4：t3 = H/UI/收尾段结束；resolve 后由 GpuTimer 两帧后读回
+        s_gtp.stamp(list);
+        s_gtp.resolve(list);
         // ★ 46：record CPU 时长（Reset → Close：所有 barrier + dispatch 的记录成本）
         g_m.rec_us_sum += (qpc_us_now() - g_t_rec0_us);
         // ★★ 2026-12-14（**残余竞态**）：入口 gate 用的是"进入本帧时"的心跳快照。

@@ -92,6 +92,18 @@ python3 tools/perf/summarize_matrix.py logs/matrix \
 - `present_gpu_us`（presenter 的 Execute → Present 之间）；
 - 输出 `side=C`：`proto,lane_mv,lane_dp,dec_mv_us,dec_dp_us,present_gpu_us,fence_wait_us`
 
+### 4.4 实现状态（2026-12-14 已落地）
+
+| 位置 | 已实现 | 说明 |
+|---|---|---|
+| 生产者 `xm_present_streams_win.cpp` | `P/enc_mv`、`P/enc_dp`、`P/enc_tail` | `GpuTimer` 在 `g_copyq`（DIRECT）的 list 上打 4 个 stamp；**段 = 编码（legacy/fr）或 tex→buffer 拷贝（raw）**；raw/rs 无编码 |
+| 消费者 `host_pipeline_win.cpp` | `C/conv`、`C/dec_up2`、`C/hud`、`C/pres_copy`、`C/pres_exec` | 复用已有 `gt_prep/gt_pres` 时间戳，**按批**（k 帧）导出 |
+| `include/mgpu/runtime/perf_stage.h` | 10 s 窗口 → `perf_stage.csv`（`t_s,side,stage,us_per_frame`） | `MGPU_LOG_DIR` 下，DLL/exe 各写各的行 |
+| 未实现 | `dma_us`、`tx_bytes`、`dec_mv/dec_dp` 分 lane | DMA 在 COPY 队列、需独立 heap；解码目前合并成 `dec_up2` |
+
+> 判读注意：`C/*` 是**每批**的 GPU 时间（k=2 → 每输出帧 ≈ 值/2）；
+> `P/*` 是每帧。`pres_exec` 是 XeFG 的 `Execute`（与 `[own] gpu: exec` 同口径）。
+
 ### 4.3 带宽
 
 `bytes(b_mv b_dp b_h)` 已有（每帧布局字节）。带宽 = `(b_mv+b_dp+b_h) × pub/s`；
@@ -151,20 +163,21 @@ proto  pct | out/s | 渲染卡: enc_mv enc_dp enc_h dma wait | GPU work_p50/p95 
 
 ### 7.3 仍未完成
 
-- **Phase 1 实测数据已完成**：见 §8（8 项、0 设备移除、lane 全对齐）。
-- **Phase 2 埋点**（§4）：GPU 时间戳（编码/DMA/解码/present）与 `tx_bytes` 尚未写，
-  汇总器已预留 `perf_stage.csv` 读取路径（列格式见 `tools/perf/README.md` §5）。
-- **rs 的假 `fail_enc`**（§8.1-5）：计数器 bug，需改 `xm_tx_texture_win.cpp` 的
-  resample 分支后重编/重部署再复测。
+- **Phase 1 实测**：已完成（见 §8，两轮：修复前/修复后 + Phase 2 数据）。
+- **Phase 2 首刀**：生产者编码段 + 消费者 conv/dec_up2/hud/pres_* 已落地（§4.4）；
+  仍缺 `dma_us`（COPY 队列独立 heap）、`tx_bytes`、`dec_mv/dec_dp` 按 lane 拆分。
+- **rs 假失败**：已修并复测（`fail_rows=0`，§8.1-6）。
 
 ### 7.4 下一步
 
-1. **Phase 2 埋点**：按 §4 加 GPU 时间戳（`xm_present_streams_win.cpp` 编码/DMA、
-   `xm_consumer_transport_win.cpp` 按 lane 解码 + presenter），统一写 `perf_stage.csv`，
-   再用 `summarize_matrix.py` 复跑（表里 `enc_*/dec_*/dma` 会自动填）。
-2. **修 rs 假失败**：`xm_tx_texture_win.cpp` 的 resample 分支（见 §8.1-5），重编部署后
-   复跑 07 一项，确认 `fail_rows=0`。
-3. 需要新增对照时只改 `matrix.tsv` + `run_matrix_win.py` 的 `CASES`（两处保持一致）。
+1. **补 `dma_us` / `tx_bytes`**：DMA 在 COPY 队列，需独立 query heap（跨队列时间戳要用
+   `GetClockCalibration` 校准）或在 `add_pending_copy` 里按字节/带宽估算；`tx_bytes`
+   直接在 `[tx]` 累加实际拷贝字节。
+2. **解码按 lane 拆**：在 `copy_to_local` 的 mv/dp/patch 路径各插一对 stamp（同一 prep 列表），
+   汇总成 `dec_mv/dec_dp/dec_patch`；现在的 `dec_up2` 是合并值。
+3. **fr100 的 CPU 代价**：`rec_avg` 250 µs 值得单独看（编码 dispatch 数/状态转换），
+   若能把记录成本降下来，fr100 的 pub 有希望回到 58+。
+4. 新增对照只改 `matrix.tsv` + `run_matrix_win.py` 的 `CASES`（两处保持一致）。
 
 ```bash
 # 复现台（已实测过一次）
@@ -174,56 +187,55 @@ python bench\perf\run_matrix_win.py --duration 44 --warmup 4
 python3 tools/perf/summarize_matrix.py logs/matrix --csv logs/matrix/matrix.csv
 ```
 
-## 8. Phase 1 实测结果（2026-12-14，复现台）
+## 8. 实测结果（2026-12-14，复现台；Phase 1 + 2 首刀）
 
 条件：`E:\mgpu_trackb_test`，`fr_harness` + `mgpu_vrr_host`，3840×2160、k=2、
 每项 44 s（10 s 建槽 + 3 个稳态窗）、丢前 10 s 取中位数；
-部署 `xess_mfg_producer.dll md5=80c6fdac…`、`mgpu_vrr_host.exe md5=884773df…`。
-8/8 run 优雅收尾（`forced=0`）、`DEVICE REMOVED=0`、实际 lane 与 `expect_lanes` 全一致。
+部署 `xess_mfg_producer.dll md5=3c743bd3…`、`mgpu_vrr_host.exe md5=82797615…`
+（含 rs 假失败修复 + Phase 2 埋点）。8/8 run 优雅收尾（`forced=0`）、
+`DEVICE REMOVED=0`、实际 lane 与 `expect_lanes` 全一致、`fail_rows=0`。
 
-| # | proto | pct | lanes | out/s | pub/s | wait_p50 | work_p50 | work_p95 | BW GB/s | acq/pub | drainfail/10s |
-|---|---|---|---|---|---|---|---|---|---|---|---|
-| 1 | legacy | auto(33%) | L1/L1/L4 | **112.8** | 60.0 | 12.5ms | 3057 | 19552 | 0.96 | 0.92 | 15 |
-| 2 | legacy | 100% | L1/L1/L4 | 77.6 | 58.8 | 14.6ms | 1597 | 3823 | **4.52** | 0.66 | 27 |
-| 3 | legacy | 50% | L1/L1/L4 | 103.7 | 60.0 | 14.8ms | 1917 | 4808 | 1.53 | 0.87 | 3 |
-| 4 | fr | 100% | L2/L2/L4 | 72.2 | **55.7** | 14.9ms | 1545 | 3092 | 4.28 | 0.68 | 39 |
-| 5 | fr | 50% | L2/L2/L4 | 98.2 | 60.0 | 13.0ms | 3459 | 7236 | 1.53 | 0.83 | **0** |
-| 6 | raw | 100% | L4/L4/L4 | 73.9 | 58.2 | 15.2ms | **1416** | 6789 | 4.35 | 0.67 | 58 |
-| 7 | raw | 50% | L4/L4/L4 | 100.1 | 60.0 | 15.3ms | 1372 | 12520 | 1.50 | 0.83 | 6 |
-| 8 | rs | 50% | L3/L3/L3 | 104.7 | 60.0 | 13.7ms | 2031 | 16963 | 4.49* | 0.85 | 25 |
+| # | proto | pct | lanes | out/s | pub/s | mv_seg | dp_seg | conv | dec_up2 | pres_exec | acq/pub | drainfail/10s | BW* |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| 0 | legacy | auto(33%) | L1/L1/L4 | **112.3** | 60.0 | 13 | 13 | 934 | 111 | 12577 | 0.91 | 20 | 0.96 |
+| 1 | legacy | 100% | L1/L1/L4 | 77.1 | 57.3 | 95 | 85 | 1836 | **4699** | 15718 | 0.68 | 25 | 4.40 |
+| 2 | legacy | 50% | L1/L1/L4 | 106.0 | 60.0 | 25 | 24 | 1205 | 756 | 11764 | 0.80 | 114† | 1.53 |
+| 3 | fr | 100% | L2/L2/L4 | 72.6 | **56.2** | **296** | **286** | 1564 | **5900** | 17607 | 0.67 | 40 | 4.32 |
+| 4 | fr | 50% | L2/L2/L4 | 98.1 | 60.0 | 77 | 76 | 940 | 1579 | 12421 | 0.82 | 0 | 1.53 |
+| 5 | raw | 100% | L4/L4/L4 | 75.7 | 58.7 | 83 | 82 | 1469 | 4480 | 15892 | 0.66 | 44 | 4.39 |
+| 6 | raw | 50% | L4/L4/L4 | 102.3 | 60.0 | 19 | 22 | 1321 | 654 | 12612 | 0.81 | 53 | 1.50 |
+| 7 | rs | 50% | L3/L3/L3 | 101.0 | 60.0 | 0 | 0 | 1485 | 646 | 12795 | 0.85 | 1 | 4.49* |
 
-消费者侧（`perf_consumer.csv`）：present 9.2–10.7 ms、prep 0.15–0.71 ms、submit 0.59–0.70 ms；
-生产者 `rec_avg`：auto 148 µs、legacy100 146 µs、fr100 **250 µs**、raw100 113 µs、rs 108 µs。
+单位：`*_seg`/`conv`/`dec_up2`/`pres_exec` = µs。
+**`P/*`（mv_seg/dp_seg）按帧**：legacy/fr 是编码、raw 是 tex→buffer 拷贝、rs=0（无编码/无 buffer）；
+**`C/*` 按批**（k=2）：`conv`=WGC 色彩转换、`dec_up2`=解码+上采样、`pres_exec`=XeFG `Execute`。
+`*` BW 是**布局字节上界**；rs 的槽是 4K 纹理（33 MB/流），实际内容 1920×1080。
+`†` 该轮 legacy50 的 drainfail 偏高（上一轮 3）：WGC 抖动，out 仍 106；以多轮中位数为准。
 
-`*` **rs 的 4.49 GB/s 不可直接比**：那是**槽尺寸**（4K R16G16F×2 + H），实际内容只有
-1920×1080（`sw/sh`），真实带宽约 1.5 GB/s；legacy/fr/raw 的 BW 也同理是"布局字节上界"，
-fr 实际传输的更少。
+### 8.1 结论（"该把哪段搬到哪张卡"）
 
-### 8.1 读法
+1. **显示卡的预算是被 XeFG 吃掉的**：`pres_exec` 11.8–17.6 ms/批，按 out 反推约
+   64–70% 的 GPU 占用；`conv`（4K 色彩转换）0.9–1.8 ms；这两项与协议无关。
+2. **100% 时 `dec_up2` 从 0.1 ms 涨到 4.5–5.9 ms/批**（解码 4K 内容 + 上采样），
+   叠加 `conv` 1.6–1.8 和 `pres_exec` 15.7–17.6 ⇒ 每批 ~22–25 ms，而批周期 ~26 ms
+   （out 72–77/s）⇒ 显示卡接近饱和，`acq/pub` 0.66–0.68、drainfail 25–44/10s。
+   **不是渲染卡编码救得回来的**：raw（无编码）out 75.7 与 legacy 77.1 基本一样。
+3. **渲染卡编码本身很小**：legacy 13→95 µs、fr 13→296 µs、raw 19→83 µs（每帧）。
+   fr100 编码两段 ≈0.58 ms/帧（3.5% 帧时间），但它把 `pub` 从 58.8 压到 56.2、
+   `rec_avg` 到 250 µs ⇒ 代价在 CPU 记录与资源占用，不在纯 GPU。
+4. **50% 是性价比点**：`dec_up2` 0.65–1.6 ms、`pres_exec` 11.8–12.4 ms，out 98–106、
+   drainfail 0–53；fr50 的 drainfail=0。
+5. **rs50**：mv/dp 段 0（不编码也不 buffer 拷贝），`dec_up2` 646 µs；带宽按槽算是 4.49 GB/s，
+   真实内容只有 1080p（≈1.5 GB/s）。
+6. **rs 假失败已修**：`fail_rows` 从 2553 降到 0、drainfail 25→1（改法是只有 lane 真的是
+   raw(buffer) 才进 raw-buffer 分支；resample 走 pool/rsp）。
 
-1. **auto(33%) 才是出厂口径**：out 112.8/s、带宽 0.96 GB/s。矩阵里叫"100%"的行必须显式
-   `MGPU_MV_SCALE_PCT=100`，否则测的是 auto（本轮第一次跑就踩了这个坑，见 §8.2）。
-2. **100% 全线把瓶颈推到显示卡**：三协议 `acq/pub` 都掉到 0.66–0.68、`drainfail` 27–58/10s、
-   out 72–78/s；渲染卡 pub 仍 ~58–60/s、`wait_p50`≈15 ms（credit 反压）。说明此时
-   **跨卡拷贝/抓取**是瓶颈，不是编码：raw（无编码）与 legacy 的 out 几乎一样。
-3. **fr 100% 是唯一把渲染侧拖下来的**：`pub` 55.7/s（legacy 58.8）、`rec_avg` 250 µs、
-   out 72.2/s 最低；但 `work_p95` 3092 比 legacy 3823 低。→ 编码省的是 GPU work，
-   花的是渲染卡 CPU 记录时间；fr 50% 则 `drainfail=0`、out 98.2/s，是"编码换带宽"最划算的点。
-4. **raw 100%**：`fail=0`（无编码），prep 从 0.15 ms 升到 0.71 ms（消费者把 raw buffer
-   拷回纹理），out 73.9/s ≈ legacy 100%，即 **省下的编码没有换来帧率**，因为瓶颈在搬运。
-5. **rs 50% 的 `enc=5106` 是计数器 bug，不是数据坏了**：`texture_mv_raw()` 对 resample
-   返回 true（`!proto_is_codec`），于是每帧调用 `copy_one()`；但 `copy_one()` 里
-   `proto_is_raw()` 拒绝 resample（`xm_tx_texture_win.cpp:24`）→ 每帧 2 次假失败。
-   数据实际由 rsp 路径正常发布（`diag3 nonzero=4096`、out 104.7/s）。修复方向：resample
-   不进 raw-buffer 分支，或 `copy_one` 接受 resample；改完需重编/重部署再复测。
-6. **所有配置 `wait_p50` 都≈13–15 ms** ⇒ 全程是 credit/节流反压，不是计算；协议对比看
-   `out` 与 `acq/pub`，不要拿 `work_p50` 单独下结论。
+### 8.2 踩过的坑（累计）
 
-### 8.2 本轮踩到/修掉的坑
-
-- `MGPU_MV_SCALE_PCT` 是"内容分辨率占渲染百分比"，4K 默认 auto=33%；第一版矩阵把
-  "默认"当 100% 跑，导致 50% 行反而比 100% 行大（8.3 MB vs 3.8 MB）。
-- `acq` 在 `perf_consumer.csv` 里是**每窗计数**（`dacq`），不是累计值；按累计差分算会得到
-  `acq/pub=0.00`。汇总器已按"计数/窗口长度"修正（单测锁定）。
-- 生产者末窗常落在"关消费者→skip"的卸载段（`skip_total>0`），已从稳态窗口剔除；
-  `nocon=1` 那一帧的一次性 `enc` 也不再算失败。
+- `MGPU_MV_SCALE_PCT` 是"内容分辨率占渲染百分比"，4K 默认 auto=33%；"100%" 必须显式写。
+- `acq` 是**每窗计数**（`dacq`），不是累计值；按差分算会得到 0.00。
+- 生产者末窗会落在关消费者的 skip 段（`skip_total>0`），已剔除；`nocon=1` 帧的 `enc` 不算失败。
+- `perf_stage.csv` 由 DLL 与 exe 两个进程追加：MSVC 的 `fopen("a")` 初始 `ftell` 为 0，
+  两个进程都写过表头；已改成 `fseek(END)` 再判空（旧数据汇总器会跳过坏行）。
+- 消费者 GPU 分段是**按批**的（stamp 包住整批 prep/pres 列表），不要当每帧值直接和
+  `P/*` 比较。

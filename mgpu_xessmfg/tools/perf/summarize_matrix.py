@@ -364,13 +364,14 @@ def _stage(rec, side, name):
 def print_table(recs):
     print("=== 55 perf matrix（丢前 10s，后 3 窗中位数；`-` = Phase 2 尚无埋点）===")
     print()
-    print("| # | proto | pct | lanes | out/s | pub/s | enc_mv | enc_dp | enc_h | dma_us "
+    print("| # | proto | pct | lanes | out/s | pub/s | mv_seg | dp_seg | tail_seg | dma_us "
           "| wait_p50 | work_p50 | work_p95 | BW GB/s |")
     print("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|")
     for i, r in enumerate(recs, 1):
-        enc = [fnum(_stage(r, "P", n), 0) for n in STAGE_P]
+        enc = [fnum(_stage(r, "P", n), 0) for n in ("enc_mv", "enc_dp", "enc_tail")]
         dma = fnum(_stage(r, "P", "dma"), 0)
-        wslot = fnum(_stage(r, "P", "wait_slot"), 0) if r["stage"] else fnum(r["wait_p50_us"], 0)
+        ws = _stage(r, "P", "wait_slot")
+        wslot = fnum(ws if ws is not None else r["wait_p50_us"], 0)
         print("| %d | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s |" % (
             i, r["proto"], pct_label(r["pct"]), r["lanes"],
             fnum(r["out_per_s"]), fnum(r["pub_per_s"]),
@@ -392,7 +393,17 @@ def print_table(recs):
             fnum(r["present_ms"], 2), fnum(r["prep_ms"], 2), fnum(r["submit_ms"], 2),
             fw, fnum(ratio, 2), fnum(r["starve"], 0), fnum(r["drainfail"], 0)))
     print()
+    print("GPU 分段（P=按帧；C=按批，k 帧/批）：")
+    print("| # | proto | pct | mv_seg | dp_seg | tail_seg | conv | dec_up2 | hud | pres_copy | pres_exec |")
+    print("|---|---|---|---|---|---|---|---|---|---|---|")
+    for i, r in enumerate(recs, 1):
+        vals = [fnum(_stage(r, "P", n), 0) for n in ("enc_mv", "enc_dp", "enc_tail")]
+        vals += [fnum(_stage(r, "C", n), 0) for n in ("conv", "dec_up2", "hud", "pres_copy", "pres_exec")]
+        print("| %d | %s | %s | %s |" % (i, r["proto"], pct_label(r["pct"]), " | ".join(vals)))
+    print()
     print("注：BW 用**布局字节**(b_mv+b_dp+b_h)×pub/s；fr 实际传压缩 tile，该值是上界。")
+    print("    P 段 = MV/DP/尾段 的 GPU 时间：legacy/fr 是编码，raw 是 tex→buffer 拷贝，rs=0；")
+    print("    C 段按**批**（k 帧）计：conv=色彩转换、dec_up2=解码+上采样、pres_exec=XeFG。")
     print("    fail/延迟红线：fail 应 0；slot_max<200us、dma_max<500us（46 §4）。")
 
 
@@ -404,7 +415,17 @@ CSV_COLS = ["tag", "proto", "pct", "lanes", "expect_lanes", "env",
             "bytes_frame", "bw_layout_gbs",
             "fail_sum", "fail_detail", "fail_rows", "fail_max", "live_rows",
             "slot_max_us", "dma_max_us", "tot_max_us",
-            "rec_avg_us", "n_win"]
+            "rec_avg_us", "n_win",
+            "p_enc_mv_us", "p_enc_dp_us", "p_enc_tail_us",
+            "c_conv_us", "c_dec_up2_us", "c_hud_us", "c_pres_copy_us", "c_pres_exec_us"]
+
+STAGE_COLS = {
+    "p_enc_mv_us": ("P", "enc_mv"), "p_enc_dp_us": ("P", "enc_dp"),
+    "p_enc_tail_us": ("P", "enc_tail"),
+    "c_conv_us": ("C", "conv"), "c_dec_up2_us": ("C", "dec_up2"),
+    "c_hud_us": ("C", "hud"), "c_pres_copy_us": ("C", "pres_copy"),
+    "c_pres_exec_us": ("C", "pres_exec"),
+}
 
 
 def write_csv(path, recs):
@@ -414,7 +435,7 @@ def write_csv(path, recs):
         for r in recs:
             row = []
             for c in CSV_COLS:
-                v = r.get(c)
+                v = r["stage"].get(STAGE_COLS[c]) if c in STAGE_COLS else r.get(c)
                 row.append("" if v is None else (("%.2f" % v) if isinstance(v, float) else v))
             w.writerow(row)
 

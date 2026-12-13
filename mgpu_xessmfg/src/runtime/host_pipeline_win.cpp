@@ -11,6 +11,7 @@
 // ★★ 2026-12-12 对齐 lock_frame 的纯逻辑配对核（mgpu_pair::find_exact）
 #include "mgpu/transport/pair_core.h"
 #include "mgpu/runtime/host_ctx.h"
+#include "mgpu/runtime/perf_stage.h"   // 55 §4：perf_stage.csv（GPU 分段导出）
 #include "mgpu/runtime/pair_rate.h"   // MissGate：miss 按"每个新颜色一次"计
 
 namespace mgpu::host {
@@ -691,11 +692,17 @@ StageResult stage_prepare(LoopState& lc) {
                     std::printf("[%llu][gpu] prep conv=%.2f dec+up2=%.2f hud=%.2f ms (n=%u)\n",
                                 static_cast<unsigned long long>(GetTickCount64()),
                                 pm[0], (pc > 1u) ? pm[1] : 0.0, (pc > 2u) ? pm[2] : 0.0, pc);
+                    // 55 §4：导出到 perf_stage.csv（消费者按**批**计：stamp 包住整批 prep 列表）
+                    mgpu::perf::stage_add("C", "conv", pm[0] * 1000.0);
+                    if (pc > 1u) { mgpu::perf::stage_add("C", "dec_up2", pm[1] * 1000.0); }
+                    if (pc > 2u) { mgpu::perf::stage_add("C", "hud", pm[2] * 1000.0); }
                 }
                 if (h.gt_pres.collect(sm, &sc)) {
                     std::printf("[%llu][gpu] pres copy+tag=%.2f exec=%.2f ms (n=%u)\n",
                                 static_cast<unsigned long long>(GetTickCount64()),
                                 sm[0], (sc > 1u) ? sm[1] : 0.0, sc);
+                    mgpu::perf::stage_add("C", "pres_copy", sm[0] * 1000.0);
+                    if (sc > 1u) { mgpu::perf::stage_add("C", "pres_exec", sm[1] * 1000.0); }
                 }
                 std::fflush(stdout);
             }
