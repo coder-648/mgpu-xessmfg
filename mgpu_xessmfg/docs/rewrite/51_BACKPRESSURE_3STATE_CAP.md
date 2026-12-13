@@ -2287,3 +2287,31 @@ set MGPU_XM_SLOTS=8
 set MGPU_PF_THREAD=1
 ```
 ⇒ `out 116.8–118.2（峰值 120.0）、present 24.9ms、drainfail 7–13`
+
+### 7.55 credit 的定位与弃用（2026-12-13 真机）
+
+#### 它是什么
+
+`credit_gate.h`：**队列深度控制**（不是限帧器）——
+「生产者领先量 `seq - consumed_seq < in_flight_max`，达上限时**发布前**等 `kDfAckEvent`，
+50ms 超时则丢帧」。常量：`kCreditInflightMax=3`、`kCreditWaitTimeoutUs=50000`、
+`kCreditStallRowMax=3`（逃生阀）、`kCreditConsumerDeadUs=200000`（看门狗）。
+
+#### 回压实际由谁承担
+
+**限帧器**：`MGPU_PACE=1` → 生产者按 `cap = C/k` 发布（k=3 ⇒ 40fps），
+cap 来自消费者 `publish(pace.k)`。与 credit 职责重叠。
+
+#### 可以弃用的三个理由
+
+1. **默认就是关**（`g_credit_on = false`，`MGPU_CREDIT` 默认 0），且所有闸门逻辑包在
+   `if (g_credit_on)` 里 ⇒ 关闭时**零参与**、零风险；
+2. **消费者缺失时 credit 有害**：每帧等 50ms（`kCreditWaitTimeoutUs`）才放弃，
+   游戏被钉住；真机实测（2026-12-13 00:01）`MGPU_CREDIT=1` + 消费者未启动 ⇒
+   游戏 `EXCEPTION_ACCESS_VIOLATION 0xC0000005（读 0x28）` 崩溃；
+3. 防槽覆盖靠 **16 槽 + 同步速率**（40 vs 40）已足够。
+
+#### 结论
+
+**保持 `MGPU_CREDIT=0`（默认），回压交给限帧器 + cap。**
+若要彻底删代码也安全（关闭时本就零参与），但建议保留开关以备低延迟场景。
