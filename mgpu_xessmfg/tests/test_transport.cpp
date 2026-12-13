@@ -8,8 +8,28 @@
 #include "mgpu/transport/frame_ring.h"
 #include "mgpu/transport/ready_queue.h"
 #include "mgpu/transport/drain.h"
+#include "mgpu/transport/xm_transport.h"
+
+#include <cstdlib>
+#include <cstring>
 
 using namespace mgpu::fg;
+
+
+static void SetEnv(const char* k, const char* v) {
+#ifdef _WIN32
+    _putenv_s(k, v);
+#else
+    setenv(k, v, 1);
+#endif
+}
+static void UnsetEnv(const char* k) {
+#ifdef _WIN32
+    _putenv_s(k, "");
+#else
+    unsetenv(k);
+#endif
+}
 
 static int g_fail = 0, g_pass = 0;
 #define CHECK(cond) do { if (cond) { ++g_pass; } else { ++g_fail; \
@@ -104,11 +124,90 @@ static void test_drain() {
     CHECK(q.pop(v)); CHECK_EQ(v, 5);
 }
 
+
+// ---- 传输计划（xm_transport.h）：端到端对齐的"唯一规则"单测 -----------------
+namespace {
+
+void test_plan_lane_mapping() {
+    using namespace mgpu::fg::xm;
+    StreamSpec s; s.protocol = kSpCodec; s.impl = kImplLegacy;
+    CHECK_EQ(plan_lane(s), kLaneLegacyCodec);
+    s.impl = kImplFr;
+    CHECK_EQ(plan_lane(s), kLaneFrCodec);
+    s.protocol = kSpRawTexture; s.impl = kImplLegacy;
+    CHECK_EQ(plan_lane(s), kLaneRawBuffer);     // raw 统一 buffer 承载
+    s.protocol = kSpResample;
+    CHECK_EQ(plan_lane(s), kLaneRawTexture);
+    s.protocol = 99u;
+    CHECK_EQ(plan_lane(s), kLaneUnknown);
+}
+
+void test_plan_check_rules() {
+    using namespace mgpu::fg::xm;
+    TransportPlan p{};
+    const char* why = "";
+    // 默认（codec+legacy，ui 也 codec）应通过
+    CHECK(plan_check(p, &why));
+    CHECK_EQ(std::strcmp(why, "ok"), 0);
+    // raw + fr 自相矛盾 -> 拒绝
+    p.s[1].protocol = kSpRawTexture; p.s[1].impl = kImplFr;
+    CHECK(!plan_check(p, &why));
+    CHECK_EQ(std::strcmp(why, "impl-not-codec"), 0);
+    p.s[1].impl = kImplLegacy;
+    CHECK(plan_check(p, &why));
+    // pct 越界 / 宽高不成对 / 槽数越界
+    p.s[0].pct = 101u; CHECK(!plan_check(p, &why)); p.s[0].pct = 0u;
+    p.s[0].width = 640u; p.s[0].height = 0u; CHECK(!plan_check(p, &why));
+    p.s[0].height = 360u; CHECK(plan_check(p, &why));
+    p.s[0].width = 32u; p.s[0].height = 32u; CHECK(!plan_check(p, &why));
+    p.s[0].width = 0u; p.s[0].height = 0u;
+    p.s[2].slots = kMaxSlots + 1u; CHECK(!plan_check(p, &why));
+}
+
+void test_plan_format_stable() {
+    using namespace mgpu::fg::xm;
+    TransportPlan p{};
+    p.s[0].protocol = kSpCodec; p.s[0].impl = kImplLegacy; p.s[0].pct = 100u; p.s[0].slots = 16u;
+    p.s[1].protocol = kSpCodec; p.s[1].impl = kImplFr;
+    p.s[2].protocol = kSpRawTexture;
+    char b[320];
+    plan_format(p, b, sizeof(b));
+    CHECK_EQ(std::strcmp(b,
+        "mv(p1 i0 w0 h0 pc100 sl16 f0 L1) dp(p1 i1 w0 h0 pc0 sl0 f0 L2) "
+        "ui(p2 i0 w0 h0 pc0 sl0 f0 L4)"), 0);
+}
+
+void test_plan_from_env_canonicalizes() {
+    using namespace mgpu::fg::xm;
+    // raw 模式下 fr 的 impl 必须被规范化掉（否则计划自相矛盾）
+    SetEnv("MGPU_TRANSPORT_MODE", "raw");
+    SetEnv("MGPU_FR_CODEC", "d");
+    TransportPlan p = plan_from_env();
+    CHECK_EQ(p.s[0].protocol, static_cast<uint32_t>(kSpRawTexture));
+    CHECK_EQ(p.s[1].protocol, static_cast<uint32_t>(kSpRawTexture));
+    CHECK_EQ(p.s[0].impl, static_cast<uint32_t>(kImplLegacy));
+    CHECK_EQ(p.s[1].impl, static_cast<uint32_t>(kImplLegacy));
+    CHECK_EQ(p.s[2].protocol, static_cast<uint32_t>(kSpRawTexture));   // UI 默认 raw
+    const char* why = "";
+    CHECK(plan_check(p, &why));
+    // 恢复
+    UnsetEnv("MGPU_TRANSPORT_MODE"); UnsetEnv("MGPU_FR_CODEC");
+    TransportPlan q = plan_from_env();
+    CHECK_EQ(q.s[0].protocol, static_cast<uint32_t>(kSpCodec));
+    CHECK_EQ(q.s[2].protocol, static_cast<uint32_t>(kSpRawTexture));
+}
+
+}  // namespace
+
 int main() {
     test_pairing();
     test_ring_reclaim();
     test_ready_queue();
     test_drain();
+    test_plan_lane_mapping();
+    test_plan_check_rules();
+    test_plan_format_stable();
+    test_plan_from_env_canonicalizes();
 
     std::printf("\n%d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

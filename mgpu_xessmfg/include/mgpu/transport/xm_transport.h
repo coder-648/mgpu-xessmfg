@@ -21,6 +21,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#ifndef _WIN32
+#include <strings.h>   // strcasecmp
+#endif
 
 #include "mgpu/transport/xm_protocol.h"   // kStreamMv / kStreamDepth / kStreamUi
 
@@ -164,17 +167,25 @@ inline void plan_format(const TransportPlan& p, char* out, size_t n) {
 }
 
 
+inline int plan_stricmp(const char* a, const char* b) {
+#ifdef _WIN32
+    return _stricmp(a, b);
+#else
+    return strcasecmp(a, b);
+#endif
+}
+
 inline StreamProtocol sp_from_name(const char* v, StreamProtocol def) {
     if (v == nullptr || v[0] == '\0') { return def; }
-    if (_stricmp(v, "codec") == 0) { return kSpCodec; }
-    if (_stricmp(v, "raw") == 0 || _stricmp(v, "texture") == 0) { return kSpRawTexture; }
-    if (_stricmp(v, "resample") == 0) { return kSpResample; }
+    if (plan_stricmp(v, "codec") == 0) { return kSpCodec; }
+    if (plan_stricmp(v, "raw") == 0 || plan_stricmp(v, "texture") == 0) { return kSpRawTexture; }
+    if (plan_stricmp(v, "resample") == 0) { return kSpResample; }
     return def;
 }
 inline StreamImpl impl_from_name(const char* v, StreamImpl def) {
     if (v == nullptr || v[0] == '\0') { return def; }
-    if (_stricmp(v, "fr") == 0) { return kImplFr; }
-    if (_stricmp(v, "legacy") == 0 || _stricmp(v, "lossless") == 0) { return kImplLegacy; }
+    if (plan_stricmp(v, "fr") == 0) { return kImplFr; }
+    if (plan_stricmp(v, "legacy") == 0 || plan_stricmp(v, "lossless") == 0) { return kImplLegacy; }
     return def;
 }
 
@@ -184,7 +195,7 @@ inline TransportPlan plan_from_env() {
     // 兼容旧开关：MGPU_TRANSPORT=resample -> 全部 resample
     bool all_resample = false;
     if (const char* e = std::getenv("MGPU_TRANSPORT")) {
-        if (_stricmp(e, "resample") == 0 || _stricmp(e, "texture") == 0) { all_resample = true; }
+        if (plan_stricmp(e, "resample") == 0 || plan_stricmp(e, "texture") == 0) { all_resample = true; }
     }
     // 兼容：MGPU_FR_CODEC=1/d/m 决定默认 impl
     StreamImpl mv_impl = kImplLegacy, dp_impl = kImplLegacy, ui_impl = kImplLegacy;
@@ -204,11 +215,11 @@ inline TransportPlan plan_from_env() {
     //   需要码流 patch 时显式 MGPU_UI_PROTO=codec（生产者会切到 encode_patch 路径）。
     StreamProtocol ui_p = all_resample ? kSpResample : kSpRawTexture;
     if (const char* e = std::getenv("MGPU_TRANSPORT_MODE")) {
-        if (_stricmp(e, "raw") == 0 || _stricmp(e, "texture") == 0) {
+        if (plan_stricmp(e, "raw") == 0 || plan_stricmp(e, "texture") == 0) {
             mv_p = dp_p = kSpRawTexture;
-        } else if (_stricmp(e, "resample") == 0) {
+        } else if (plan_stricmp(e, "resample") == 0) {
             mv_p = dp_p = ui_p = kSpResample;
-        } else if (_stricmp(e, "codec") == 0) {
+        } else if (plan_stricmp(e, "codec") == 0) {
             mv_p = dp_p = ui_p = kSpCodec;
         }
     }
@@ -288,9 +299,9 @@ inline bool tp_seal(TransportSpec& s) {
 // ---- 消费者侧：从 env 生成 spec（默认 = 当前主路径：codec + MV legacy + DP fr + 33%）----
 inline TransportLane tp_parse_lane(const char* v, TransportLane def) {
     if (v == nullptr || v[0] == '\0') { return def; }
-    if (_stricmp(v, "legacy") == 0 || _stricmp(v, "lossless") == 0) { return kLaneLegacyCodec; }
-    if (_stricmp(v, "fr") == 0 || _stricmp(v, "frcodec") == 0) { return kLaneFrCodec; }
-    if (_stricmp(v, "raw") == 0 || _stricmp(v, "texture") == 0) { return kLaneRawTexture; }
+    if (plan_stricmp(v, "legacy") == 0 || plan_stricmp(v, "lossless") == 0) { return kLaneLegacyCodec; }
+    if (plan_stricmp(v, "fr") == 0 || plan_stricmp(v, "frcodec") == 0) { return kLaneFrCodec; }
+    if (plan_stricmp(v, "raw") == 0 || plan_stricmp(v, "texture") == 0) { return kLaneRawTexture; }
     return def;
 }
 
@@ -299,12 +310,12 @@ inline TransportSpec tp_from_env() {
     s.kind = kTpCodec;
     // 兼容旧开关：MGPU_TRANSPORT=resample/texture -> resample；MGPU_MV_RAW=1 -> raw
     if (const char* e = std::getenv("MGPU_TRANSPORT")) {
-        if (_stricmp(e, "resample") == 0 || _stricmp(e, "texture") == 0) { s.kind = kTpResample; }
+        if (plan_stricmp(e, "resample") == 0 || plan_stricmp(e, "texture") == 0) { s.kind = kTpResample; }
     }
     if (const char* e = std::getenv("MGPU_TRANSPORT_MODE")) {
-        if (_stricmp(e, "raw") == 0 || _stricmp(e, "texture") == 0) { s.kind = kTpRawTexture; }
-        else if (_stricmp(e, "resample") == 0) { s.kind = kTpResample; }
-        else if (_stricmp(e, "codec") == 0) { s.kind = kTpCodec; }
+        if (plan_stricmp(e, "raw") == 0 || plan_stricmp(e, "texture") == 0) { s.kind = kTpRawTexture; }
+        else if (plan_stricmp(e, "resample") == 0) { s.kind = kTpResample; }
+        else if (plan_stricmp(e, "codec") == 0) { s.kind = kTpCodec; }
     }
     if (const char* e = std::getenv("MGPU_MV_RAW")) {
         if (e[0] == '1') { s.kind = kTpRawTexture; }
