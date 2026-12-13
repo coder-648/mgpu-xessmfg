@@ -1932,6 +1932,70 @@ bool own_presenter_present(OwnPresenter* p, IDXGISwapChain* chain,
     return true;
 }
 
+
+// ★★ 2026-12-13（exp/thread-model-v2 第 1 步）：**单帧呈现**（呈现线程专用）。
+//   与 own_presenter_present 的批内单帧逻辑一致（ring wait / 状态转移 / CopyFull /
+//   Execute / Signal / Present(1,0)），但**不含**批级节奏（batch cap / 逐帧定相 / floor）——
+//   节奏改由调用方按 vblank 控制。present_batch 的行为不受影响。
+bool own_presenter_present_frame(OwnPresenter* p, IDXGISwapChain* chain,
+                                 ID3D12Resource* const* bb, unsigned bufs,
+                                 ID3D12Resource* src, bool is_real, bool allow_tearing) {
+    if (p == nullptr || chain == nullptr || bb == nullptr || src == nullptr ||
+        p->sw3 == nullptr || p->alloc[0] == nullptr || p->list[0] == nullptr ||
+        p->fence == nullptr) {
+        return false;
+    }
+    (void)allow_tearing;
+    const unsigned idx = p->sw3->GetCurrentBackBufferIndex();
+    if (idx >= bufs || bb[idx] == nullptr) { return false; }
+    const unsigned r = p->ring++ % 8u;
+    if (p->slotFv[r] > 0 && p->fence->GetCompletedValue() < p->slotFv[r]) {
+        (void)p->fence->SetEventOnCompletion(p->slotFv[r], p->ev);
+        (void)WaitForSingleObject(p->ev, 1000u);
+    }
+    ID3D12CommandAllocator* const alc = p->alloc[r];
+    ID3D12GraphicsCommandList* const lst = p->list[r];
+    (void)alc->Reset();
+    (void)lst->Reset(alc, nullptr);
+    auto Bar2 = [&](ID3D12Resource* res, D3D12_RESOURCE_STATES a, D3D12_RESOURCE_STATES b2) {
+        if (res == nullptr || a == b2) { return; }
+        D3D12_RESOURCE_BARRIER t{};
+        t.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        t.Transition.pResource = res;
+        t.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+        t.Transition.StateBefore = a;
+        t.Transition.StateAfter  = b2;
+        lst->ResourceBarrier(1, &t);
+    };
+    Bar2(bb[idx], D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_DEST);
+    if (is_real) {
+        if (!p->commonScratch) {
+            Bar2(src, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                 D3D12_RESOURCE_STATE_COPY_SOURCE);
+        }
+    } else {
+        Bar2(src, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    }
+    CopyFull(lst, src, bb[idx], p->W, p->H);
+    Bar2(bb[idx], D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT);
+    if (is_real) {
+        if (!p->commonScratch) {
+            Bar2(src, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
+        }
+    } else {
+        Bar2(src, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    }
+    const HRESULT hc = lst->Close();
+    if (FAILED(hc)) { return false; }
+    ID3D12CommandList* ls[1] = { lst };
+    p->queue->ExecuteCommandLists(1, ls);
+    ++p->fv;
+    (void)p->queue->Signal(p->fence, p->fv);
+    p->slotFv[r] = p->fv;
+    const HRESULT hr = chain->Present(1u, 0u);
+    return SUCCEEDED(hr);
+}
+
 int      own_presenter_last_result(const OwnPresenter* p) { return p ? p->lastResult : -1; }
 double   own_presenter_last_ms(const OwnPresenter* p)     { return p ? p->lastMs : 0.0; }
 unsigned own_presenter_k(const OwnPresenter* p)           { return p ? p->k : 0u; }
