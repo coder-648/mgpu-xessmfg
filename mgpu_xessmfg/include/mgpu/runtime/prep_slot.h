@@ -61,8 +61,11 @@ public:
     //   `MGPU_PF_SPIN=0` 关闭（回到纯 cv 行为，逐字节等价）。
     static bool spin_on() {
         static const bool v = [] {
+            // ★ 2026-12-13 实测：自旋对 k=2 只消掉 idle（period 不变），
+            //   却让 k=4 从 120 退化到 113（与 worker 抢 CPU ⇒ drainfail 0->31/10s）。
+            //   ⇒ **默认关**，仅供实验显式开启。
             const char* e = std::getenv("MGPU_PF_SPIN");
-            return (e == nullptr) || (e[0] != '0');
+            return (e != nullptr) && (e[0] == '1');
         }();
         return v;
     }
