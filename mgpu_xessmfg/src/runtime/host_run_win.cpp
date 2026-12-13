@@ -245,15 +245,41 @@ int host_run(const HostRunDesc& desc) {
 
             // R0：五段调用（顺序 = 拆分前源码顺序；continue/break 由返回值表达）。
             //   R3 打开时 capture/prepare 在 worker 里跑，主线程只做 pacing/present/window。
+            // ★★ 2026-12-13（**exp/thread-model-v2**）：主线程分段埋点。
+            //   `[host] loop` 的 prep/submit/dr 在 PF_THREAD 下是跨线程混合值（不可信），
+            //   只有 period/present 可靠。这里把主线程的 pacing/publish/present/window
+            //   四段分别计时，1 Hz 打 `[mt]`，用于定位 period 里 non-present 的那 ~6.3ms。
+            static double s_tp = 0.0, s_tb = 0.0, s_tq = 0.0, s_tw = 0.0, s_tl = 0.0;
+            static uint64_t s_mn = 0;
+            auto mnow = [] { return static_cast<double>(GetTickCount64()); };
+            const double m0 = mnow();
             host_stage("pacing");
             stage_pacing(lc);
+            const double m1 = mnow();
             StageResult sr;
             if (h.pf_thread) {
                 h.publish_pf();          // pacing 可能刚换档：立刻让 worker 看到新 k/fg1x
+                const double m2 = mnow();
                 sr = stage_present(lc);  // 这里会阻塞在 take()，等 worker 交下一批
+                const double m3 = mnow();
+                s_tp += (m1 - m0); s_tb += (m2 - m1); s_tq += (m3 - m2);
+                if (sr != StageResult::Quit && sr != StageResult::Skip) {
+                    stage_window(lc);
+                }
+                const double m4 = mnow();
+                s_tw += (m4 - m3); ++s_mn;
+                if (m4 - s_tl >= 1000.0) {
+                    s_tl = m4;
+                    std::printf("[mt] n=%llu pacing=%.2fms publish=%.2fms present=%.2fms "
+                                "window=%.2fms\n",
+                                static_cast<unsigned long long>(s_mn),
+                                s_mn ? s_tp / s_mn : 0.0, s_mn ? s_tb / s_mn : 0.0,
+                                s_mn ? s_tq / s_mn : 0.0, s_mn ? s_tw / s_mn : 0.0);
+                    std::fflush(stdout);
+                    s_tp = s_tb = s_tq = s_tw = 0.0; s_mn = 0;
+                }
                 if (sr == StageResult::Quit) { quit = true; break; }
                 if (sr == StageResult::Skip) { continue; }
-                stage_window(lc);
                 continue;
             }
             sr = stage_capture(lc);
