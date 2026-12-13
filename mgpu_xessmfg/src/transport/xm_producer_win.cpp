@@ -181,7 +181,8 @@ struct ProdMetrics {
     // ① 帧与发布
     uint64_t frames = 0, pub = 0;
     uint64_t skip_no_pending = 0, skip_no_dev = 0, skip_layout = 0, skip_no_slot = 0,
-             skip_credit = 0, skip_ring_busy = 0, skip_meta_only = 0;
+             skip_credit = 0, skip_ring_busy = 0, skip_meta_only = 0,
+             skip_no_consumer = 0;   // ★ 2026-12-14：消费者心跳过期 -> 本帧零 GPU 工作
     // ② 数据可用性（本帧有没有）
     uint64_t bb_ok = 0, mv_ok = 0, dp_ok = 0, h_present = 0, h_missing = 0,
              h_stale_use = 0, h_stale_drop = 0;
@@ -223,10 +224,10 @@ void metrics_log_1s(bool force) {
     const ULONGLONG now = GetTickCount64();
     if (!force && g_m.last_log_ms != 0ull && (now - g_m.last_log_ms) < 1000ull) { return; }
     const uint64_t n = (g_m.frames != 0ull) ? g_m.frames : 1ull;
-    char b[768];
+    char b[896];
     std::snprintf(b, sizeof(b),
         "metrics: frames=%llu pub=%llu"
-        " skip(pending=%llu dev=%llu layout=%llu slot=%llu credit=%llu ring=%llu meta=%llu)"
+        " skip(pending=%llu dev=%llu layout=%llu slot=%llu credit=%llu ring=%llu meta=%llu nocon=%llu)"
         " data(bb=%llu mv=%llu dp=%llu h=%llu hmiss=%llu hstale_use=%llu hstale_drop=%llu)"
         " path(rsp=%llu fuseenc=%llu hdown=%llu hfused=%llu hcodec=%llu mk_ok=%llu mk_skip=%llu)"
         " fail(unsup=%llu enc=%llu rsp_init=%llu dma=%llu fmt=%llu)"
@@ -243,6 +244,7 @@ void metrics_log_1s(bool force) {
         static_cast<unsigned long long>(g_m.skip_credit),
         static_cast<unsigned long long>(g_m.skip_ring_busy),
         static_cast<unsigned long long>(g_m.skip_meta_only),
+        static_cast<unsigned long long>(g_m.skip_no_consumer),
         static_cast<unsigned long long>(g_m.bb_ok),
         static_cast<unsigned long long>(g_m.mv_ok),
         static_cast<unsigned long long>(g_m.dp_ok),
@@ -2216,9 +2218,20 @@ void MGPU_FG_CALL on_record(const MgpuFgFrame* f, void* /*user*/) {
 
     // ---- A（13 §13.8）：patch 记录在**游戏自己的 open list** 上 ----
     //   每帧只 claim 一次槽（两条 record lane 都会进来，用第一条带 bb+dh 的）。
+    //   ★ 2026-12-14：消费者心跳过期后必须停手 —— 此时共享 patch 槽的对端已不在，
+    //     往游戏自己的 list 里继续记 barrier/copy 会和"无消费者"的提交状态打架
+    //     （复现台可稳定把设备打掉）。api_present 侧也有同一道闸。
+    {
+        const uint64_t now_hbr = static_cast<uint64_t>(GetTickCount64());
+        const bool rec_consumer_alive = (g_sync != nullptr) &&
+            (g_sync->hb_consumer_ms != 0ull) &&
+            (now_hbr < g_sync->hb_consumer_ms + 1000ull);
+        if (!rec_consumer_alive) { g_pending.pw = 0u; g_pending.ph = 0u; }
+    }
     if (!g_h_mode && !g_rec_slot_valid && g_psess_engage && g_transport == kTransportCodec &&
         g_ui_patch && g_bisect != 1 && (f->flags & MGPU_FG_FRAME_CMD_OPEN) != 0 &&
         f->cmd_list != nullptr && g_c != nullptr &&
+        g_pending.pw != 0u && g_pending.ph != 0u &&
         g_pending.bb != nullptr && g_pending.dh != nullptr) {
         uint32_t slot = 0;
         if (xm::pick_slot(*g_c, g_seq, slot) &&
@@ -2512,6 +2525,30 @@ void MGPU_PRODUCER_CALL api_present(void* queue_raw) {
         credit_log_1s(static_cast<uint64_t>(GetTickCount64()));
         metrics_log_1s(false);
         return;
+    }
+    // ★★ 2026-12-14（**消费者退出 → 游戏 DEVICE REMOVED 的修复**）：
+    //   心跳超过 1 s ⇒ 消费者已经不在了。此时**绝不能再记录/提交任何 GPU 工作**：
+    //   · 槽/码流的屏障状态没有对端接续，跨卡槽的 DMA 目标也可能随对端进程失效；
+    //   · 复现台可 100% 复现：hb 过期后下一帧 `ExecuteCommandLists` 阻塞 108 ms，
+    //     随后 `GetDeviceRemovedReason=0x887A0001`（真机表现为 CP2077 "Gpu Crash"）。
+    //   ⇒ 直接把本帧当成"没有待发布数据"，走下面的会话推进早退（继续推进租约/握手，
+    //     消费者一回来就能自动恢复）。
+    {
+        const uint64_t now_hb0 = static_cast<uint64_t>(GetTickCount64());
+        if (g_sync != nullptr && g_sync->hb_consumer_ms != 0ull &&
+            now_hb0 > g_sync->hb_consumer_ms + 1000ull) {
+            g_pending.valid = false;
+            ++g_m.skip_no_consumer;
+            static uint64_t s_nc_ms = 0ull;
+            if (now_hb0 - s_nc_ms >= 1000ull) {
+                s_nc_ms = now_hb0;
+                char nb[160];
+                std::snprintf(nb, sizeof(nb),
+                              "prod: no consumer (hb %llums) -> skip all GPU work/publish",
+                              static_cast<unsigned long long>(now_hb0 - g_sync->hb_consumer_ms));
+                dbg(nb);
+            }
+        }
     }
     if (!g_pending.valid || g_dev == nullptr || g_c == nullptr) {
         if (!g_pending.valid) { ++g_m.skip_no_pending; } else { ++g_m.skip_no_dev; }
@@ -3024,19 +3061,37 @@ void MGPU_PRODUCER_CALL api_present(void* queue_raw) {
                     }
                 }
                 const bool fr_dma_ok = g_dma_enabled && g_dma_copy_on && g_pending_copy_n < 4u;
-                const bool fr_stage_ok = ensure_fr_stage(0, g_slot[slot].mv->GetDesc().Width);
-                const bool fr_enc_ok = fr_stage_ok &&
-                    mgpu::fg::fr_encode(list, g_dev, mv_src, static_cast<uint32_t>(mv_st),
-                                        g_fr_stage[0].Get(), mv_w, mv_h,
-                                        /*depth=*/false, /*final_copy=*/false);
-                const bool fr_mv_ok = fr_dma_ok && fr_enc_ok;
-                if (fr_mv_ok && g_pending_copy_n < 4u) {
-                    PendingCopy& pc = g_pending_copy[g_pending_copy_n++];
-                    pc.stream = 0; pc.slot = slot;
-                    pc.dst    = g_slot[slot].mv.Get();
-                    pc.src    = g_fr_stage[0].Get();
-                    pc.bytes  = static_cast<uint64_t>(mgpu::fg::FrCodecGpu::tiles(mv_w, mv_h)) *
-                                mgpu::fg::FrCodecGpu::kSlotWords * 4ull;
+                // ★★ 2026-12-14（**"看起来像 keep2x" 的根因**）：`MGPU_FR_CODEC=d`
+                //   （只开 depth）时，fr_encode 对 MV 直接返回 false —— 原代码于是把
+                //   `g_pending.valid=false`，但同一帧仍会发布 ⇒ 共享 MV 槽**从未被写**
+                //   （全 0）⇒ XeFG 没有任何运动矢量，插值退化成交叉淡入/近似复制。
+                //   修法：fr 没开 MV 时走**旧 lossless codec**（消费端 `!fr_enabled(0)`
+                //   本来就用旧解码，两端一致），保证 MV 数据真的在流里。
+                const bool fr_mv_on = mgpu::fg::fr_enabled(0);
+                bool fr_mv_ok = false;
+                bool fr_stage_ok = false, fr_enc_ok = false;
+                if (fr_mv_on) {
+                    fr_stage_ok = ensure_fr_stage(0, g_slot[slot].mv->GetDesc().Width);
+                    fr_enc_ok = fr_stage_ok &&
+                        mgpu::fg::fr_encode(list, g_dev, mv_src, static_cast<uint32_t>(mv_st),
+                                            g_fr_stage[0].Get(), mv_w, mv_h,
+                                            /*depth=*/false, /*final_copy=*/false);
+                    fr_mv_ok = fr_dma_ok && fr_enc_ok;
+                    if (fr_mv_ok && g_pending_copy_n < 4u) {
+                        PendingCopy& pc = g_pending_copy[g_pending_copy_n++];
+                        pc.stream = 0; pc.slot = slot;
+                        pc.dst    = g_slot[slot].mv.Get();
+                        pc.src    = g_fr_stage[0].Get();
+                        pc.bytes  = static_cast<uint64_t>(mgpu::fg::FrCodecGpu::tiles(mv_w, mv_h)) *
+                                    mgpu::fg::FrCodecGpu::kSlotWords * 4ull;
+                    }
+                } else {
+                    fr_mv_ok = encode_to_slot_staged(
+                        list, /*stage_idx=*/0, /*stream=*/0, slot, mv_src,
+                        mv_st,
+                        rsp_ok ? DXGI_FORMAT_R16G16_FLOAT : g_pending.mvf,
+                        g_slot[slot].mv.Get(), mv_w, mv_h);
+                    fr_enc_ok = fr_mv_ok;
                 }
                 if (!fr_mv_ok) {
                     // ★★ 2026-12-13（**"卡死几秒→突发→再卡→TDR" 的根因**）：
