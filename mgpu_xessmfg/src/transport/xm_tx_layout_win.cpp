@@ -1,0 +1,785 @@
+// ============================================================================
+//  mgpu_xessmfg / transport / xm_tx_layout_win.cpp
+//  布局/引擎资源模块实现（接口见 xm_tx_layout.h）。
+// ============================================================================
+#ifdef _WIN32
+#define NOMINMAX
+#include <windows.h>
+#include <atomic>
+#include <d3d12.h>
+#include <d3dcompiler.h>
+#include <dxgi.h>
+#include <wrl/client.h>
+#include <cstdio>
+#include <share.h>   // _fsopen/_SH_DENYNO：CSV 采集时也能被别人读
+#include <cstring>
+#include <cstdlib>
+#include <cmath>
+#include "mgpu_contract/mgpu_fg_api.h"
+#include "mgpu_contract/mgpu_producer_api.h"
+#include "mgpu/transport/xm_protocol.h"
+#include "mgpu/transport/xm_session.h"
+#include "mgpu/transport/xm_layout.h"
+#include "mgpu/transport/xm_marker.h"
+#include "mgpu/fg/h_geom_hook.h"   // 可选挂钩（每模块一份 inline 变量）
+#include "mgpu/runtime/producer_runtime.h"   // ProducerPacer（读 DfSync.pace）
+#include "mgpu/runtime/pace_view.h"
+#include "mgpu/runtime/frame_times.h"
+#include "mgpu/runtime/work_sampler.h"
+#include "mgpu/runtime/cap.h"                // publish_cap
+#include "mgpu/proto/camera_fill.h"
+#include "mgpu/metrics/acc_stats.h"          // acc_p50 / acc_p90
+#include "mgpu/metrics/telemetry.h"          // P5：生产者 JSONL（acc/head/tick）
+#include "mgpu/core/env_flag.h"              // MGPU_CODEC / MGPU_PACE / MGPU_MARKER 按值解析
+#include "mgpu/runtime/credit_gate.h"        // 26_CONSUMER_V2 §26.5：producer credit
+#include "mgpu/proto/marker.h"
+#include "mgpu/fg/codec_win.h"
+#include "mgpu/fg/fr_codec_bridge_win.h"   // fr_codec（MGPU_FR_CODEC）
+#include "mgpu/fg/mv_upscale_win.h"   // §27.17 降尺寸传输用的联合重采样（任意 in/out 尺寸）
+#include "mgpu/fg/shader_cso.h"   // 构建期 CSO（颜色/UI/marker）
+#include "xm_tx_internal.h"       // 传输协议（消费者协商 -> lane/pct/slots）
+#include "xm_tx_diag.h"           // 基础设施：日志 + 源纹理诊断
+#include "xm_tx_stage.h"          // staging 池（fr/raw 暂存 + 待提交拷贝）
+#include "xm_producer_state.h"      // 共享状态模块（设备/槽/队列/会话/指标）
+#include "xm_tx_layout.h"
+
+using namespace mgpu::fg;
+using xm_tx::dbg;
+namespace stage = xm_tx::stage;
+using namespace xm_p;
+using Microsoft::WRL::ComPtr;
+
+namespace xm_layout {
+
+bool ensure_queues() {
+    if (g_copyq) { return true; }
+    D3D12_COMMAND_QUEUE_DESC qd{}; qd.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+    if (FAILED(g_dev->CreateCommandQueue(&qd, IID_PPV_ARGS(&g_copyq)))) { return false; }
+    // ★ DMA（COPY）队列 —— 传输离开 3D 引擎（lock_frame 同形）
+    {
+        D3D12_COMMAND_QUEUE_DESC dq{};
+        dq.Type = D3D12_COMMAND_LIST_TYPE_COPY;
+        dq.Priority = D3D12_COMMAND_QUEUE_PRIORITY_HIGH;
+        HRESULT hr = g_dev->CreateCommandQueue(&dq, IID_PPV_ARGS(&g_dma_q));
+        if (SUCCEEDED(hr)) {
+            // ★ P1：COPY 队列也按环槽建 N 套（每槽 Reset 前只等本槽上次提交）
+            for (uint32_t i = 0; i < kCopyRing && SUCCEEDED(hr); ++i) {
+                hr = g_dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY,
+                                                   IID_PPV_ARGS(&g_dma_alloc[i]));
+                if (SUCCEEDED(hr)) {
+                    hr = g_dev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY,
+                                                  g_dma_alloc[i].Get(), nullptr,
+                                                  IID_PPV_ARGS(&g_dma_list[i]));
+                }
+                if (SUCCEEDED(hr)) {
+                    (void)g_dma_list[i]->SetName(L"[fr] slotcopy list");   // ★ breadcrumbs 可见
+                    (void)g_dma_list[i]->Close();
+                }
+            }
+        }
+        if (SUCCEEDED(hr)) { hr = g_dev->CreateFence(0, D3D12_FENCE_FLAG_NONE,
+                                                     IID_PPV_ARGS(&g_frame_fence)); }
+        if (SUCCEEDED(hr)) { hr = g_dev->CreateFence(0, D3D12_FENCE_FLAG_NONE,
+                                                     IID_PPV_ARGS(&g_dma_done)); }
+        if (SUCCEEDED(hr)) {
+            g_dma_enabled = true;
+            dbg("producer: DMA (COPY) queue ready - transfers leave the 3D engine");
+        } else {
+            dbg("producer: DMA queue FAILED -> copies stay on the game's queue");
+            g_dma_q.Reset();
+            for (uint32_t i = 0; i < kCopyRing; ++i) { g_dma_alloc[i].Reset(); g_dma_list[i].Reset(); }
+            g_frame_fence.Reset(); g_dma_done.Reset();
+            g_dma_enabled = false;
+        }
+    }
+    // ★ P1：DIRECT 环槽
+    for (uint32_t i = 0; i < kCopyRing; ++i) {
+        if (FAILED(g_dev->CreateCommandAllocator(qd.Type, IID_PPV_ARGS(&g_alloc[i])))) { return false; }
+        if (FAILED(g_dev->CreateCommandList(0, qd.Type, g_alloc[i].Get(), nullptr,
+                                            IID_PPV_ARGS(&g_list[i])))) { return false; }
+        g_list[i]->Close();
+    }
+    if (g_frame_fence == nullptr) {
+        if (FAILED(g_dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&g_frame_fence)))) { return false; }
+    }
+    if (FAILED(g_dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&g_copy_done)))) { return false; }
+    return true;
+}
+
+static int fmt_family(DXGI_FORMAT f) {
+    switch (f) {
+    case DXGI_FORMAT_R32_TYPELESS:
+    case DXGI_FORMAT_R32_FLOAT:
+    case DXGI_FORMAT_D32_FLOAT: return 32;
+    default: return static_cast<int>(f);
+    }
+}
+bool copy_formats_ok(DXGI_FORMAT a, DXGI_FORMAT b) { return fmt_family(a) == fmt_family(b); }
+
+bool ensure_synth() {
+    if (g_spso) { return true; }
+    // 本地 UAV 目标（跨卡槽不能带 UAV；synth 先写这里，再拷进槽）。
+    if (!g_ui_local) {
+        D3D12_RESOURCE_DESC rd{};
+        rd.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        rd.Width = g_ui_w; rd.Height = g_ui_h;
+        rd.DepthOrArraySize = 1; rd.MipLevels = 1;
+        rd.Format = DXGI_FORMAT_R10G10B10A2_UNORM;
+        rd.SampleDesc.Count = 1;
+        rd.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+        rd.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        D3D12_HEAP_PROPERTIES hp{}; hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+        hp.CreationNodeMask = 1; hp.VisibleNodeMask = 1;
+        if (FAILED(g_dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd,
+                D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&g_ui_local)))) {
+            dbg("synth: local ui alloc fail"); return false;
+        }
+    }
+    // 描述符表必须同时覆盖 SRV(t0,t1) **和 UAV(u0)**：
+    // 以前只声明了 SRV 范围，shader 里的 `RWTexture2D Patch : register(u0)` 没有绑定
+    // → CreateComputePipelineState 被驱动拒绝 → 整个 patch 从来没能跑起来（2026-12-11）。
+    D3D12_DESCRIPTOR_RANGE range[2]{};
+    range[0].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+    range[0].NumDescriptors = 2; range[0].BaseShaderRegister = 0;
+    range[1].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
+    range[1].NumDescriptors = 1; range[1].BaseShaderRegister = 0;
+    range[1].OffsetInDescriptorsFromTableStart = 2;
+    D3D12_ROOT_PARAMETER params[2]{};
+    params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+    params[0].Constants.Num32BitValues = 3; params[0].Constants.ShaderRegister = 0;
+    params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+    params[1].DescriptorTable.NumDescriptorRanges = 2;
+    params[1].DescriptorTable.pDescriptorRanges = range;
+    D3D12_ROOT_SIGNATURE_DESC rsd{}; rsd.NumParameters = 2; rsd.pParameters = params;
+    ComPtr<ID3DBlob> sig, err;
+    if (FAILED(D3D12SerializeRootSignature(&rsd, D3D_ROOT_SIGNATURE_VERSION_1, &sig, &err))) { return false; }
+    if (FAILED(g_dev->CreateRootSignature(0, sig->GetBufferPointer(), sig->GetBufferSize(),
+                                          IID_PPV_ARGS(&g_srs)))) { return false; }
+    D3D12_DESCRIPTOR_HEAP_DESC hd{};
+    hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+    hd.NumDescriptors = 3; hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+    if (FAILED(g_dev->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&g_sheap)))) { return false; }
+    // P2-3：构建期 CSO（shaders/ui_synth.cso）；发布不 D3DCompile。
+    void* raw = nullptr;
+    const char* how = nullptr;
+    if (!mgpu::fg::pso_from_cso_or_dev(g_dev, g_srs.Get(), "ui_synth",
+                                       "shaders/ui_synth.hlsl", "main", &raw, &how)) {
+        dbg("synth: pso unavailable (cso missing / dev compile off)");
+        return false;
+    }
+    g_spso.Attach(static_cast<ID3D12PipelineState*>(raw));
+    char b[96]; std::snprintf(b, sizeof(b), "synth: pso=%s", (how != nullptr) ? how : "?");
+    dbg(b);
+    return true;
+}
+
+bool synth_patch(ID3D12GraphicsCommandList* cl, ID3D12Resource* P, ID3D12Resource* Hs,
+                 ID3D12Resource* out, uint32_t w, uint32_t h) {
+    // ★ 2026-12-11：目标（g_ui_local）由 ensure_synth() **自己创建**，不能拿调用方
+    //   传进来的空指针当门（否则 ensure_synth 永远不执行 → "patch target unavailable"）。
+    (void)out;
+    if (cl == nullptr || P == nullptr || Hs == nullptr) { return false; }
+    // patch 几何变了就重建目标（分辨率/输出尺寸切换）
+    if (g_ui_w != w || g_ui_h != h) {
+        g_ui_local.Reset();
+        g_spso.Reset();
+        g_srs.Reset();
+        g_sheap.Reset();
+        g_ui_w = w;
+        g_ui_h = h;
+    }
+    if (!ensure_synth()) { return false; }
+    if (!g_ui_local) { return false; }
+    out = g_ui_local.Get();
+    const auto inc = g_dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    D3D12_CPU_DESCRIPTOR_HANDLE cpu = g_sheap->GetCPUDescriptorHandleForHeapStart();
+    D3D12_SHADER_RESOURCE_VIEW_DESC sv{};
+    sv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+    sv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    sv.Texture2D.MipLevels = 1;
+    sv.Format = DXGI_FORMAT_UNKNOWN;   // 用资源自身格式（P 可能是 R10 或 RGBA8）
+    g_dev->CreateShaderResourceView(P, &sv, cpu);
+    D3D12_CPU_DESCRIPTOR_HANDLE c2 = cpu; c2.ptr += inc;
+    g_dev->CreateShaderResourceView(Hs, &sv, c2);
+    D3D12_UNORDERED_ACCESS_VIEW_DESC uv{};
+    uv.Format = DXGI_FORMAT_R10G10B10A2_UNORM;
+    uv.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+    D3D12_CPU_DESCRIPTOR_HANDLE c3 = c2; c3.ptr += inc;
+    g_dev->CreateUnorderedAccessView(out, nullptr, &uv, c3);
+    ID3D12DescriptorHeap* heaps[1] = { g_sheap.Get() };
+    cl->SetDescriptorHeaps(1, heaps);
+    cl->SetComputeRootSignature(g_srs.Get());
+    cl->SetPipelineState(g_spso.Get());
+    const uint32_t params[3] = { w, h, 0u };   // 阈值 0 -> 任何差异都算支撑（保守）
+    cl->SetComputeRoot32BitConstants(0, 3, params, 0);
+    cl->SetComputeRootDescriptorTable(1, g_sheap->GetGPUDescriptorHandleForHeapStart());
+    cl->Dispatch((w + 7u) / 8u, (h + 7u) / 8u, 1);
+    D3D12_RESOURCE_BARRIER u{};
+    u.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+    u.UAV.pResource = out;
+    cl->ResourceBarrier(1, &u);
+    // 统一把目标交回 COMMON：调用方（present 车道 / 标题 list 车道）都用 COMMON 作前后态
+    {
+        D3D12_RESOURCE_BARRIER t{};
+        t.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        t.Transition.pResource = out;
+        t.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+        t.Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+        t.Transition.StateAfter  = D3D12_RESOURCE_STATE_COMMON;
+        cl->ResourceBarrier(1, &t);
+    }
+    return true;
+}
+
+
+
+// 需求 2（13 §13.8）：canonical 做不到就**直接告知**。
+//   · 写进控制块（消费端 `check_canonical()` 读到就打印原因并停在 1X）；
+//   · 生产者日志一条 UNSUPPORTED；
+//   · 调用方 `return false` ⇒ 槽状态 -1（不再重试），**不退回纹理槽/升降采样**。
+void declare_unsupported(uint32_t reason) {
+    ++g_m.fail_unsupported;      // ★ 46
+    if (g_c != nullptr) {
+        g_c->codec_required     = 1u;
+        g_c->unsupported        = 1u;
+        g_c->unsupported_reason = reason;
+    }
+    if (!g_unsupported_logged) {
+        g_unsupported_logged = true;
+        char b[256];
+        std::snprintf(b, sizeof(b),
+                      "UNSUPPORTED: %s - canonical transport (100%% + lossless codec + "
+                      "full metadata + ui patch) is not available; NOT falling back to "
+                      "texture/resample copies (13 §13.8)",
+                      mgpu::fg::xm::unsupported_text(reason));
+        dbg(b);
+    }
+}
+
+// anchor：固定名的小映射，指向当前数据映射（generation 最后写）。
+// 失败路径也要发布，消费端才能读到 `unsupported/unsupported_reason`。
+void publish_anchor(const char* data_name, uint32_t w, uint32_t h, uint32_t slots) {
+    if (g_anchor_map == nullptr) {
+        g_anchor_map = CreateFileMappingA(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0,
+                                          sizeof(xm::XmAnchor), xm::kAnchorName);
+        if (g_anchor_map != nullptr) {
+            g_anchor = static_cast<xm::XmAnchor*>(
+                MapViewOfFile(g_anchor_map, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(xm::XmAnchor)));
+        }
+    }
+    if (g_anchor == nullptr) { return; }
+    g_anchor->magic   = xm::kMagic;
+    g_anchor->version = xm::kVersion;
+    std::snprintf(g_anchor->data_name, sizeof(g_anchor->data_name), "%s",
+                  (data_name != nullptr) ? data_name : "");
+    g_anchor->width  = w;
+    g_anchor->height = h;
+    g_anchor->slots  = slots;
+    MemoryBarrier();
+    g_anchor->generation = g_gen;   // release-ish：最后写
+}
+
+bool ensure_slots_impl(uint32_t w, uint32_t h, DXGI_FORMAT mvf, DXGI_FORMAT df,
+                       uint32_t patch_w, uint32_t patch_h) {
+    if (w == 0 || h == 0 || g_dev == nullptr) { return false; }
+    // patch 几何 = 输出/面板尺寸（没有输出尺寸时退回渲染尺寸）。
+    // 身份比较必须用**归一化后**的值：调用方在 bb 缺失时会传 0。
+    const uint32_t eff_pw = (patch_w >= 64u) ? patch_w : w;
+    const uint32_t eff_ph = (patch_h >= 64u) ? patch_h : h;
+    if (g_heap && g_slw == w && g_slh == h && g_hmvf == mvf && g_hdf == df &&
+        g_patch_w == eff_pw && g_patch_h == eff_ph) {
+        return true;
+    }
+    // 重建：先释放旧的映射/堆/槽（consumer 若还持有旧句柄，会在看到 anchor
+    // generation 变化后重开；旧对象由 consumer 的最后引用释放）。
+    if (g_c != nullptr) { UnmapViewOfFile(g_c); g_c = nullptr; }
+    if (g_map != nullptr) { CloseHandle(g_map); g_map = nullptr; }
+    g_heap.Reset();
+    for (int i = 0; i < N; ++i) {
+        if (g_slot[i].mv_h != nullptr) { CloseHandle(g_slot[i].mv_h); g_slot[i].mv_h = nullptr; }
+        if (g_slot[i].dp_h != nullptr) { CloseHandle(g_slot[i].dp_h); g_slot[i].dp_h = nullptr; }
+        if (g_slot[i].fe_h != nullptr) { CloseHandle(g_slot[i].fe_h); g_slot[i].fe_h = nullptr; }
+        g_slot[i] = Slot{};
+        g_fv[i] = 0;
+    }
+    g_cmd_open_pending = false;
+    uint32_t slots = xm::kMaxSlots;   // ★ 默认 8 槽（MGPU_XM_SLOTS 可改）
+    {
+        // kernel-depth：producer 槽环深度 = 在飞 publication 上限。
+        // ★ 我们的 producer **没有实现“等消费者 ack 才复用槽”的 credit**，
+        //   所以槽太浅时会在 consumer copy 之前被覆盖 → MV/颜色错帧（实测 slots=4 出现严重重影）。
+        //   因此默认仍用 16（安全）；想验证 Little 定律必须同时实现 credit。
+        //   MGPU_XM_SLOTS=N 仅供不带 credit 的实验/取证。
+        const char* ss = std::getenv("MGPU_XM_SLOTS");
+        if (ss != nullptr) {
+            const int n = std::atoi(ss);
+            if (n >= 2 && n <= static_cast<int>(xm::kMaxSlots)) {
+                slots = static_cast<uint32_t>(n);
+            }
+        }
+        // ★ 2026-12-14（传输计划）：槽数由消费者计划决定（0 = 用上面的 env/默认）。
+        if (mgpu::fg::xm::tx::plan_ready() &&
+            mgpu::fg::xm::tx::spec(mgpu::fg::xm::kStreamMv).slots != 0u) {
+            const uint32_t n = mgpu::fg::xm::tx::spec(mgpu::fg::xm::kStreamMv).slots;
+            if (n >= 2u && n <= xm::kMaxSlots) { slots = n; }
+        }
+        uint32_t k = 2u;
+        if (g_sync != nullptr && g_sync->pace.valid == mgpu::kDfPaceClockValid &&
+            g_sync->pace.k >= 1u) {
+            k = g_sync->pace.k;
+        }
+        const int little = 1 + static_cast<int>(std::ceil(35.0 / (static_cast<double>(k) * (1000.0 / 120.0))));
+        char lb[128];
+        std::snprintf(lb, sizeof(lb), "slots: using %u (little-law recommends %d; credit not implemented)",
+                      slots, little);
+        dbg(lb);
+    }
+    // patch 几何 = 输出/面板尺寸：P=backbuffer、H=hudless 都在这个尺寸上逐像素比较，
+    // 消费端 `hudless_reconstruct` 也是按面板尺寸 init（ui_synth/hudless 都是绝对像素索引）。
+    g_patch_w = eff_pw;
+    g_patch_h = eff_ph;
+    g_ui_w = g_patch_w; g_ui_h = g_patch_h;
+    // ---- 传输形态（由消费者的 TransportPlan 决定；生产者无默认）----
+    const bool canonical = mgpu::fg::xm::tx::plan_ready() &&
+                           mgpu::fg::xm::tx::proto_is_codec(mgpu::fg::xm::kStreamMv);
+    g_codec_on = mgpu::fg::xm::tx::plan_ready();
+    const bool codec_mv    = mgpu::fg::xm::tx::codec_mv_enabled();
+    const bool codec_depth = mgpu::fg::xm::tx::codec_dp_enabled();
+    if (canonical) {
+        dbg("transport: canonical = 100% + lossless codec (mv/depth/patch) + own queue");
+    }
+
+    // P2-9：几何/槽数由 stream_plan 决定（16 槽、UI 短环、needs_rebuild 可见）。
+    xm::LayoutRequest lreq{};
+    lreq.transport_slots = slots;
+    lreq.ui_slots = 4;
+    lreq.ui_patch = g_ui_patch;
+    lreq.mv_percent = g_mv_percent;
+    lreq.depth_percent = g_depth_percent;
+    lreq.codec_depth = codec_depth;
+    g_layout = xm::plan_layout(w, h, lreq);
+    if (!g_layout.ok) {
+        char b[160];
+        std::snprintf(b, sizeof(b), "slots: layout failed (%s)", g_layout.error);
+        dbg(b);
+        return false;
+    }
+
+    // 物理槽大小：layout 与驱动分配取大者（plan 用 bpp 估算；驱动可能更大）。
+    // offset 仍按 64K 递增，保证不重叠。
+    // §27.15 XeFG 只接受**具体格式 + UNKNOWN 布局 + 无 cross-adapter 标志**的资源。
+    //   槽原先按 typeless / ROW_MAJOR / ALLOW_CROSS_ADAPTER 放置，tag 进 XeFG 直接 -4。
+    //   生产者与消费者**必须用同一描述符**（消费者从 streams[].format 读回具体格式）。
+    auto concrete = [](DXGI_FORMAT f) -> DXGI_FORMAT {
+        switch (f) {
+        case DXGI_FORMAT_R16G16_TYPELESS: return DXGI_FORMAT_R16G16_FLOAT;
+        case DXGI_FORMAT_R32_TYPELESS:    return DXGI_FORMAT_R32_FLOAT;
+        case DXGI_FORMAT_D32_FLOAT:       return DXGI_FORMAT_R32_FLOAT;   // 不需要 DSV
+        default: return f;
+        }
+    };
+    const DXGI_FORMAT mvf_c = concrete(mvf);
+    const DXGI_FORMAT df_c  = concrete(df);
+    // §27.17 传输降尺寸：MV/Depth 槽按比例缩小。
+    // ★★ 2026-12-12 粗粒度档位表（对齐 XeSS 在 SM86 上的 MV 精度文档：
+    //   fine / middle / coarse 三档，4K 以上建议用 coarse）：
+    //     fine   = 100%（全分辨率）
+    //     middle =  66%
+    //     coarse =  33%
+    //   模型 Execute 的开销≈它采样 MV/Depth 的规模，所以降档是**双端同省**：
+    //   渲染卡（拷贝/编码）与补帧卡（解码 + 模型）一起降。
+    //   默认按输出分辨率自动选档；`MGPU_MV_SCALE_PCT=25..100` 可强制覆盖。
+    //   ★ 硬约束（XeSS-FG 开发者指南 795-801）：**MV 与 Depth 必须彼此同尺寸**
+    //     （`resourceSize` 相等），所以两者共用下面这一个比例，**不能分开设档**；
+    //     但它们**不必**等于后缓冲 —— 指南明确"低分辨率 MV 是默认且推荐"。
+    // ★★ 2026-12-14（传输协议）：协商的 mv_pct 优先；否则 env；否则按输出分辨率自动。
+    //   注意：不能再用 static 缓存 —— 协议切换/重建布局时必须重新计算。
+    uint32_t g_scale_pct = 0u;
+    {
+        // ★ 2026-12-14（传输计划）：比例来自消费者计划（0 = env/auto）。
+        uint32_t pct = mgpu::fg::xm::tx::plan_ready()
+                           ? mgpu::fg::xm::tx::spec(mgpu::fg::xm::kStreamMv).pct : 0u;
+        if (pct == 0u) {
+            if (const char* e = std::getenv("MGPU_MV_SCALE_PCT")) {
+                const int v = std::atoi(e);
+                if (v >= 25 && v <= 100) { pct = static_cast<uint32_t>(v); }
+            }
+        }
+        const bool forced = (pct != 0u);
+        if (!forced) {
+            const uint32_t long_side = (w > h) ? w : h;
+            if (long_side >= 3840u)      { pct = 33u; }   // 4K 及以上 -> coarse
+            else if (long_side <= 2560u) { pct = 66u; }   // 2K 及以下 -> middle
+            else                         { pct = 50u; }   // 中间 -> 折半
+        }
+        g_scale_pct = pct;
+        static uint32_t s_last_pct = 0xFFFFFFFFu;
+        if (s_last_pct != g_scale_pct) {
+            s_last_pct = g_scale_pct;
+            char sb[160];
+            std::snprintf(sb, sizeof(sb),
+                          "slots: mv/depth content = %u%% of render (%s%s, %ux%u)",
+                          g_scale_pct,
+                          (g_scale_pct >= 100u) ? "fine" :
+                          (g_scale_pct >= 50u)  ? "middle" : "coarse",
+                          forced ? ", forced" : ", auto",
+                          w, h);
+            dbg(sb);
+        }
+    }
+    const uint32_t g_scale_pct_ = g_scale_pct;
+    uint32_t w_s = (g_scale_pct_ >= 100u) ? w
+        : static_cast<uint32_t>(std::max<int64_t>(1, (static_cast<int64_t>(w) * g_scale_pct_) / 100));
+    uint32_t h_s = (g_scale_pct_ >= 100u) ? h
+        : static_cast<uint32_t>(std::max<int64_t>(1, (static_cast<int64_t>(h) * g_scale_pct_) / 100));
+    // ★ 2026-12-14（传输计划）：消费者可以指定 MV/DP 的精确内容尺寸（0 = 用上面的 pct/auto）。
+    if (mgpu::fg::xm::tx::plan_ready()) {
+        const auto& ms = mgpu::fg::xm::tx::spec(mgpu::fg::xm::kStreamMv);
+        if (ms.width != 0u && ms.height != 0u) { w_s = ms.width; h_s = ms.height; }
+    }
+    // §27.15d 实测：共享堆上只能放 ROW_MAJOR + ALLOW_CROSS_ADAPTER 的纹理
+    //   （UNKNOWN 布局 4K 下 CreatePlacedResource 直接失败，与对齐无关）。
+    //   本次唯一改动是「格式」：typeless -> 具体格式。偏移/槽大小仍按驱动 Alignment 排布。
+    auto align_up = [](uint64_t x, uint64_t a) { return (a <= 1ull) ? x : ((x + a - 1ull) / a) * a; };
+    uint64_t al_mv = 65536ull, al_dp = 65536ull, al_ui = 65536ull, al_dh = 65536ull;
+    auto alloc_al = [&](DXGI_FORMAT f, uint64_t* out_align,
+                        uint32_t aw = 0u, uint32_t ah = 0u) -> uint64_t {
+        D3D12_RESOURCE_DESC rd{};
+        // ★ 2026-12-12：可按**内容尺寸**分配（raw H 槽是"输出尺寸 ÷ div"，不等于渲染尺寸；
+        //   原来一律按 w×h（渲染尺寸）分配，DLSS 性能档（render < output/2）时会装不下）。
+        rd.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        rd.Width = (aw != 0u) ? aw : w; rd.Height = (ah != 0u) ? ah : h;
+        rd.DepthOrArraySize = 1; rd.MipLevels = 1; rd.Format = f; rd.SampleDesc.Count = 1;
+        rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;   // 共享堆强制要求（与 cross-adapter 成对）
+        rd.Flags = D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER;
+        const D3D12_RESOURCE_ALLOCATION_INFO ai = g_dev->GetResourceAllocationInfo(0, 1, &rd);
+        uint64_t a = (ai.Alignment > 65536ull) ? ai.Alignment : 65536ull;
+        if (a & (a - 1ull)) { a = 65536ull; }        // 只接受 2 的幂；否则退回 64K
+        if (out_align != nullptr) { *out_align = a; }
+        return align_up(ai.SizeInBytes, a);
+    };
+    // ★★ 2026-12-14（raw via buffer）：raw 流的槽用 **buffer** 承载
+    //   （纹理 -> 私有 staging buffer -> DMA -> 共享 buffer；任何尺寸都安全）。
+    const bool raw_mv = mgpu::fg::xm::tx::proto_is_raw(mgpu::fg::xm::kStreamMv);
+    const bool raw_dp = mgpu::fg::xm::tx::proto_is_raw(mgpu::fg::xm::kStreamDepth);
+    auto pitch256 = [](uint32_t wpx) { return (wpx * 4u + 255u) & ~255u; };
+    const uint64_t mv_raw_bytes = static_cast<uint64_t>(pitch256(w_s)) * h_s + 256ull;
+    const uint64_t dp_raw_bytes = mv_raw_bytes;
+    const uint64_t mv_slot = codec_mv
+        ? xm::align64k(mgpu::fg::LosslessCodecGpu::bytes(w_s, h_s))
+        : (raw_mv ? xm::align64k(mv_raw_bytes)
+                  : ((alloc_al(mvf_c, &al_mv, w_s, h_s) > g_layout.streams[xm::kStreamMv].slot_bytes)
+                         ? align_up(alloc_al(mvf_c, &al_mv, w_s, h_s), al_mv)
+                         : align_up(g_layout.streams[xm::kStreamMv].slot_bytes, al_mv)));
+    const uint64_t dp_slot = codec_depth
+        ? xm::align64k(mgpu::fg::LosslessCodecGpu::bytes(w_s, h_s))
+        : (raw_dp ? xm::align64k(dp_raw_bytes)
+                  : ((alloc_al(df_c, &al_dp, w_s, h_s) > g_layout.streams[xm::kStreamDepth].slot_bytes)
+                         ? align_up(alloc_al(df_c, &al_dp, w_s, h_s), al_dp)
+                         : align_up(g_layout.streams[xm::kStreamDepth].slot_bytes, al_dp)));
+    const bool ui_on = g_layout.streams[xm::kStreamUi].slots != 0u;
+    const uint32_t ui_slots = ui_on ? g_layout.streams[xm::kStreamUi].slots : 0u;
+    // ★ 2026-12-12：H 模式的真实内容几何（槽分配 + 发布都必须用它）
+    //   = 输出尺寸 ÷ H_DIV（下限 64），与 g_h_w/g_h_h 完全同源。
+    const uint32_t h_content_w = (!g_h_mode || g_h_div < 2u) ? g_patch_w
+                                : static_cast<uint32_t>(std::max<uint32_t>(64u, g_patch_w / g_h_div));
+    const uint32_t h_content_h = (!g_h_mode || g_h_div < 2u) ? g_patch_h
+                                : static_cast<uint32_t>(std::max<uint32_t>(64u, g_patch_h / g_h_div));
+    // §27.9 / 13 §13.8：patch 流固定走无损码流；几何 = patch（输出）尺寸。
+    // H 模式：H 流走 raw R10 纹理槽（省掉生产者编码 + 消费者解码两个 pass）
+    const bool codec_ui = ui_on && g_codec_on && !g_h_mode;
+    const uint64_t ui_slot = !ui_on ? 0ull
+        : (codec_ui ? xm::align64k(mgpu::fg::LosslessCodecGpu::bytes(g_patch_w, g_patch_h))
+                    // raw：按**内容几何**算，不能再按渲染尺寸（DLSS 性能档会溢出）
+                    : align_up(alloc_al(DXGI_FORMAT_R10G10B10A2_UNORM, &al_ui,
+                                        h_content_w, h_content_h), al_ui));
+    const uint64_t dh_slot = 0;   // HUDLESS 不传（支撑域 patch 取代）
+
+    const uint64_t mv_off = align_up(xm::align64k(xm::kDataStart), al_mv);
+    const uint64_t dp_off = align_up(mv_off + slots * mv_slot, al_dp);
+    const uint64_t ui_off = align_up(dp_off + slots * dp_slot, al_ui);
+    const uint64_t total   = ui_on ? (ui_off + ui_slots * ui_slot) : ui_off;
+    {
+        char ab[160];
+        std::snprintf(ab, sizeof(ab), "slots: align mv=%llu dp=%llu ui=%llu slot mv=%llu dp=%llu",
+                      static_cast<unsigned long long>(al_mv), static_cast<unsigned long long>(al_dp),
+                      static_cast<unsigned long long>(al_ui),
+                      static_cast<unsigned long long>(mv_slot), static_cast<unsigned long long>(dp_slot));
+        dbg(ab);
+    }
+    char data_name[80]{};
+    ++g_gen;
+    std::snprintf(data_name, sizeof(data_name), "Local\\mgpu_xessmfg_v1_p%lu_g%u",
+                  static_cast<unsigned long>(GetCurrentProcessId()), g_gen);
+    g_map = CreateFileMappingA(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0,
+                               static_cast<DWORD>(total), data_name);
+    if (g_map == nullptr) { dbg("slots: map fail"); return false; }
+    g_c = static_cast<xm::XmControl*>(MapViewOfFile(g_map, FILE_MAP_ALL_ACCESS, 0, 0, static_cast<SIZE_T>(total)));
+    if (g_c == nullptr) { dbg("slots: view fail"); return false; }
+    g_c->magic = xm::kMagic; g_c->version = xm::kVersion; g_c->flavor = xm::kFlavor;
+    g_c->slots = slots; g_c->stream_count = xm::kMaxStreams;
+    g_c->mapping_size = total; g_c->producer_pid = GetCurrentProcessId();
+    // ---- 形态声明（13 §13.8）：能力 + 是否降级，先写；magic 最后写 ----
+    g_c->codec_required = 1u;
+    g_c->degraded = canonical ? 0u : 1u;
+    {
+        char lb[160];
+        std::snprintf(lb, sizeof(lb), "layout: ctl=%zu frame=%zu puboff=%zu",
+                      sizeof(xm::XmControl), sizeof(xm::XmFrameShared),
+                      static_cast<size_t>(offsetof(xm::XmControl, frames_published)));
+        dbg(lb);
+    }
+    g_c->generation = 1u;
+    g_c->streams[xm::kStreamMv].offset = mv_off;
+    g_c->streams[xm::kStreamMv].slot_size = mv_slot;
+    g_c->streams[xm::kStreamMv].slot_w = w_s; g_c->streams[xm::kStreamMv].slot_h = h_s;
+    g_c->streams[xm::kStreamMv].slots = slots;
+    g_c->streams[xm::kStreamMv].width = w_s; g_c->streams[xm::kStreamMv].height = h_s;
+    // 格式一律发布**具体格式**（consumer 用它建本地纹理 / 选 typed 解码变体；
+    // typeless 会让 supports_typed() 落空 → canonical 下就没有 MV 可用）。
+    g_c->streams[xm::kStreamMv].format = static_cast<uint32_t>(mvf_c);
+    g_c->streams[xm::kStreamDepth].offset = dp_off;
+    g_c->streams[xm::kStreamDepth].slot_size = dp_slot;
+    g_c->streams[xm::kStreamDepth].slot_w = w_s; g_c->streams[xm::kStreamDepth].slot_h = h_s;
+    g_c->streams[xm::kStreamDepth].slots = slots;
+    g_c->streams[xm::kStreamDepth].width = w_s; g_c->streams[xm::kStreamDepth].height = h_s;
+    g_c->streams[xm::kStreamDepth].format = static_cast<uint32_t>(df_c);
+    g_c->streams[xm::kStreamMv].codec = codec_mv ? 1u : (raw_mv ? 2u : 0u);
+    g_c->streams[xm::kStreamDepth].codec = codec_depth ? 1u : (raw_dp ? 2u : 0u);
+    // ★★ 2026-12-14（传输协议）：把**实际 lane** 发布出去，消费者据此选解码器。
+    g_c->streams[xm::kStreamMv].lane = codec_mv
+        ? (mgpu::fg::xm::tx::impl_is_fr(mgpu::fg::xm::kStreamMv)
+               ? mgpu::fg::xm::kLaneFrCodec : mgpu::fg::xm::kLaneLegacyCodec)
+        : (raw_mv ? mgpu::fg::xm::kLaneRawBuffer : mgpu::fg::xm::kLaneRawTexture);
+    g_c->streams[xm::kStreamDepth].lane = codec_depth
+        ? (mgpu::fg::xm::tx::impl_is_fr(mgpu::fg::xm::kStreamDepth)
+               ? mgpu::fg::xm::kLaneFrCodec : mgpu::fg::xm::kLaneLegacyCodec)
+        : (raw_dp ? mgpu::fg::xm::kLaneRawBuffer : mgpu::fg::xm::kLaneRawTexture);
+    // patch 流（stream UI）：几何 = patch/输出尺寸；语义 = HUDless patch（不是游戏 UI）。
+    // ★ 2026-12-12 修顺序 bug：`slot_w/slot_h` 原来在 `g_h_w/g_h_h` 计算**之前**发布 ⇒
+    //   首次建布局时它们是 0（H 模式下之后再没写过）⇒ 消费端 `open_slots()` 用
+    //   `place(..., slot_w=0, slot_h=0)` 放置 UI/H 纹理，`place()` 把 0 理解成
+    //   "渲染尺寸" ⇒ 消费端按 render 尺寸读一张按 H 尺寸写入的纹理（H' 取错区域）。
+    //   现在几何只算一次（h_content_w/h，槽分配与发布同源）。
+    g_h_w = h_content_w;
+    g_h_h = h_content_h;
+    // ★ 45 §2（P2）：把 H 几何告诉 shim（同 DLL）——快照据此"直出 H 尺寸"。
+    //   H 车道关时发布 0/0（= 快照保持全尺寸 1:1，legacy patch 需要 H 与 P 同尺寸）。
+    // ★ 2026-12-13：`mgpu_sl_set_h_geometry` 定义在 shim（sl_proxy_win.cpp）里；
+    //   若该 TU 没有被链进 producer 目标，链接会失败。这里用**运行期可选**的弱挂钩：
+    //   符号存在才调用（不存在则整个 fused-H 提示失效，但 MGPU_H_FUSED 默认就是关的）。
+    if (mgpu::fg::h_geom_set != nullptr) {
+        mgpu::fg::h_geom_set(g_h_mode ? g_h_w : 0u, g_h_mode ? g_h_h : 0u);
+    }
+    g_c->streams[xm::kStreamUi].offset = ui_on ? ui_off : 0ull;
+    g_c->streams[xm::kStreamUi].slot_size = ui_slot;
+    g_c->streams[xm::kStreamUi].slot_w = g_h_mode ? g_h_w : g_patch_w;
+    g_c->streams[xm::kStreamUi].slot_h = g_h_mode ? g_h_h : g_patch_h;
+    g_c->streams[xm::kStreamUi].slots = ui_slots;
+    // H 模式：stream UI 传的是**降采样 H**（消费端自己算 support）
+    g_c->streams[xm::kStreamUi].width = g_h_mode ? g_h_w : g_patch_w;
+    g_c->streams[xm::kStreamUi].height = g_h_mode ? g_h_h : g_patch_h;
+    g_c->streams[xm::kStreamUi].format = (uint32_t)DXGI_FORMAT_R10G10B10A2_UNORM;
+    g_c->streams[xm::kStreamUi].codec = codec_ui ? 1u : 0u;
+    g_c->streams[xm::kStreamUi].lane = codec_ui
+        ? (mgpu::fg::xm::tx::impl_is_fr(mgpu::fg::xm::kStreamUi)
+               ? mgpu::fg::xm::kLaneFrCodec : mgpu::fg::xm::kLaneLegacyCodec)
+        : mgpu::fg::xm::kLaneRawTexture;
+    g_c->streams[xm::kStreamHudless].offset = 0;
+
+    g_c->streams[xm::kStreamHudless].slot_size = dh_slot;
+    g_c->streams[xm::kStreamHudless].slot_w = w; g_c->streams[xm::kStreamHudless].slot_h = h;
+    g_c->streams[xm::kStreamHudless].slots = 0; g_c->streams[xm::kStreamHudless].width = w;
+    g_c->streams[xm::kStreamHudless].height = h; g_c->streams[xm::kStreamHudless].format = (uint32_t)DXGI_FORMAT_R10G10B10A2_UNORM;
+    // ---- canonical 硬门槛（13 §13.8）----
+    //   码流 PSO 起不来 / patch 流没地方放 → **直接声明不支持**。
+    //   anchor 也要发布：消费端只有打开数据映射才能读到 reason，否则它只会看到"没帧"。
+    if (canonical) {
+        static mgpu::fg::LosslessCodecGpu probe;
+        if (!probe.init(g_dev)) {
+            declare_unsupported(xm::kXmUnsupportedCodecInit);
+            publish_anchor(data_name, w, h, slots);
+            return false;
+        }
+        // ★★ 2026-12-12：**UI/HUDless 流改为可选**。XeFG 用 `uiMode=NONE` 时不需要它，
+        //   双卡链路还能省掉 synth+encode+transport+decode+unblend 一整条流。
+        //   原来这里无条件要求 patch 槽，`MGPU_UI_PATCH=0` 会让**整个传输**判不支持
+        //   （真机症状：slots_state=-1 ⇒ frames[] 元数据全 0 ⇒ 消费者配不上 ⇒ Execute 恒 -4）。
+        if (g_ui_patch && (!ui_on || ui_slots == 0u)) {
+            declare_unsupported(xm::kXmUnsupportedNoPatch);
+            publish_anchor(data_name, w, h, slots);
+            return false;
+        }
+    }
+    Microsoft::WRL::ComPtr<ID3D12Device3> d3;
+    if (FAILED(g_dev->QueryInterface(IID_PPV_ARGS(&d3))) || !d3) { dbg("slots: no dev3"); return false; }
+    if (FAILED(d3->OpenExistingHeapFromFileMapping(g_map, IID_PPV_ARGS(&g_heap)))) { dbg("slots: open heap fail"); return false; }
+    Microsoft::WRL::ComPtr<ID3D12Device1> d1;
+    if (FAILED(g_dev->QueryInterface(IID_PPV_ARGS(&d1))) || !d1) { dbg("slots: no dev1"); return false; }
+    for (uint32_t i = 0; i < slots; ++i) {
+        auto place = [&](uint64_t off, DXGI_FORMAT f, ComPtr<ID3D12Resource>& r, const char* kind) -> bool {
+            D3D12_RESOURCE_DESC rd{};
+            rd.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D; rd.Width = w_s; rd.Height = h_s;
+            rd.DepthOrArraySize = 1; rd.MipLevels = 1; rd.Format = f; rd.SampleDesc.Count = 1;
+            // §27.15d 共享堆强制 ROW_MAJOR + ALLOW_CROSS_ADAPTER（二者必须成对）；
+            //   本次只改「格式」：typeless -> 具体格式。
+            rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;   // 共享堆强制要求（与 cross-adapter 成对）
+            rd.Flags = D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER;
+            if (FAILED(g_dev->CreatePlacedResource(g_heap.Get(), off, &rd, D3D12_RESOURCE_STATE_COMMON,
+                                                   nullptr, IID_PPV_ARGS(&r)))) {
+                dbg(kind); return false;
+            }
+            return true;
+        };
+        if (codec_mv || raw_mv) {
+            D3D12_RESOURCE_DESC bd{};
+            bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+            bd.Width = mv_slot; bd.Height = 1; bd.DepthOrArraySize = 1; bd.MipLevels = 1;
+            bd.Format = DXGI_FORMAT_UNKNOWN; bd.SampleDesc.Count = 1;
+            bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+            bd.Flags = D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+            if (FAILED(g_dev->CreatePlacedResource(g_heap.Get(),
+                    g_c->streams[xm::kStreamMv].offset + static_cast<uint64_t>(i) * mv_slot,
+                    &bd, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&g_slot[i].mv)))) {
+                dbg("slots: place mv buf fail");
+                if (canonical) {
+                    declare_unsupported(xm::kXmUnsupportedCodecSlot);
+                    publish_anchor(data_name, w, h, slots);
+                }
+                return false;
+            }
+        } else if (!place(g_c->streams[xm::kStreamMv].offset + static_cast<uint64_t>(i) * mv_slot, mvf_c, g_slot[i].mv, "slots: place mv fail")) return false;
+        if (codec_depth || raw_dp) {
+            D3D12_RESOURCE_DESC bd{};
+            bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+            bd.Width = dp_slot; bd.Height = 1; bd.DepthOrArraySize = 1; bd.MipLevels = 1;
+            bd.Format = DXGI_FORMAT_UNKNOWN; bd.SampleDesc.Count = 1;
+            bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+            bd.Flags = D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+            if (FAILED(g_dev->CreatePlacedResource(g_heap.Get(),
+                    g_c->streams[xm::kStreamDepth].offset + static_cast<uint64_t>(i) * dp_slot,
+                    &bd, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&g_slot[i].dp)))) {
+                dbg("slots: place dp buf fail");
+                if (canonical) {
+                    declare_unsupported(xm::kXmUnsupportedCodecSlot);
+                    publish_anchor(data_name, w, h, slots);
+                }
+                return false;
+            }
+        } else if (!place(g_c->streams[xm::kStreamDepth].offset + static_cast<uint64_t>(i) * dp_slot, df_c, g_slot[i].dp, "slots: place dp fail")) return false;
+        if (FAILED(g_dev->CreateFence(0, D3D12_FENCE_FLAG_SHARED | D3D12_FENCE_FLAG_SHARED_CROSS_ADAPTER, IID_PPV_ARGS(&g_slot[i].fence)))) { dbg("slots: fence create fail"); return false; }
+        if (FAILED(d1->CreateSharedHandle(g_slot[i].fence.Get(), nullptr, GENERIC_ALL, nullptr, &g_slot[i].fe_h))) { dbg("slots: fence handle fail"); return false; }
+        {
+            D3D12_RESOURCE_DESC rd{};
+            rd.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+            rd.Width = g_h_mode ? g_h_w : g_patch_w;
+            rd.Height = g_h_mode ? g_h_h : g_patch_h;   // H/patch 几何
+            rd.DepthOrArraySize = 1; rd.MipLevels = 1; rd.SampleDesc.Count = 1;
+            rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;   // 共享堆强制要求（与 cross-adapter 成对）
+            rd.Flags = D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER;
+            rd.Format = DXGI_FORMAT_R10G10B10A2_UNORM;
+            if (i >= ui_slots) { /* 超出 patch 环容量：跳过 */ }
+            else if (codec_ui && FAILED([&]() {
+                D3D12_RESOURCE_DESC bd{};
+                bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+                bd.Width = ui_slot; bd.Height = 1; bd.DepthOrArraySize = 1; bd.MipLevels = 1;
+                bd.Format = DXGI_FORMAT_UNKNOWN; bd.SampleDesc.Count = 1;
+                bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+                bd.Flags = D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+                return g_dev->CreatePlacedResource(g_heap.Get(),
+                    g_c->streams[xm::kStreamUi].offset + static_cast<uint64_t>(i) * ui_slot,
+                    &bd, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&g_slot[i].ui));
+            }())) {
+                dbg("slots: place patch buf fail");
+                // patch 是定版形态的一部分：canonical 下放不出来就是**不支持**，
+                // 不允许"悄悄把 ui_slots 清 0 继续跑"（那样消费者会拿到没有 patch 的会话）。
+                if (canonical) {
+                    declare_unsupported(xm::kXmUnsupportedPatchSlot);
+                    publish_anchor(data_name, w, h, slots);
+                    return false;
+                }
+                g_c->streams[xm::kStreamUi].slot_size = 0;
+                g_c->streams[xm::kStreamUi].slots = 0;
+            }
+            else if (!codec_ui && FAILED(g_dev->CreatePlacedResource(g_heap.Get(),
+                    g_c->streams[xm::kStreamUi].offset + static_cast<uint64_t>(i) * ui_slot,
+                    &rd, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&g_slot[i].ui)))) {
+                dbg("slots: place patch texture fail");
+                if (canonical) {
+                    declare_unsupported(xm::kXmUnsupportedPatchSlot);
+                    publish_anchor(data_name, w, h, slots);
+                    return false;
+                }
+                g_c->streams[xm::kStreamUi].slot_size = 0;
+                g_c->streams[xm::kStreamUi].slots = 0;
+            }
+            rd.Format = DXGI_FORMAT_R10G10B10A2_UNORM;
+            // HUDless 流默认不发布（dh_slot == 0）：**不能**在 offset 0 放置资源，
+            // 否则会盖住 XmControl 控制块（12.2.1 的 kDataStart 事故）。
+            if (dh_slot != 0ull && g_c->streams[xm::kStreamHudless].slots != 0u &&
+                i < g_c->streams[xm::kStreamHudless].slots) {
+                if (FAILED(g_dev->CreatePlacedResource(g_heap.Get(),
+                        g_c->streams[xm::kStreamHudless].offset + static_cast<uint64_t>(i) * dh_slot,
+                        &rd, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&g_slot[i].dh)))) {
+                    dbg("slots: place hudless fail"); return false;
+                }
+            }
+        }
+        g_slot[i].w = w_s; g_slot[i].h = h_s; g_slot[i].mvf = mvf; g_slot[i].df = df;
+        g_c->fence_forward[i] = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(g_slot[i].fe_h));
+    }
+    g_slw = w; g_slh = h; g_hmvf = mvf; g_hdf = df;
+    // 几何变了才需要重开（patch 尺寸也算身份的一部分）
+    publish_anchor(data_name, w, h, slots);
+    // 槽就绪后把 canonical 声明落定（magic 是消费端"可用"的门）
+    g_c->codec_required = 1u;
+    g_c->unsupported = 0u;
+    g_c->unsupported_reason = 0u;
+    g_c->degraded = canonical ? 0u : 1u;
+    {
+        char b[224];
+        std::snprintf(b, sizeof(b),
+                      "slots: ok canonical=%d codec=%d slots=%u content=%ux%u patch=%ux%u(%u slots)"
+                      " degraded=%u",
+                      canonical ? 1 : 0, g_codec_on ? 1 : 0, slots, w_s, h_s,
+                      g_patch_w, g_patch_h, ui_slots, g_c->degraded);
+        dbg(b);
+    }
+    return true;
+}
+
+// 验证版结论：OpenExistingHeapFromFileMapping + 放置必须在工作线程做。在标题的
+// Evaluate/渲染线程里做会长时间阻塞并导致崩溃（PBZ 实测）。
+
+struct SlotInitArgs { ID3D12Device* dev; uint32_t w; uint32_t h; DXGI_FORMAT mvf; DXGI_FORMAT df;
+                      uint32_t pw; uint32_t ph; };
+
+DWORD WINAPI slot_init_thread(void* p) {
+    SlotInitArgs* a = static_cast<SlotInitArgs*>(p);
+    if (a == nullptr) { return 1; }
+    g_dev = a->dev;
+    stage::bind_device(g_dev);
+    const bool ok = ensure_slots_impl(a->w, a->h, a->mvf, a->df, a->pw, a->ph);
+    InterlockedExchange(&g_slots_state, ok ? 2 : -1);
+    InterlockedExchange(&g_init_pending, 0);
+    if (a->dev != nullptr) { a->dev->Release(); }
+    delete a;
+    return 0;
+}
+
+void start_slot_init(uint32_t w, uint32_t h, DXGI_FORMAT mvf, DXGI_FORMAT df,
+                     uint32_t pw, uint32_t ph) {
+    auto* a = new SlotInitArgs{ g_dev, w, h, mvf, df, pw, ph };
+    g_dev->AddRef();
+    HANDLE th = CreateThread(nullptr, 0, &slot_init_thread, a, 0, nullptr);
+    if (th != nullptr) { CloseHandle(th); }
+    else { InterlockedExchange(&g_slots_state, -1); if (a->dev) { a->dev->Release(); } delete a; }
+}
+
+
+D3D12_RESOURCE_STATES to_state(uint32_t s) {
+    return (s == 0xFFFFFFFFu) ? D3D12_RESOURCE_STATE_COMMON : static_cast<D3D12_RESOURCE_STATES>(s);
+}
+
+}  // namespace xm_layout
+#endif  // _WIN32

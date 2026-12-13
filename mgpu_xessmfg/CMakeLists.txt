@@ -308,6 +308,8 @@ if (WIN32)
     add_library(mgpu_producer SHARED
         src/transport/xm_producer_win.cpp
         src/transport/xm_marker_win.cpp
+        src/transport/xm_producer_state_win.cpp
+        src/transport/xm_tx_layout_win.cpp
         src/transport/xm_tx_diag_win.cpp
         src/transport/xm_tx_stage_win.cpp
         src/transport/xm_tx_apply_win.cpp

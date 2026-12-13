@@ -238,3 +238,53 @@ stage::ensure_raw(stream,bytes);  stage::release_all();
 |---|---|---|---|---|
 | 默认 codec | 4096/4096 | 102.5 | 0 | 1 |
 | raw（buffer） | 4096/4096 | 101.4 | 0 | 1 |
+
+## 11. 2026-12-14 第六步：state 模块 + layout/资源模块
+
+### 11.1 共享状态模块（`xm_producer_state.h` / `xm_producer_state_win.cpp`）
+
+生产者原来把 ~140 个全局定义在**匿名命名空间**里，跨 TU 无法共享（内部链接）。
+现在：
+
+```
+namespace xm_p {            // 声明在头文件（extern），定义只在一处
+extern ID3D12Device* g_dev;  extern Slot g_slot[N];
+extern ComPtr<ID3D12CommandQueue> g_copyq, g_dma_q;
+... 设备/槽/队列环/会话/限帧/credit/指标/传输开关/元数据/staging 状态 ...
+}
+```
+
+- 类型 `Slot` / `Pending` / `ProdMetrics` / `TransportMode` 与常量 `N` / `kCopyRing`
+  一起进头文件；主文件和所有模块 `using namespace xm_p;` 后**调用点零改动**。
+- 头文件提供 `namespace xm = mgpu::fg::xm;` 别名（`xm::` 在模块里直接可用）。
+
+### 11.2 布局/资源模块（`xm_tx_layout.h` / `xm_tx_layout_win.cpp`，~790 行）
+
+| 内容 | 说明 |
+|---|---|
+| `ensure_queues()` | DIRECT 环 + COPY(DMA) 环（per-slot 分配器/list/fence） |
+| `ensure_slots_impl()` | 共享堆/数据映射/槽资源/命名句柄/文件映射（工作线程里跑） |
+| `publish_anchor()` / `declare_unsupported()` | anchor 与"不支持"声明 |
+| `start_slot_init()` / `slot_init_thread()` | 槽初始化线程（`g_slots_state` 记账） |
+| `synth_patch()` / `ensure_synth()` | UI 支撑域合成（P/H -> patch） |
+| `copy_formats_ok()` / `to_state()` | 格式族比较 / state 转换 |
+
+导出接口只 5 个（`ensure_queues` / `declare_unsupported` / `copy_formats_ok` /
+`synth_patch` / `start_slot_init` / `to_state`），其余模块内部使用。
+
+### 11.3 踩到的坑（重要）
+
+搬迁时 layout 里**同时**残留了 `g_slots_state / g_meta / g_mvs / g_dps` 的定义
+（`xm_layout::` 命名空间），把 state 模块的同名 extern **遮蔽**成两个不同变量：
+主文件读到 `slots_state=1` 永远不变 → 不发布 → 消费者 MV 全 0。
+教训：**拆分后必须扫描模块内是否还有 `g_*` 定义**（`awk` 扫 indent-0 定义行），
+并且同名变量只能有一个定义处。
+
+### 11.4 回归（拆分后）
+
+| 配置 | 本地 MV/DP | 输出(k=2) | DEVICE REMOVED | teardown |
+|---|---|---|---|---|
+| 默认 codec | 4096/4096 | 101.8 | 0 | 1 |
+| raw（buffer） | 4096/4096 | 100.4 | 0 | 1 |
+
+主文件：3897 -> **2925 行**（编排：会话/record/present/API）。
