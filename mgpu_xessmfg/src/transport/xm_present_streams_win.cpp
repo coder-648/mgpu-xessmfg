@@ -21,7 +21,6 @@
 #include "mgpu/transport/xm_session.h"
 #include "mgpu/transport/xm_layout.h"
 #include "mgpu/transport/xm_marker.h"
-#include "mgpu/fg/h_geom_hook.h"   // 可选挂钩（每模块一份 inline 变量）
 #include "mgpu/runtime/producer_runtime.h"   // ProducerPacer（读 DfSync.pace）
 #include "mgpu/runtime/pace_view.h"
 #include "mgpu/runtime/frame_times.h"
@@ -559,67 +558,10 @@ bool submit_streams(void* queue_raw, SubmitCtx& ctx) {
         }
         // 55 §4：t2 = DP 段结束
         s_gtp.stamp(list);
-        // ---- H 车道（默认）：HUDless 降采样+PQ -> 码流 -> 槽，**present 之后**跑 ----
-        //   渲染卡帧内 0 个 pass（H 也是本帧产物，但和 depth 一样有 ~1ms 的读窗口）。
-        if (g_h_mode && g_patch_pending == false &&
-            g_c->streams[xm::kStreamUi].slots != 0u &&
-            g_pending.dh != nullptr && g_h_w >= 64u && g_h_h >= 64u) {
-            const uint32_t uslot = slot % g_c->streams[xm::kStreamUi].slots;
-            const bool h_codec = (g_c->streams[xm::kStreamUi].codec != 0u);
-            // ★ 45 §2（P2）：H 已经是**目标几何 + R10 PQ**（快照直出 / MGPU_H_FUSED=1）⇒
-            //   跳过 record_h_down，直接把 dh 拷进槽（省一次 4K 读 + 一个 dispatch）。
-            //   H 模式下 UI 流恒为 raw 纹理槽（codec_ui 只在 !g_h_mode 时为真），所以只需拷贝。
-            const D3D12_RESOURCE_DESC hd = g_pending.dh->GetDesc();
-            const bool h_pre = (!h_codec && static_cast<uint32_t>(hd.Width) == g_h_w &&
-                                static_cast<uint32_t>(hd.Height) == g_h_h &&
-                                hd.Format == DXGI_FORMAT_R10G10B10A2_UNORM);
-            bool h_ok = false;
-            if (h_pre) {
-                h_ok = copy_src_to_slot(list, g_pending.dh, g_pending.dhs,
-                                        g_slot[uslot].ui.Get(), uslot, g_h_w, g_h_h);
-                if (h_ok) { ++g_m.path_h_fused_copy; }
-                static bool told_pre = false;
-                if (h_ok && !told_pre) {
-                    told_pre = true;
-                    char b[192];
-                    std::snprintf(b, sizeof(b),
-                                  "h: HUDless already at %ux%u (snapshot fused) -> direct slot copy"
-                                  " (no down pass)", g_h_w, g_h_h);
-                    dbg(b);
-                }
-            } else if (ensure_h_objects(g_h_w, g_h_h)) {
-                if (h_codec) { ++g_m.path_h_codec; }
-                const bool ui_frd = h_codec && mgpu::fg::xm::tx::impl_is_fr_direct(xm::kStreamUi);
-                h_ok = record_h_down(list, g_pending.dh, g_pending.dhs, g_h_w, g_h_h) &&
-                       (h_codec
-                            ? (ui_frd
-                                   ? mgpu::fg::fr_encode_ui_direct(list, g_dev, g_ui_local.Get(),
-                                                                   D3D12_RESOURCE_STATE_COMMON,
-                                                                   g_slot[uslot].ui.Get(), g_h_w, g_h_h)
-                                   : encode_patch_into_slot(list, g_slot[uslot].ui.Get(), uslot,
-                                                            g_h_w, g_h_h, true))
-                            : copy_h_to_slot(list, g_slot[uslot].ui.Get(), uslot,
-                                             g_h_w, g_h_h));
-                if (h_ok) { ++g_m.path_h_down; }
-            }
-            if (h_ok) {
-                g_patch_pending = true;
-                static bool told_h = false;
-                if (!told_h) {
-                    told_h = true;
-                    char b[160];
-                    std::snprintf(b, sizeof(b),
-                                  "h: HUDless lane %ux%u -> sparse codec (div=%u, off-frame)",
-                                  g_h_w, g_h_h, g_h_div);
-                    dbg(b);
-                }
-            }
-        }
-
         // ---- UI patch（13 §13.8）：P=backbuffer、H=hudless，几何 = 输出尺寸 ----
         //   结果（稀疏 R10 patch）编码进 stream UI 的码流槽；消费者用它重建 HUDless。
         //   只有真的 dispatch + encode 成功才置 g_patch_pending（= kFrameHasUi）。
-        if (!g_h_mode && !g_patch_on_title && g_bisect != 1 && g_ui_patch &&
+        if (!g_patch_on_title && g_bisect != 1 && g_ui_patch &&
             g_pending.bb != nullptr && g_pending.dh != nullptr &&
             g_c->streams[xm::kStreamUi].slots != 0u &&
             g_c->streams[xm::kStreamUi].codec != 0u &&
@@ -631,8 +573,9 @@ bool submit_streams(void* queue_raw, SubmitCtx& ctx) {
             bool patch_ok = false;
             if (synth_ok) {
                 const uint32_t uslot = slot % g_c->streams[xm::kStreamUi].slots;
-                // ★ B：UI patch sparse —— fr_direct（R10 + UI_ALPHA_SPARSE）直写共享槽
-                patch_ok = mgpu::fg::xm::tx::impl_is_fr_direct(xm::kStreamUi)
+                // ★ B：UI 支撑域 sparse —— fr（R10 + UI_ALPHA_SPARSE）直写共享槽
+                patch_ok = (mgpu::fg::xm::tx::impl_is_fr(xm::kStreamUi) ||
+                            mgpu::fg::xm::tx::impl_is_fr_direct(xm::kStreamUi))
                     ? mgpu::fg::fr_encode_ui_direct(list, g_dev, g_ui_local.Get(),
                                                     D3D12_RESOURCE_STATE_COMMON,
                                                     g_slot[uslot].ui.Get(),
@@ -645,6 +588,7 @@ bool submit_streams(void* queue_raw, SubmitCtx& ctx) {
             static bool told_synth = false;
             if (patch_ok) {
                 g_patch_pending = true;
+                mgpu::fg::fr_tilelen_tick_ui(list, g_dev);
                 if (!told_synth) { told_synth = true; dbg("synth: UI patch encoded (stream UI, output-size)"); }
             } else if (!told_synth) {
                 told_synth = true;

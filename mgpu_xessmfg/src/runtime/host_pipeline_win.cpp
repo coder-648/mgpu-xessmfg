@@ -582,74 +582,7 @@ StageResult stage_prepare(LoopState& lc) {
         if (h.tag_hudless && h.mv_on && wg_k > 1 && !wg_fg1x && !h.mv_starve1x && h.hud.out != nullptr &&
             h.ring.ui_valid(h.mv_slot) && h.colour.sink != nullptr) {
             ID3D12Resource* patch = h.ring.ui(h.mv_slot);
-            // ---- H 车道（13 §13.8 / 2026-12-11）：流里是**降采样 H**，不是 patch ----
-            //   消费端自己算 support（差分），一个 pass 合成几乎无损 HUDless。
-            const uint32_t huw = h.ring.stream_width(mgpu::fg::xm::kStreamUi);
-            const uint32_t huh = h.ring.stream_height(mgpu::fg::xm::kStreamUi);
-            const bool h_lane = (huw >= 64u && huh >= 64u && (huw != h.W || huh != h.H));
-            const bool h_codec = h.ring.stream_codec(mgpu::fg::xm::kStreamUi);
-            if (h_lane && patch != nullptr) {
-                static float s_thr = -1.0f;
-                if (s_thr < 0.0f) {
-                    s_thr = 0.02f;
-                    if (const char* e = std::getenv("MGPU_H_THRESH")) { s_thr = static_cast<float>(std::atof(e)); }
-                }
-                if (h_codec && (!h.ui_local || h.ui_local->GetDesc().Width != huw ||
-                    h.ui_local->GetDesc().Height != huh)) {
-                    h.ui_local.Reset();
-                    D3D12_RESOURCE_DESC ud{};
-                    ud.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-                    ud.Width = huw; ud.Height = huh;
-                    ud.DepthOrArraySize = 1; ud.MipLevels = 1;
-                    ud.Format = DXGI_FORMAT_R10G10B10A2_UNORM;
-                    ud.SampleDesc.Count = 1;
-                    ud.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
-                    ud.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
-                    D3D12_HEAP_PROPERTIES hp{}; hp.Type = D3D12_HEAP_TYPE_DEFAULT;
-                    hp.CreationNodeMask = 1; hp.VisibleNodeMask = 1;
-                    (void)h.dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &ud,
-                            D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&h.ui_local));
-                }
-                ID3D12Resource* hsrc = nullptr;
-                if (!h_codec) {
-                    hsrc = patch;                       // raw 纹理槽：直接当 H 用
-                } else if (h.ui_local != nullptr &&
-                           decode_codec_slot(h, h.prep_list[pi].Get(), patch,
-                                             h.ui_local.Get(), huw, huh)) {
-                    hsrc = h.ui_local.Get();
-                }
-                // ★ C2（2026-12-13）：LUT 降频重建 —— LUT 是慢变量（0.92 平滑），
-                //   默认每 2 帧重建一次，其余帧复用（compose 每帧照跑）。
-                //   `MGPU_LUT_EVERY=1` 回到每帧重建（原行为），1..8 可调。
-                static uint32_t s_lut_every = 0u;
-                static uint32_t s_lut_tick = 0u;
-                if (s_lut_every == 0u) {
-                    s_lut_every = 2u;
-                    if (const char* e = std::getenv("MGPU_LUT_EVERY")) {
-                        const int v = std::atoi(e);
-                        if (v >= 1 && v <= 8) { s_lut_every = static_cast<uint32_t>(v); }
-                    }
-                }
-                const bool lut_refresh = ((s_lut_tick++ % s_lut_every) == 0u);
-                const bool lut_ok = (!lut_refresh) ||
-                    h.lut.update_h(h.dev.Get(), h.prep_list[pi].Get(), h.colour.sink.Get(),
-                                   hsrc, h.W, h.H, s_thr);
-                if (hsrc != nullptr && lut_ok &&
-                    h.lut.compose(h.dev.Get(), h.prep_list[pi].Get(), h.colour.sink.Get(),
-                                  hsrc, h.hud.out.Get(), h.W, h.H, s_thr)) {
-                    hud_ok = true;      // H' 已写进 hud.out
-                    patch = nullptr;    // 不再走 hud.record
-                    static bool told_h = false;
-                    if (!told_h) {
-                        told_h = true;
-                        std::printf("[host] H lane: %ux%u -> compose %ux%u (thr=%.3f)\n",
-                                                   huw, huh, h.W, h.H, static_cast<double>(s_thr));
-                        std::fflush(stdout);
-                    }
-                } else {
-                    patch = nullptr;
-                }
-            } else if (patch != nullptr && h.ring.stream_codec(mgpu::fg::xm::kStreamUi)) {
+            if (patch != nullptr && h.ring.stream_codec(mgpu::fg::xm::kStreamUi)) {
                 if (!h.ui_local) {
                     D3D12_RESOURCE_DESC ud{};
                     ud.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;

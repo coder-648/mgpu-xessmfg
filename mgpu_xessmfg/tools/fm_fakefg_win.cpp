@@ -302,7 +302,7 @@ int main(int argc, char** argv) {
     std::printf("[harness] 可见窗口 %ux%u + swapchain(R10G10B10A2, 4 bufs)\n", a.w, a.h);
 
     // ---- ★ B：可选 HUDLESS 流（MGPU_HARNESS_HUDLESS=1）-------------------------
-    //   patch 模式（MGPU_H_MODE=0）需要 HUDless 与 backbuffer 做差得到 UI 支撑掩码。
+    //   UI 支撑域传输需要 HUDless 与 backbuffer 做差得到 UI 支撑掩码。
     //   这里造一个简单的支撑场景：hudless = 纯色（与 bb 底色相同），
     //   bb 额外贴一块 1200×800 的实心 UI 区域 → patch 支撑约 12% 面积、其余 sparse 跳过。
     const bool want_hud = [] {

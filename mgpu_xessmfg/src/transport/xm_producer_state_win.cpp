@@ -118,11 +118,6 @@ bool     g_unsupported_logged = false;
 //   0 = canonical 全量；1 = 只编码 MV/depth（不碰 backbuffer/hudless、不出 patch）；
 //   2 = 只做 patch（不编码 MV/depth）。
 int      g_bisect = 0;                    // MGPU_CANONICAL_BISECT
-// H 车道（13 §13.8 / 2026-12-11）：HUDless 降采样后**和 depth 同一条车道**传输
-//   （present 之后、我们自己的队列）=> 渲染卡帧内 0 个 pass。
-bool     g_h_mode = true;                 // MGPU_H_MODE=0 回到旧 patch
-uint32_t g_h_div = 2;                     // MGPU_H_DIV（2 或 4）
-uint32_t g_h_w = 0, g_h_h = 0;            // H 传输尺寸 = patch 尺寸 / div
 // 两条 record lane（NGX / SL tag）每帧各发一次，最后到达的那条决定 g_pending。
 // HUDless 只在 SL 车道出现，所以缺 H 的记录要沿用最近一次的 H（我们自己的稳定快照，
 // 200ms 内有效），否则 patch 会被另一条车道"清空"（2026-12-11 真机）。
@@ -180,9 +175,6 @@ D3D12_RESOURCE_STATES  g_stage_state[3] = { D3D12_RESOURCE_STATE_COMMON,
 D3D12_RESOURCE_STATES  g_slot_state[3][xm::kMaxSlots] = {};
 // 本帧待提交的 bulk copy 与 fr/raw staging 全部由 xm_tx_stage_win.cpp 拥有。
 uint32_t g_ui_w = 0, g_ui_h = 0;
-ComPtr<ID3D12RootSignature> g_h_rs;
-ComPtr<ID3D12PipelineState> g_h_pso;
-ComPtr<ID3D12DescriptorHeap> g_h_heap;
 volatile LONG g_slots_state = 0;  // 0=none 1=running 2=ok -1=fail
 xm::XmFrameShared g_meta{};
 D3D12_RESOURCE_STATES g_mvs = D3D12_RESOURCE_STATE_COMMON;

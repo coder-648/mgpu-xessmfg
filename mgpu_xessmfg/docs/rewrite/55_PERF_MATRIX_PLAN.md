@@ -554,3 +554,17 @@ aq=0.02ms / copy=0.00ms / flush=0.08ms；66MB D3D11 `CopyResource` 的 GPU 带�
 `h.d11`），理论上可把 WGC 帧直接当 D3D11 SRV、用 D3D11 compute 转成 R10 写共享槽，省一次
 66MB 拷贝与 D3D12 convert pass；但按当前 0.22ms 中位数，ROI 很低，**暂不做**（除非后面 GPU
 瓶颈确认落在这一项）。
+
+### 8.11 H 车道完整移除（2026-12-14）
+
+UI 方案统一为“生产端 P/H 差分 → UI 支撑域 sparse R10 码流 → 消费端 WGC 颜色 + LUT + recon 重建 HUDless”：
+- **删除**：`g_h_mode/g_h_div/MGPU_H_MODE/MGPU_H_DIV`、`g_h_w/g_h_h`、H 车道 env/状态/PSO（`g_h_rs/g_h_pso/g_h_heap`）、
+  `ensure_h_objects/record_h_down/copy_h_to_slot/copy_src_to_slot`、`hudless_down.hlsl`、`hudless_snap_down.hlsl`、
+  `hudless_compose.hlsl`、`hudless_lut_build_h.hlsl`、`h_geom_hook.h`、`sl_proxy` 的 `MGPU_H_FUSED`/h_geom/h_geom 快照分支、
+  `HudlessSnapshot::capture_down`、`HudlessLut::update_h/compose`、host `h_lane` 分支。
+- **UI 默认协议改为 `kSpCodec`**（`plan_from_env`）：支撑域 patch 是唯一 UI 路径；UI impl 沿用/显式
+  `MGPU_UI_IMPL`（fr/fr_direct 走 R10 fr 直写；legacy 走 `encode_patch_into_slot` 的 sparse codec）。
+  无 UI 码流时（`MGPU_UI_PROTO=raw` 或 HUDless 缺失）UI 流不发布 / 不置 `kFrameHasUi`。
+- 布局：UI 槽固定按 patch 几何（输出尺寸）分配 codec buffer，不再有 half-res / raw 纹理槽分支。
+- 复现台：`10_fr_direct_patch` 去掉 `MGPU_H_MODE=0` 依赖；实测 15s：`coded ui 0.14 MB/frame`、
+  out 115.3（out_in 119.9）、pairmiss=0、0 设备移除。`09_fr_direct_100`（无 HUDless，UI idle）改为 ui lane=2（fr）也正常。

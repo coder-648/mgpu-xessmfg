@@ -12,22 +12,6 @@
 
 namespace xm_enc {
 
-// H 车道（HUDless 降采样）本地对象：按传输尺寸建一次。
-bool ensure_h_objects(uint32_t w, uint32_t h);
-
-// H：P/H -> 支撑域合成 -> 稀疏码流（stage 2）。
-bool record_h_down(ID3D12GraphicsCommandList* cl, ID3D12Resource* src,
-                   D3D12_RESOURCE_STATES src_state, uint32_t w, uint32_t h);
-
-// H 直接拷进 UI 槽（无编码路径）。
-bool copy_h_to_slot(ID3D12GraphicsCommandList* cl, ID3D12Resource* dst, uint32_t uslot,
-                    uint32_t w, uint32_t h);
-
-// 任意源纹理直接拷进 UI 槽。
-bool copy_src_to_slot(ID3D12GraphicsCommandList* cl, ID3D12Resource* src,
-                      D3D12_RESOURCE_STATES src_state, ID3D12Resource* dst, uint32_t uslot,
-                      uint32_t w, uint32_t h);
-
 // patch 码流：本地 synth 结果 -> stage 2 -> 槽。
 bool encode_patch_into_slot(ID3D12GraphicsCommandList* cl, ID3D12Resource* dst, uint32_t slot,
                             uint32_t w, uint32_t h, bool allow_dma);

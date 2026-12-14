@@ -217,10 +217,8 @@ inline TransportPlan plan_from_env() {
 
     StreamProtocol mv_p = all_resample ? kSpResample : (mv_raw ? kSpRawTexture : kSpCodec);
     StreamProtocol dp_p = all_resample ? kSpResample : (mv_raw ? kSpRawTexture : kSpCodec);
-    // ★ 2026-12-14（端到端对齐）：canonical 的 H 车道把**降采样 HUDless 纹理**直接
-    //   拷进 UI 槽（codec=0），所以 UI 的默认协议必须是 raw，计划才是"真话"。
-    //   需要码流 patch 时显式 MGPU_UI_PROTO=codec（生产者会切到 encode_patch 路径）。
-    StreamProtocol ui_p = all_resample ? kSpResample : kSpRawTexture;
+    // ★ 2026-12-14：H 车道已移除；UI 流固定是**支撑域 patch 码流**（P/H 差分 → sparse R10）。
+    StreamProtocol ui_p = all_resample ? kSpResample : kSpCodec;
     if (const char* e = std::getenv("MGPU_TRANSPORT_MODE")) {
         if (plan_stricmp(e, "raw") == 0 || plan_stricmp(e, "texture") == 0) {
             mv_p = dp_p = kSpRawTexture;

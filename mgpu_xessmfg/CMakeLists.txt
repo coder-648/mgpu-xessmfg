@@ -127,8 +127,8 @@ if (WIN32)
     find_program(MGPU_DXC NAMES dxc)
     find_program(MGPU_FXC NAMES fxc)
     set(MGPU_SHADER_NAMES colour_convert hudless_reconstruct codec_encode codec_decode xm_marker ui_synth mv_depth_upscale
-        hudless_to_pq hudless_lut_build hudless_lut_build_h hudless_lut_fill hudless_patch_apply
-        hudless_down hudless_compose codec_encode_ui_sparse hudless_snap_down
+        hudless_to_pq hudless_lut_build hudless_lut_fill hudless_patch_apply
+        codec_encode_ui_sparse
         codec_encode_mv codec_encode_depth codec_encode_ui
         codec_decode_mv codec_decode_depth codec_decode_ui)
     set(MGPU_CSO_FILES "")

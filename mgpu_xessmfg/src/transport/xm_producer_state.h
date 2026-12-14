@@ -195,10 +195,6 @@ extern uint32_t g_stream_have;
 extern uint64_t g_pub_seq;
 extern bool g_unsupported_logged;
 extern int g_bisect;
-extern bool g_h_mode;
-extern uint32_t g_h_div;
-extern uint32_t g_h_w;
-extern uint32_t g_h_h;
 extern ID3D12Resource* g_last_hudless;
 extern ULONGLONG g_last_hudless_ms;
 extern D3D12_RESOURCE_STATES g_last_hudless_state;
@@ -242,9 +238,6 @@ extern D3D12_RESOURCE_STATES g_stage_state[3];
 extern D3D12_RESOURCE_STATES g_slot_state[3][xm::kMaxSlots];
 extern uint32_t g_ui_w;
 extern uint32_t g_ui_h;
-extern ComPtr<ID3D12RootSignature> g_h_rs;
-extern ComPtr<ID3D12PipelineState> g_h_pso;
-extern ComPtr<ID3D12DescriptorHeap> g_h_heap;
 extern volatile LONG g_slots_state;   // 槽初始化线程状态
 extern xm::XmFrameShared g_meta;      // 每帧元数据（present 写）
 extern D3D12_RESOURCE_STATES g_mvs;

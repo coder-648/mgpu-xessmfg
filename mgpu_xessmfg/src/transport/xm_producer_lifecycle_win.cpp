@@ -21,7 +21,6 @@
 #include "mgpu/transport/xm_session.h"
 #include "mgpu/transport/xm_layout.h"
 #include "mgpu/transport/xm_marker.h"
-#include "mgpu/fg/h_geom_hook.h"   // 可选挂钩（每模块一份 inline 变量）
 #include "mgpu/runtime/producer_runtime.h"   // ProducerPacer（读 DfSync.pace）
 #include "mgpu/runtime/pace_view.h"
 #include "mgpu/runtime/frame_times.h"
@@ -81,13 +80,7 @@ int MGPU_PRODUCER_CALL api_start(const void* fg_api) {
     mgpu::fg::xm::tx::init_no_transport();
     g_transport = kTransportCodec;
     g_codec_on = false;
-    // H 车道：默认开（HUDless 和 depth 同一条 off-frame 车道）
-    g_h_mode = env_bool("MGPU_H_MODE", true);
     stage::set_dma_copy(env_bool("MGPU_DMA_COPY", true));
-    if (const char* e = std::getenv("MGPU_H_DIV")) {
-        const int v = std::atoi(e);
-        if (v == 2 || v == 4) { g_h_div = static_cast<uint32_t>(v); }
-    }
     if (const char* e = std::getenv("MGPU_CANONICAL_BISECT")) {
         g_bisect = std::atoi(e);
         if (g_bisect < 0) { g_bisect = 0; }
@@ -100,8 +93,7 @@ int MGPU_PRODUCER_CALL api_start(const void* fg_api) {
         if (g_ui_patch) {
             dbg("start: UI patch ON (canonical default)");
         } else {
-            g_h_mode = false;   // H 车道一起关
-            dbg("start: UI patch OFF -> no UI/HUDless stream, H lane disabled");
+            dbg("start: UI patch OFF -> no UI/HUDless stream");
         }
     }
     // 26_CONSUMER_V2 §26.5：producer credit（默认 0 = v1 行为完全不变）。

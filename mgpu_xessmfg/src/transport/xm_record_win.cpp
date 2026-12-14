@@ -22,7 +22,6 @@
 #include "mgpu/transport/xm_session.h"
 #include "mgpu/transport/xm_layout.h"
 #include "mgpu/transport/xm_marker.h"
-#include "mgpu/fg/h_geom_hook.h"   // 可选挂钩（每模块一份 inline 变量）
 #include "mgpu/runtime/producer_runtime.h"   // ProducerPacer（读 DfSync.pace）
 #include "mgpu/runtime/pace_view.h"
 #include "mgpu/runtime/frame_times.h"
@@ -97,8 +96,9 @@ bool record_patch_on_title_list(ID3D12GraphicsCommandList* cl, uint32_t slot) {
                                       g_pending.pw, g_pending.ph);
     bool ok = false;
     if (synth_ok) {
-        // ★ 2026-12-14（B：UI 支撑域 sparse）：UI impl=fr_direct 时走 R10 + UI_ALPHA_SPARSE 直写共享槽
-        ok = mgpu::fg::xm::tx::impl_is_fr_direct(xm::kStreamUi)
+        // ★ 2026-12-14（B：UI 支撑域 sparse）：UI impl=fr/fr_direct 时走 R10 + UI_ALPHA_SPARSE 直写共享槽
+        ok = (mgpu::fg::xm::tx::impl_is_fr(xm::kStreamUi) ||
+              mgpu::fg::xm::tx::impl_is_fr_direct(xm::kStreamUi))
             ? mgpu::fg::fr_encode_ui_direct(cl, g_dev, g_ui_local.Get(),
                                             D3D12_RESOURCE_STATE_COMMON,
                                             dst, g_pending.pw, g_pending.ph)
@@ -437,7 +437,7 @@ void MGPU_FG_CALL on_record(const MgpuFgFrame* f, void* /*user*/) {
         if (g_sync == nullptr || g_sync->hb_consumer_ms == 0ull) { return false; }
         return static_cast<uint64_t>(GetTickCount64()) < g_sync->hb_consumer_ms + 1000ull;
     }();
-    if (!g_h_mode && !g_rec_slot_valid && (g_psess_engage || title_patch_ok) &&
+    if (!g_rec_slot_valid && (g_psess_engage || title_patch_ok) &&
         g_transport == kTransportCodec &&
         g_ui_patch && g_bisect != 1 && (f->flags & MGPU_FG_FRAME_CMD_OPEN) != 0 &&
         f->cmd_list != nullptr && g_c != nullptr &&
@@ -449,12 +449,11 @@ void MGPU_FG_CALL on_record(const MgpuFgFrame* f, void* /*user*/) {
             g_rec_slot = slot;
             g_rec_slot_valid = true;
             g_patch_on_title = true;
-            // ★ 45 §5.5：这是**唯一**会把 synth+encode 录进帧内的模式（`MGPU_H_MODE=0`），
-            //   标出来，避免以后误以为它也在帧外。
+            // UI 支撑域 synth+encode 在游戏 open list 上记录（与游戏状态迁移同队列有序）。
             static bool told_onframe = false;
             if (!told_onframe) {
                 told_onframe = true;
-                dbg("[debug-on-frame] legacy patch (MGPU_H_MODE=0): synth+encode recorded on the TITLE list");
+                dbg("ui: support-domain synth+encode recorded on the TITLE list");
             }
         }
     }

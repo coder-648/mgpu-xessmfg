@@ -21,7 +21,6 @@
 #include "mgpu/transport/xm_session.h"
 #include "mgpu/transport/xm_layout.h"
 #include "mgpu/transport/xm_marker.h"
-#include "mgpu/fg/h_geom_hook.h"   // 可选挂钩（每模块一份 inline 变量）
 #include "mgpu/runtime/producer_runtime.h"   // ProducerPacer（读 DfSync.pace）
 #include "mgpu/runtime/pace_view.h"
 #include "mgpu/runtime/frame_times.h"
@@ -479,28 +478,19 @@ bool ensure_slots_impl(uint32_t w, uint32_t h, DXGI_FORMAT mvf, DXGI_FORMAT df,
                          : align_up(g_layout.streams[xm::kStreamDepth].slot_bytes, al_dp)));
     const bool ui_on = g_layout.streams[xm::kStreamUi].slots != 0u;
     const uint32_t ui_slots = ui_on ? g_layout.streams[xm::kStreamUi].slots : 0u;
-    // ★ 2026-12-12：H 模式的真实内容几何（槽分配 + 发布都必须用它）
-    //   = 输出尺寸 ÷ H_DIV（下限 64），与 g_h_w/g_h_h 完全同源。
-    const uint32_t h_content_w = (!g_h_mode || g_h_div < 2u) ? g_patch_w
-                                : static_cast<uint32_t>(std::max<uint32_t>(64u, g_patch_w / g_h_div));
-    const uint32_t h_content_h = (!g_h_mode || g_h_div < 2u) ? g_patch_h
-                                : static_cast<uint32_t>(std::max<uint32_t>(64u, g_patch_h / g_h_div));
     // §27.9 / 13 §13.8：patch 流固定走无损码流；几何 = patch（输出）尺寸。
-    // H 模式：H 流走 raw R10 纹理槽（省掉生产者编码 + 消费者解码两个 pass）
-    // ★ 计划即真话：UI 是否码流由 TransportPlan 决定（默认 raw = H 车道纹理拷贝）。
+    // ★ 2026-12-14：H 车道已移除 —— UI 流只走支撑域 sparse 码流（buffer 槽）。
     const bool codec_ui = ui_on && g_codec_on &&
                           mgpu::fg::xm::tx::proto_is_codec(mgpu::fg::xm::kStreamUi);
-    const uint64_t ui_slot = !ui_on ? 0ull
-        : (codec_ui ? xm::align64k(mgpu::fg::LosslessCodecGpu::bytes(g_patch_w, g_patch_h))
-                    // raw：按**内容几何**算，不能再按渲染尺寸（DLSS 性能档会溢出）
-                    : align_up(alloc_al(DXGI_FORMAT_R10G10B10A2_UNORM, &al_ui,
-                                        h_content_w, h_content_h), al_ui));
+    const uint32_t ui_slots_eff = codec_ui ? ui_slots : 0u;
+    const uint64_t ui_slot = codec_ui
+        ? xm::align64k(mgpu::fg::LosslessCodecGpu::bytes(g_patch_w, g_patch_h)) : 0ull;
     const uint64_t dh_slot = 0;   // HUDLESS 不传（支撑域 patch 取代）
 
     const uint64_t mv_off = align_up(xm::align64k(xm::kDataStart), al_mv);
     const uint64_t dp_off = align_up(mv_off + slots * mv_slot, al_dp);
     const uint64_t ui_off = align_up(dp_off + slots * dp_slot, al_ui);
-    const uint64_t total   = ui_on ? (ui_off + ui_slots * ui_slot) : ui_off;
+    const uint64_t total   = codec_ui ? (ui_off + ui_slots_eff * ui_slot) : ui_off;
     {
         char ab[160];
         std::snprintf(ab, sizeof(ab), "slots: align mv=%llu dp=%llu ui=%llu slot mv=%llu dp=%llu",
@@ -555,30 +545,14 @@ bool ensure_slots_impl(uint32_t w, uint32_t h, DXGI_FORMAT mvf, DXGI_FORMAT df,
         mgpu::fg::xm::plan_lane(mgpu::fg::xm::tx::spec(mgpu::fg::xm::kStreamMv));
     g_c->streams[xm::kStreamDepth].lane =
         mgpu::fg::xm::plan_lane(mgpu::fg::xm::tx::spec(mgpu::fg::xm::kStreamDepth));
-    // patch 流（stream UI）：几何 = patch/输出尺寸；语义 = HUDless patch（不是游戏 UI）。
-    // ★ 2026-12-12 修顺序 bug：`slot_w/slot_h` 原来在 `g_h_w/g_h_h` 计算**之前**发布 ⇒
-    //   首次建布局时它们是 0（H 模式下之后再没写过）⇒ 消费端 `open_slots()` 用
-    //   `place(..., slot_w=0, slot_h=0)` 放置 UI/H 纹理，`place()` 把 0 理解成
-    //   "渲染尺寸" ⇒ 消费端按 render 尺寸读一张按 H 尺寸写入的纹理（H' 取错区域）。
-    //   现在几何只算一次（h_content_w/h，槽分配与发布同源）。
-    g_h_w = h_content_w;
-    g_h_h = h_content_h;
-    // ★ 45 §2（P2）：把 H 几何告诉 shim（同 DLL）——快照据此"直出 H 尺寸"。
-    //   H 车道关时发布 0/0（= 快照保持全尺寸 1:1，legacy patch 需要 H 与 P 同尺寸）。
-    // ★ 2026-12-13：`mgpu_sl_set_h_geometry` 定义在 shim（sl_proxy_win.cpp）里；
-    //   若该 TU 没有被链进 producer 目标，链接会失败。这里用**运行期可选**的弱挂钩：
-    //   符号存在才调用（不存在则整个 fused-H 提示失效，但 MGPU_H_FUSED 默认就是关的）。
-    if (mgpu::fg::h_geom_set != nullptr) {
-        mgpu::fg::h_geom_set(g_h_mode ? g_h_w : 0u, g_h_mode ? g_h_h : 0u);
-    }
-    g_c->streams[xm::kStreamUi].offset = ui_on ? ui_off : 0ull;
+    // patch 流（stream UI）：几何 = patch/输出尺寸；语义 = UI 支撑域 sparse 码流。
+    g_c->streams[xm::kStreamUi].offset = codec_ui ? ui_off : 0ull;
     g_c->streams[xm::kStreamUi].slot_size = ui_slot;
-    g_c->streams[xm::kStreamUi].slot_w = g_h_mode ? g_h_w : g_patch_w;
-    g_c->streams[xm::kStreamUi].slot_h = g_h_mode ? g_h_h : g_patch_h;
-    g_c->streams[xm::kStreamUi].slots = ui_slots;
-    // H 模式：stream UI 传的是**降采样 H**（消费端自己算 support）
-    g_c->streams[xm::kStreamUi].width = g_h_mode ? g_h_w : g_patch_w;
-    g_c->streams[xm::kStreamUi].height = g_h_mode ? g_h_h : g_patch_h;
+    g_c->streams[xm::kStreamUi].slot_w = g_patch_w;
+    g_c->streams[xm::kStreamUi].slot_h = g_patch_h;
+    g_c->streams[xm::kStreamUi].slots = ui_slots_eff;
+    g_c->streams[xm::kStreamUi].width = g_patch_w;
+    g_c->streams[xm::kStreamUi].height = g_patch_h;
     g_c->streams[xm::kStreamUi].format = (uint32_t)DXGI_FORMAT_R10G10B10A2_UNORM;
     g_c->streams[xm::kStreamUi].codec = codec_ui ? 1u : 0u;
     g_c->streams[xm::kStreamUi].lane =
@@ -670,13 +644,13 @@ bool ensure_slots_impl(uint32_t w, uint32_t h, DXGI_FORMAT mvf, DXGI_FORMAT df,
         {
             D3D12_RESOURCE_DESC rd{};
             rd.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-            rd.Width = g_h_mode ? g_h_w : g_patch_w;
-            rd.Height = g_h_mode ? g_h_h : g_patch_h;   // H/patch 几何
+            rd.Width = g_patch_w;
+            rd.Height = g_patch_h;   // patch 几何
             rd.DepthOrArraySize = 1; rd.MipLevels = 1; rd.SampleDesc.Count = 1;
             rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;   // 共享堆强制要求（与 cross-adapter 成对）
             rd.Flags = D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER;
             rd.Format = DXGI_FORMAT_R10G10B10A2_UNORM;
-            if (i >= ui_slots) { /* 超出 patch 环容量：跳过 */ }
+            if (i >= ui_slots_eff) { /* 超出 patch 环容量：跳过 */ }
             else if (codec_ui && FAILED([&]() {
                 D3D12_RESOURCE_DESC bd{};
                 bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
@@ -691,18 +665,6 @@ bool ensure_slots_impl(uint32_t w, uint32_t h, DXGI_FORMAT mvf, DXGI_FORMAT df,
                 dbg("slots: place patch buf fail");
                 // patch 是定版形态的一部分：canonical 下放不出来就是**不支持**，
                 // 不允许"悄悄把 ui_slots 清 0 继续跑"（那样消费者会拿到没有 patch 的会话）。
-                if (canonical) {
-                    declare_unsupported(xm::kXmUnsupportedPatchSlot);
-                    publish_anchor(data_name, w, h, slots);
-                    return false;
-                }
-                g_c->streams[xm::kStreamUi].slot_size = 0;
-                g_c->streams[xm::kStreamUi].slots = 0;
-            }
-            else if (!codec_ui && FAILED(g_dev->CreatePlacedResource(g_heap.Get(),
-                    g_c->streams[xm::kStreamUi].offset + static_cast<uint64_t>(i) * ui_slot,
-                    &rd, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&g_slot[i].ui)))) {
-                dbg("slots: place patch texture fail");
                 if (canonical) {
                     declare_unsupported(xm::kXmUnsupportedPatchSlot);
                     publish_anchor(data_name, w, h, slots);

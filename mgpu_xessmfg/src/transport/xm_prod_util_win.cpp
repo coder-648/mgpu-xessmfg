@@ -21,7 +21,6 @@
 #include "mgpu/transport/xm_session.h"
 #include "mgpu/transport/xm_layout.h"
 #include "mgpu/transport/xm_marker.h"
-#include "mgpu/fg/h_geom_hook.h"   // 可选挂钩（每模块一份 inline 变量）
 #include "mgpu/runtime/producer_runtime.h"   // ProducerPacer（读 DfSync.pace）
 #include "mgpu/runtime/pace_view.h"
 #include "mgpu/runtime/frame_times.h"

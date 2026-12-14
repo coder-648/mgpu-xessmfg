@@ -32,28 +32,28 @@ FRAMES = "1000000"
 # tag, proto, pct, env, expect_lanes
 #   pct 是"MV/Depth 内容分辨率 = 渲染的百分比"；4K 默认 auto=33%，所以 100% 显式设置。
 CASES = [
-    ("00_legacy_auto", "legacy", "auto", {"MGPU_FR_CODEC": "0"}, "1/1/4"),
-    ("01_legacy_100", "legacy", 100, {"MGPU_FR_CODEC": "0", "MGPU_MV_SCALE_PCT": "100"}, "1/1/4"),
-    ("02_legacy_50", "legacy", 50, {"MGPU_FR_CODEC": "0", "MGPU_MV_SCALE_PCT": "50"}, "1/1/4"),
-    ("03_fr_100", "fr", 100, {"MGPU_FR_CODEC": "1", "MGPU_MV_SCALE_PCT": "100"}, "2/2/4"),
-    ("04_fr_50", "fr", 50, {"MGPU_FR_CODEC": "1", "MGPU_MV_SCALE_PCT": "50"}, "2/2/4"),
+    ("00_legacy_auto", "legacy", "auto", {"MGPU_FR_CODEC": "0"}, "1/1/1"),
+    ("01_legacy_100", "legacy", 100, {"MGPU_FR_CODEC": "0", "MGPU_MV_SCALE_PCT": "100"}, "1/1/1"),
+    ("02_legacy_50", "legacy", 50, {"MGPU_FR_CODEC": "0", "MGPU_MV_SCALE_PCT": "50"}, "1/1/1"),
+    ("03_fr_100", "fr", 100, {"MGPU_FR_CODEC": "1", "MGPU_MV_SCALE_PCT": "100"}, "2/2/2"),
+    ("04_fr_50", "fr", 50, {"MGPU_FR_CODEC": "1", "MGPU_MV_SCALE_PCT": "50"}, "2/2/2"),
     ("05_raw_100", "raw", 100, {"MGPU_TRANSPORT_MODE": "raw", "MGPU_FR_CODEC": "0",
-                               "MGPU_MV_SCALE_PCT": "100"}, "4/4/4"),
+                               "MGPU_MV_SCALE_PCT": "100"}, "4/4/1"),
     ("06_raw_50", "raw", 50, {"MGPU_TRANSPORT_MODE": "raw", "MGPU_FR_CODEC": "0",
-                              "MGPU_MV_SCALE_PCT": "50"}, "4/4/4"),
+                              "MGPU_MV_SCALE_PCT": "50"}, "4/4/1"),
     ("07_rs_50", "rs", 50, {"MGPU_TRANSPORT_MODE": "resample", "MGPU_FR_CODEC": "0",
                             "MGPU_MV_SCALE_PCT": "50"}, "3/3/3"),
     # ★ 2026-12-14：lock_frame 式 fr——UAV 直写共享槽 + 直读共享槽解码（无 staging/DMA）
     ("08_fr_direct_50", "fr_direct", 50, {"MGPU_FR_CODEC": "1", "MGPU_MV_IMPL": "fr_direct",
                                          "MGPU_DP_IMPL": "fr_direct",
-                                         "MGPU_MV_SCALE_PCT": "50"}, "5/5/4"),
+                                         "MGPU_MV_SCALE_PCT": "50"}, "5/5/2"),
     ("09_fr_direct_100", "fr_direct", 100, {"MGPU_FR_CODEC": "1", "MGPU_MV_IMPL": "fr_direct",
                                            "MGPU_DP_IMPL": "fr_direct",
-                                           "MGPU_MV_SCALE_PCT": "100"}, "5/5/4"),
+                                           "MGPU_MV_SCALE_PCT": "100"}, "5/5/2"),
     # ★ B: UI patch sparse (R10+alpha sparse, fr_direct)
     ("10_fr_direct_patch", "fr_direct", 100, {"MGPU_FR_CODEC": "1", "MGPU_MV_IMPL": "fr_direct",
                                            "MGPU_DP_IMPL": "fr_direct", "MGPU_UI_PROTO": "codec",
-                                           "MGPU_UI_IMPL": "fr_direct", "MGPU_H_MODE": "0", "MGPU_HARNESS_HUDLESS": "1",
+                                           "MGPU_UI_IMPL": "fr_direct", "MGPU_HARNESS_HUDLESS": "1",
                                            "MGPU_MV_SCALE_PCT": "100"}, "5/5/5"),
 ]
 
@@ -61,7 +61,7 @@ CASES = [
 PURGE = ["MGPU_TRANSPORT_MODE", "MGPU_TRANSPORT", "MGPU_MV_LANE", "MGPU_DP_LANE",
          "MGPU_UI_LANE", "MGPU_MV_PROTO", "MGPU_DP_PROTO", "MGPU_UI_PROTO",
          "MGPU_FR_CODEC", "MGPU_MV_SCALE_PCT", "MGPU_XM_SLOTS", "MGPU_MV_RAW",
-         "MGPU_UI_IMPL", "MGPU_MV_IMPL", "MGPU_DP_IMPL", "MGPU_H_MODE", "MGPU_FR_DELTA", "MGPU_HARNESS_HUDLESS"]
+         "MGPU_UI_IMPL", "MGPU_MV_IMPL", "MGPU_DP_IMPL", "MGPU_FR_DELTA", "MGPU_HARNESS_HUDLESS"]
 
 
 def run(args, **kw):
