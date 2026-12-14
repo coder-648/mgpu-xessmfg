@@ -678,13 +678,63 @@ bool submit_streams(void* queue_raw, SubmitCtx& ctx) {
         // 槽 fence 的 Signal 推迟到元数据写完之后（见 ⑤ / ⑥）
         sig_q = g_copyq.Get();
         sig_f = g_slot[slot].fence.Get();
+        // ★★ 2026-12-14（packed wire）：DMA 长度取决于 GPU 算出的 total（word0）。
+        //   本帧的 list 已在 g_copyq 执行；等 g_copy_done 后从 16B readback 读 total，
+        //   把每条 packed pending copy 的 bytes 设为 hdr + total*4（向上取 512）。
+        //   代价：每帧等一次编码完成（~0.3–1ms）。只有 packed 帧才走这里。
+        bool packed_abort = false;
+        {
+            bool has_packed = false;
+            for (uint32_t i = 0; i < stage::pending_count(); ++i) {
+                if (stage::pending(i).packed != 0u) { has_packed = true; break; }
+            }
+            if (has_packed) {
+                static HANDLE s_pev = nullptr;
+                if (s_pev == nullptr) { s_pev = CreateEventW(nullptr, FALSE, FALSE, nullptr); }
+                bool done = true;
+                if (g_copy_done == nullptr || s_pev == nullptr) {
+                    done = false;
+                } else if (g_copy_done->GetCompletedValue() < g_copy_done_val) {
+                    (void)g_copy_done->SetEventOnCompletion(g_copy_done_val, s_pev);
+                    done = (WaitForSingleObject(s_pev, 100u) == WAIT_OBJECT_0);
+                }
+                if (!done) {
+                    packed_abort = true;
+                    ++g_m.fail_dma;
+                    static int told_p_ab = 0;
+                    if (told_p_ab < 3) { ++told_p_ab; dbg("packed: encode wait 100ms timeout -> frame NOT published"); }
+                } else {
+                    for (uint32_t i = 0; i < stage::pending_count(); ++i) {
+                        stage::PendingCopy& pc = stage::pending_mut(i);
+                        if (pc.packed == 0u || pc.hdr_rb == nullptr) { continue; }
+                        void* mp = nullptr;
+                        const D3D12_RANGE rr{ 0, 16 };
+                        if (FAILED(pc.hdr_rb->Map(0, &rr, &mp)) || mp == nullptr) {
+                            packed_abort = true; continue;
+                        }
+                        const uint32_t total = *reinterpret_cast<const uint32_t*>(mp);
+                        const D3D12_RANGE wnr{ 0, 0 };
+                        pc.hdr_rb->Unmap(0, &wnr);
+                        // sanity：至少 1 word、至多 64MB/4（4K 单流最坏 ~8.5M words）
+                        if (total == 0u || total > (16u << 20)) { packed_abort = true; continue; }
+                        uint64_t bytes = pc.hdr_bytes + static_cast<uint64_t>(total) * 4ull;
+                        bytes = (bytes + 511ull) & ~511ull;
+                        pc.bytes = bytes;
+                        // 指标里的"字节"改成**真实 DMA 字节**（BW 才是线上带宽）
+                        if (pc.stream == 0) { g_m.bytes_mv = bytes; }
+                        else if (pc.stream == 1) { g_m.bytes_dp = bytes; }
+                        else if (pc.stream == 2) { g_m.bytes_h = bytes; }
+                    }
+                }
+            }
+        }
         // ---- DMA：staging -> 跨卡槽的 bulk copy 交给**拷贝引擎** ----
         //   33MB 的跨卡 CopyBufferRegion 放在 3D 队列上会把 3D 引擎钉住 ~5-8ms；
         //   状态转移已在上面的 DIRECT list 上做完（COPY list 不能 barrier）。
         //   ★ P1：DMA 也按环槽（与 DIRECT 同一个 cs），只等本槽上次提交。
         // ★ dma_abort 提到块外：本次 DMA 若被放弃，后面必须**禁止发布**该槽。
-        bool dma_abort = false;
-        if (stage::pending_count() > 0u && g_dma_enabled && stage::dma_copy() &&
+        bool dma_abort = packed_abort;
+        if (!packed_abort && stage::pending_count() > 0u && g_dma_enabled && stage::dma_copy() &&
             g_dma_q && g_dma_alloc[cs] && g_dma_list[cs] && g_dma_done) {
             if (g_dma_ev == nullptr) { g_dma_ev = CreateEventW(nullptr, FALSE, FALSE, nullptr); }
             if (g_dma_ev != nullptr && g_dma_slot_val[cs] != 0ull &&

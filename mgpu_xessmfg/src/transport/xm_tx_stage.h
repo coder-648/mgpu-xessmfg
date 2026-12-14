@@ -25,6 +25,11 @@ struct PendingCopy {
     ID3D12Resource* dst;
     uint64_t bytes;
     ID3D12Resource* src;
+    // ★ 2026-12-14（packed wire）：packed=1 时 bytes 在 submit 前由 header 读回补全：
+    //   bytes = align(hdr_bytes + total_words*4, 512)；hdr_bytes = 16 + tiles*8。
+    uint32_t packed;
+    uint64_t hdr_bytes;
+    ID3D12Resource* hdr_rb;
 };
 
 void bind_device(ID3D12Device* dev);
@@ -38,8 +43,11 @@ ID3D12Resource* fr(int stream);
 
 bool add_copy(int stream, uint32_t slot, ID3D12Resource* dst, uint64_t bytes,
               ID3D12Resource* src);
+bool add_packed_copy(int stream, uint32_t slot, ID3D12Resource* dst, ID3D12Resource* src,
+                     uint64_t hdr_bytes, ID3D12Resource* hdr_rb);
 uint32_t pending_count();
 const PendingCopy& pending(uint32_t i);
+PendingCopy& pending_mut(uint32_t i);
 void clear_pending();
 
 ID3D12Resource* ensure_raw(int stream, uint64_t bytes);

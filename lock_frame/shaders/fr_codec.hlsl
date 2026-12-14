@@ -179,12 +179,37 @@ groupshared uint g_col0[32];          // value of column 0 for every row (kTileH
 groupshared uint g_rowsum[512];       // within-row cumulative sums (per pixel)
 groupshared uint g_rowsum2[512];      // ping-pong partner for the row scan
 
+#ifdef PACKED_WIRE
+// ---- packed wire (2026-12-14): slot = [u32 total][u32 tiles][u32 rsv][u32 rsv]
+//      [u32 off[T]][u32 len[T]][packed tile words...]
+//   Each tile block's bytes are identical to the fixed-stride format; only its base
+//   offset changes (allocated here via an atomic counter in word 0).
+groupshared uint g_wirebase;
+uint PackedDataByteOff(uint base) { return 16u + (TilesX * TilesY) * 8u + base * 4u; }
+uint PackedAlloc(uint tile, uint t, uint words) {
+    const uint tiles = TilesX * TilesY;
+    if (t == 0u) {
+        uint b = 0u;
+        DstBytes.InterlockedAdd(0u, words, b);
+        DstBytes.Store(16u + tile * 4u, b);
+        DstBytes.Store(16u + tiles * 4u + tile * 4u, words);
+        g_wirebase = b;
+    }
+    GroupMemoryBarrierWithGroupSync();
+    return g_wirebase;
+}
+#endif
+
 // ---------------------------------------------------------------- encode -----
 // Fully parallel: every thread owns one value. The tile is built in LDS (bit fields
 // OR-ed in with atomics) and flushed to global memory coalesced, so there is no
 // serial 255-value loop and no per-value re-computation.
 [numthreads(256, 1, 1)]
+#ifdef PACKED_WIRE
+void EncodePacked(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID)
+#else
 void Encode(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID)
+#endif
 {
     const uint tile = gid.x;
     const uint t = tid.x;
@@ -213,7 +238,15 @@ void Encode(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID)
         }
         g_sparse_empty = (any == 0u) ? 1u : 0u;
         if (g_sparse_empty != 0u) {
+#ifdef PACKED_WIRE
+            uint b3 = 0u;
+            DstBytes.InterlockedAdd(0u, 1u, b3);
+            DstBytes.Store(16u + tile * 4u, b3);
+            DstBytes.Store(16u + (TilesX * TilesY) * 4u + tile * 4u, 1u);
+            DstBytes.Store(PackedDataByteOff(b3), 3u << 6);
+#else
             DstBytes.Store(tile * SlotWords * 4, 3u << 6);
+#endif
             TileLen[tile] = 4u;
         }
     }
@@ -280,12 +313,24 @@ void Encode(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID)
 
     if (mode == 2u) {
         // raw escape: header + every word verbatim, straight to global
+#ifdef PACKED_WIRE
+        const uint w2 = 1u + np * NW;
+        const uint b2 = PackedAlloc(tile, t, w2);
+        const uint d2 = PackedDataByteOff(b2);
+        if (t == 0u) { DstBytes.Store(d2, 2u << 6); }
+        if (t < np) {
+            for (uint l = 0; l < NW; ++l) {
+                DstBytes.Store(d2 + 4u + (t * NW + l) * 4, e_px[t * NW + l]);
+            }
+        }
+#else
         if (t == 0u) { DstBytes.Store(tile * SlotWords * 4, 2u << 6); }
         if (t < np) {
             for (uint l = 0; l < NW; ++l) {
                 DstBytes.Store(tile * SlotWords * 4 + 4u + (t * NW + l) * 4, e_px[t * NW + l]);
             }
         }
+#endif
         if (t == 0u) { TileLen[tile] = 4u + np * NW * 4u; }
         return;
     }
@@ -297,10 +342,23 @@ void Encode(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID)
     // and the pack. fp16-precision depth is ~70% such tiles; flat sky/UI regions hit it too.
     if (mode == 0u && width == 0u) {
         if (t == 0u) {
+#ifdef PACKED_WIRE
+            const uint w0 = 1u + NW;
+            uint b0 = 0u;
+            DstBytes.InterlockedAdd(0u, w0, b0);
+            DstBytes.Store(16u + tile * 4u, b0);
+            DstBytes.Store(16u + (TilesX * TilesY) * 4u + tile * 4u, w0);
+            const uint d0 = PackedDataByteOff(b0);
+            DstBytes.Store(d0, 0u);                                // width 0, mode 0
+            for (uint l = 0; l < NW; ++l) {
+                DstBytes.Store(d0 + 4u + l * 4u, e_px[l]);
+            }
+#else
             DstBytes.Store(tile * SlotWords * 4, 0u);              // width 0, mode 0
             for (uint l = 0; l < NW; ++l) {
                 DstBytes.Store(tile * SlotWords * 4 + 4u + l * 4u, e_px[l]);
             }
+#endif
             TileLen[tile] = 4u + NW * 4u;
         }
         return;
@@ -372,16 +430,28 @@ void Encode(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID)
 
     // coalesced flush
     const uint words = (TileLen[tile] + 3u) / 4u;
+#ifdef PACKED_WIRE
+    const uint wb = PackedAlloc(tile, t, words);
+    const uint wd = PackedDataByteOff(wb);
+    for (uint k2 = t; k2 < words; k2 += 256u) {
+        DstBytes.Store(wd + k2 * 4, e_out[k2]);
+    }
+#else
     for (uint k2 = t; k2 < words; k2 += 256u) {
         DstBytes.Store(tile * SlotWords * 4 + k2 * 4, e_out[k2]);
     }
+#endif
 }
 
 // ---------------------------------------------------------------- decode -----
 // groupshared scratch for the block-shaped decoder (HLSL requires file scope)
 
 [numthreads(256, 1, 1)]
+#ifdef PACKED_WIRE
+void DecodePacked(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID)
+#else
 void Decode(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID)
+#endif
 {
     // one block (256 threads) per 16x16 tile: unpack in parallel, then rebuild
     // rows in order. No staging array, no per-byte loop, no within-row chain walk
@@ -392,7 +462,13 @@ void Decode(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID)
     const uint ty = (tile / TilesX) * kTileH;
     const uint pw = min(kTileW, W - tx);
     const uint ph = min(kTileH, H - ty);
+#ifdef PACKED_WIRE
+    const uint tiles_ = TilesX * TilesY;
+    const uint off_ = SrcBytes.Load(16u + tile * 4u);
+    const uint base = 16u + tiles_ * 8u + off_ * 4u;
+#else
     const uint base = tile * SlotWords * 4;
+#endif
     const uint hdr = SrcBytes.Load(base);
     const uint width = hdr & 0x3Fu;
     const uint mode = (hdr >> 6) & 0x3u;

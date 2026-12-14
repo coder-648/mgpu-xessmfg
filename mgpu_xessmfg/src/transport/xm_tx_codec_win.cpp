@@ -33,6 +33,21 @@ bool encode_one(const StreamIo& io, uint32_t stream, int stage_idx) {
         if (!detail::dma_copy_enabled()) { return false; }
         if (!detail::ensure_fr_stage(stage_idx, detail::slot_width(io.slot))) { return false; }
         ID3D12Resource* stage = detail::fr_stage(stage_idx);
+        ID3D12Resource* dst = (stream == kStreamDepth) ? detail::slot_dp(io.slot)
+                                                       : detail::slot_mv(io.slot);
+        // ★ 2026-12-14（packed wire）：紧凑打包（header+offsets+lens+data），DMA 只拷实际长度。
+        if (mgpu::fg::fr_packed_ready(detail::device())) {
+            ID3D12Resource* z = detail::packed_zero16();
+            ID3D12Resource* rb = detail::packed_hdr_rb(static_cast<int>(stream));
+            if (z != nullptr && rb != nullptr &&
+                mgpu::fg::fr_encode_packed(io.list, detail::device(), io.src, io.src_state,
+                                           stage, io.w, io.h, stream == kStreamDepth, z, rb)) {
+                const uint64_t hdr = 16ull +
+                    mgpu::fg::FrCodecGpu::tiles(io.w, io.h) * 8ull;
+                return detail::add_pending_packed_copy(static_cast<int>(stream), io.slot, dst,
+                                                       stage, hdr, rb);
+            }
+        }
         if (!mgpu::fg::fr_encode(io.list, detail::device(), io.src, io.src_state,
                                  stage, io.w, io.h, stream == kStreamDepth,
                                  /*final_copy=*/false)) {
@@ -40,8 +55,6 @@ bool encode_one(const StreamIo& io, uint32_t stream, int stage_idx) {
         }
         const uint64_t bytes = static_cast<uint64_t>(mgpu::fg::FrCodecGpu::tiles(io.w, io.h)) *
                                mgpu::fg::FrCodecGpu::kSlotWords * 4ull;
-        ID3D12Resource* dst = (stream == kStreamDepth) ? detail::slot_dp(io.slot)
-                                                       : detail::slot_mv(io.slot);
         return detail::add_pending_copy(static_cast<int>(stream), io.slot, dst, stage, bytes);
     }
     // lane impl=legacy：旧 LosslessCodecGpu（自带 staging/DMA 记账）

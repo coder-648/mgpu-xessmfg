@@ -76,11 +76,22 @@ bool add_copy(int stream, uint32_t slot, ID3D12Resource* dst, uint64_t bytes,
     if (g_pc_n >= 4u || dst == nullptr) { return false; }
     PendingCopy& pc = g_pc[g_pc_n++];
     pc.stream = stream; pc.slot = slot; pc.dst = dst; pc.bytes = bytes; pc.src = src;
+    pc.packed = 0u; pc.hdr_bytes = 0ull; pc.hdr_rb = nullptr;
+    return true;
+}
+
+bool add_packed_copy(int stream, uint32_t slot, ID3D12Resource* dst, ID3D12Resource* src,
+                     uint64_t hdr_bytes, ID3D12Resource* hdr_rb) {
+    if (g_pc_n >= 4u || dst == nullptr || hdr_rb == nullptr) { return false; }
+    PendingCopy& pc = g_pc[g_pc_n++];
+    pc.stream = stream; pc.slot = slot; pc.dst = dst; pc.bytes = 0ull; pc.src = src;
+    pc.packed = 1u; pc.hdr_bytes = hdr_bytes; pc.hdr_rb = hdr_rb;
     return true;
 }
 
 uint32_t pending_count() { return g_pc_n; }
 const PendingCopy& pending(uint32_t i) { return g_pc[i]; }
+PendingCopy& pending_mut(uint32_t i) { return g_pc[i]; }
 void clear_pending() { g_pc_n = 0u; }
 
 ID3D12Resource* ensure_raw(int stream, uint64_t bytes) {

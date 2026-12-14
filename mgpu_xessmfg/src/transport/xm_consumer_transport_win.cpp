@@ -377,7 +377,12 @@ bool XmConsumer::copy_to_local(uint32_t slot, ID3D12GraphicsCommandList* cl, uin
                     //   本地把消费端 fr 关掉则 30.0/s、零移除，对照成立）。
                     B(scratch.Get(), D3D12_RESOURCE_STATE_COMMON,
                       D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-                    if (!mgpu::fg::fr_decode(L, dev_, priv.Get(), scratch.Get(), w, h, fr_dp)) { return; }
+                    // ★ 2026-12-14（packed wire）：与生产端同一开关；消费端按 compact 解码。
+                    const bool pk = mgpu::fg::fr_packed_ready(dev_);
+                    const bool dec_ok = pk
+                        ? mgpu::fg::fr_decode_packed(L, dev_, priv.Get(), scratch.Get(), w, h, fr_dp)
+                        : mgpu::fg::fr_decode(L, dev_, priv.Get(), scratch.Get(), w, h, fr_dp);
+                    if (!dec_ok) { return; }
                     {
                         D3D12_RESOURCE_BARRIER u{};
                         u.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;

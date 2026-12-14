@@ -45,6 +45,11 @@ struct FrCodecGpu {
     Microsoft::WRL::ComPtr<ID3D12Device> dev;
     Microsoft::WRL::ComPtr<ID3D12RootSignature> rs_enc, rs_dec;
     Microsoft::WRL::ComPtr<ID3D12PipelineState> enc_mv, enc_dp, dec_mv, dec_dp;
+    // ★ 2026-12-14（packed wire）：紧凑打包入口（EncodePacked/DecodePacked）。
+    Microsoft::WRL::ComPtr<ID3D12PipelineState> encp_mv, encp_dp, decp_mv, decp_dp;
+    bool packed_ready = false;
+    // 每个 stage 槽的 D3D12 资源状态（packed 路径自己维护：0=COMMON 1=COPY_DEST 2=UAV 3=COPY_SOURCE）
+    uint32_t wire_state[16] = {};
     Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> heap;
     // ★ 2026-12-13（**最后一个共享资源**）：TileLen 被 encode shader **写入**
     //   （fr_codec.hlsl:337 `TileLen[tile] = ...`），原来只有一份 ⇒ 每帧 MV+DP 两次
@@ -82,8 +87,13 @@ struct FrCodecGpu {
     bool encode(ID3D12GraphicsCommandList* cl, ID3D12Resource* srcTex, uint32_t srcState,
                 ID3D12Resource* slotBuf, uint32_t w, uint32_t h, bool isDepth,
                 bool final_copy = true);
+    // ★ 2026-12-14（packed wire）：紧凑打包 encode（同上，但布局为 header+offsets+lens+data；
+    //   outBuf 的 word0 由 zero16 清 0；若给 hdrRb，则同一 list 末尾把 16B header 拷过去）。
+    bool encode_packed(ID3D12GraphicsCommandList* cl, ID3D12Resource* srcTex, uint32_t srcState,
+                       ID3D12Resource* outBuf, uint32_t w, uint32_t h, bool isDepth,
+                       ID3D12Resource* zero16, ID3D12Resource* hdrRb);
     bool decode(ID3D12GraphicsCommandList* cl, ID3D12Resource* slotBuf, ID3D12Resource* dstTex,
-                uint32_t w, uint32_t h, bool isDepth);
+                uint32_t w, uint32_t h, bool isDepth, bool packed = false);
 };
 
 
@@ -218,8 +228,11 @@ inline bool rs_dec(ID3D12Device* dev, ID3D12RootSignature** out) {
 
 inline bool make_pso(ID3D12Device* dev, ID3D12RootSignature* rs, const std::string& src,
                      const char* entry, bool depth, ID3D12PipelineState** out, std::string* err) {
-    D3D_SHADER_MACRO m[2]{};
-    if (depth) { m[0].Name = "DEPTH32"; m[0].Definition = "1"; }
+    D3D_SHADER_MACRO m[3]{};
+    const bool packed = (entry != nullptr && std::string(entry).find("Packed") != std::string::npos);
+    uint32_t mi = 0u;
+    if (depth) { m[mi].Name = "DEPTH32"; m[mi].Definition = "1"; ++mi; }
+    if (packed) { m[mi].Name = "PACKED_WIRE"; m[mi].Definition = "1"; ++mi; }
     Microsoft::WRL::ComPtr<ID3DBlob> cs, e;
     // ★★ 2026-12-13（**发布路径零动态编译**，与仓库其它 shader 一致）：
     //   · 先加载**构建期 CSO**（`shaders/fr_decode.cso` / `fr_decode32.cso` /
@@ -231,8 +244,10 @@ inline bool make_pso(ID3D12Device* dev, ID3D12RootSignature* rs, const std::stri
     //   运行时编译 6 秒 hung、fxc CSO 撑到 84 秒，两者行为根本不同。
     {
         const bool enc = (entry != nullptr && entry[0] == 'E');
-        const char* nm = enc ? (depth ? "fr_encode32" : "fr_encode")
-                             : (depth ? "fr_decode32" : "fr_decode");
+        const char* nm = enc ? (packed ? (depth ? "fr_encodep32" : "fr_encodep")
+                                       : (depth ? "fr_encode32" : "fr_encode"))
+                             : (packed ? (depth ? "fr_decodep32" : "fr_decodep")
+                                       : (depth ? "fr_decode32" : "fr_decode"));
         void* data = nullptr;
         size_t sz = 0;
         if (mgpu::fg::cso_load(nm, &data, &sz) && data != nullptr && sz > 0) {
@@ -348,6 +363,12 @@ inline bool FrCodecGpu::init(ID3D12Device* d, const std::string& hlsl, std::stri
         !fr_detail::make_pso(dev.Get(), rs_dec.Get(), hlsl, "Decode", true, dec_dp.GetAddressOf(), err)) {
         return false;
     }
+    // ★ 2026-12-14（packed wire）：可选加载；CSO 不在就 packed_ready=false（调用方回退旧格式）。
+    packed_ready =
+        fr_detail::make_pso(dev.Get(), rs_enc.Get(), hlsl, "EncodePacked", false, encp_mv.GetAddressOf(), nullptr) &&
+        fr_detail::make_pso(dev.Get(), rs_enc.Get(), hlsl, "EncodePacked", true, encp_dp.GetAddressOf(), nullptr) &&
+        fr_detail::make_pso(dev.Get(), rs_dec.Get(), hlsl, "DecodePacked", false, decp_mv.GetAddressOf(), nullptr) &&
+        fr_detail::make_pso(dev.Get(), rs_dec.Get(), hlsl, "DecodePacked", true, decp_dp.GetAddressOf(), nullptr);
     D3D12_DESCRIPTOR_HEAP_DESC hd{};
     hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
     hd.NumDescriptors = 5u * kRing;
@@ -512,10 +533,132 @@ inline bool FrCodecGpu::encode(ID3D12GraphicsCommandList* cl, ID3D12Resource* sr
     return true;
 }
 
+// ★ 2026-12-14（packed wire）：紧凑打包 encode。outBuf 布局（u32 字）：
+//   [total][tiles][rsv][rsv][off[T]][len[T]][tile blocks...]
+//   · 调用方须给 zero16（16B 全 0 upload buffer）——先清 word0（atomic 计数器）；
+//   · 给 hdrRb 时，同一 list 末尾把 16B header 拷过去，host 等 g_copy_done 后读 total；
+//   · outBuf 的状态由 wire_state[si] 自己跟踪（0=COMMON/1=COPY_DEST/2=UAV/3=COPY_SOURCE）。
+inline bool FrCodecGpu::encode_packed(ID3D12GraphicsCommandList* cl, ID3D12Resource* srcTex,
+                                      uint32_t srcState, ID3D12Resource* outBuf,
+                                      uint32_t w, uint32_t h, bool isDepth,
+                                      ID3D12Resource* zero16, ID3D12Resource* hdrRb) {
+    if (!ready || !packed_ready || cl == nullptr || srcTex == nullptr || outBuf == nullptr ||
+        zero16 == nullptr) {
+        return false;
+    }
+    fr_detail::dred_marker(cl, isDepth ? 0x1102ull : 0x1101ull);
+    const uint32_t rg = ring++;
+    const uint32_t slot = rg % kRing;
+    const uint32_t si = rg % 16u;
+    if (!fr_detail::ensure_tilelen(*this, si, static_cast<uint32_t>(tiles(w, h)))) { return false; }
+    const UINT inc = dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    D3D12_CPU_DESCRIPTOR_HANDLE cpu = heap->GetCPUDescriptorHandleForHeapStart();
+    cpu.ptr += static_cast<size_t>(slot) * 5u * inc;
+    D3D12_GPU_DESCRIPTOR_HANDLE gpu = heap->GetGPUDescriptorHandleForHeapStart();
+    gpu.ptr += static_cast<uint64_t>(slot) * 5u * inc;
+    {
+        D3D12_SHADER_RESOURCE_VIEW_DESC v{};
+        const DXGI_FORMAT src_fmt = srcTex->GetDesc().Format;
+        v.Format = (src_fmt == DXGI_FORMAT_R32_TYPELESS) ? DXGI_FORMAT_R32_FLOAT
+                 : (src_fmt == DXGI_FORMAT_R16G16_TYPELESS) ? DXGI_FORMAT_R16G16_FLOAT
+                 : (src_fmt != DXGI_FORMAT_UNKNOWN) ? src_fmt
+                 : (isDepth ? DXGI_FORMAT_D32_FLOAT : DXGI_FORMAT_R16G16_FLOAT);
+        v.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+        v.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        v.Texture2D.MipLevels = 1;
+        dev->CreateShaderResourceView(srcTex, &v, cpu);
+    }
+    {
+        D3D12_CPU_DESCRIPTOR_HANDLE d2 = cpu; d2.ptr += inc;
+        D3D12_UNORDERED_ACCESS_VIEW_DESC v{};
+        v.Format = DXGI_FORMAT_R32_TYPELESS;
+        v.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+        v.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
+        v.Buffer.NumElements = static_cast<UINT>(outBuf->GetDesc().Width / 4ull);
+        dev->CreateUnorderedAccessView(outBuf, nullptr, &v, d2);
+    }
+    {
+        D3D12_CPU_DESCRIPTOR_HANDLE d3 = cpu; d3.ptr += 2u * inc;
+        D3D12_UNORDERED_ACCESS_VIEW_DESC v{};
+        v.Format = DXGI_FORMAT_UNKNOWN;
+        v.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+        v.Buffer.NumElements = tilelen_tiles[si];
+        v.Buffer.StructureByteStride = 4;
+        dev->CreateUnorderedAccessView(tilelen[si].Get(), nullptr, &v, d3);
+    }
+    D3D12_RESOURCE_STATES srv_state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    if ((srcTex->GetDesc().Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) != 0) {
+        srv_state = static_cast<D3D12_RESOURCE_STATES>(
+            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_DEPTH_READ);
+    }
+    {
+        D3D12_RESOURCE_BARRIER b{};
+        b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        b.Transition.pResource = srcTex;
+        b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+        b.Transition.StateBefore = static_cast<D3D12_RESOURCE_STATES>(srcState);
+        b.Transition.StateAfter = srv_state;
+        cl->ResourceBarrier(1, &b);
+    }
+    static const D3D12_RESOURCE_STATES kWireState[4] = {
+        D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST,
+        D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE };
+    {
+        D3D12_RESOURCE_BARRIER s{};
+        s.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        s.Transition.pResource = outBuf;
+        s.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+        s.Transition.StateBefore = kWireState[wire_state[si] & 3u];
+        s.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
+        cl->ResourceBarrier(1, &s);
+    }
+    cl->CopyBufferRegion(outBuf, 0ull, zero16, 0ull, 16ull);
+    {
+        D3D12_RESOURCE_BARRIER s{};
+        s.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        s.Transition.pResource = outBuf;
+        s.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+        s.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
+        s.Transition.StateAfter  = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+        cl->ResourceBarrier(1, &s);
+    }
+    ID3D12DescriptorHeap* heaps[1] = { heap.Get() };
+    cl->SetDescriptorHeaps(1, heaps);
+    cl->SetComputeRootSignature(rs_enc.Get());
+    cl->SetPipelineState(isDepth ? encp_dp.Get() : encp_mv.Get());
+    const uint32_t cb[6] = { w, h, 1u, tiles_x(w), tiles_y(h), kSlotWords };
+    cl->SetComputeRoot32BitConstants(0, 6, cb, 0);
+    D3D12_GPU_DESCRIPTOR_HANDLE h1 = gpu, h2 = gpu;
+    h1.ptr += inc; h2.ptr += 2u * inc;
+    cl->SetComputeRootDescriptorTable(1, gpu);
+    cl->SetComputeRootDescriptorTable(2, h1);
+    cl->SetComputeRootDescriptorTable(3, h2);
+    cl->Dispatch(static_cast<UINT>(tiles(w, h)), 1u, 1u);
+    D3D12_RESOURCE_BARRIER ub{};
+    ub.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+    ub.UAV.pResource = outBuf;
+    cl->ResourceBarrier(1, &ub);
+    {
+        D3D12_RESOURCE_BARRIER oc{};
+        oc.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        oc.Transition.pResource = outBuf;
+        oc.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+        oc.Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+        oc.Transition.StateAfter  = D3D12_RESOURCE_STATE_COPY_SOURCE;
+        cl->ResourceBarrier(1, &oc);
+        wire_state[si] = 3u;
+    }
+    if (hdrRb != nullptr) {
+        cl->CopyBufferRegion(hdrRb, 0ull, outBuf, 0ull, 16ull);
+    }
+    return true;
+}
+
 // decode：slot（RAW SRV）→ 本地 typed 纹理（UAV），逐位还原编码前的内容。
 inline bool FrCodecGpu::decode(ID3D12GraphicsCommandList* cl, ID3D12Resource* slotBuf,
-                               ID3D12Resource* dstTex, uint32_t w, uint32_t h, bool isDepth) {
-    if (!ready || cl == nullptr || slotBuf == nullptr || dstTex == nullptr) {
+                               ID3D12Resource* dstTex, uint32_t w, uint32_t h, bool isDepth,
+                               bool packed) {
+    if (!ready || (packed && !packed_ready) || cl == nullptr || slotBuf == nullptr || dstTex == nullptr) {
         static int told = 0;
         if (told < 4) {
             ++told;
@@ -574,7 +717,8 @@ inline bool FrCodecGpu::decode(ID3D12GraphicsCommandList* cl, ID3D12Resource* sl
     ID3D12DescriptorHeap* heaps[1] = { heap.Get() };
     cl->SetDescriptorHeaps(1, heaps);
     cl->SetComputeRootSignature(rs_dec.Get());
-    cl->SetPipelineState(isDepth ? dec_dp.Get() : dec_mv.Get());
+    cl->SetPipelineState(packed ? (isDepth ? decp_dp.Get() : decp_mv.Get())
+                                : (isDepth ? dec_dp.Get() : dec_mv.Get()));
     const uint32_t cb[6] = { w, h, 1u, tiles_x(w), tiles_y(h), kSlotWords };
     cl->SetComputeRoot32BitConstants(0, 6, cb, 0);
     D3D12_GPU_DESCRIPTOR_HANDLE h1 = gpu;

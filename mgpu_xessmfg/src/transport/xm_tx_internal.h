@@ -66,6 +66,12 @@ bool            ensure_fr_stage(int stream, uint64_t bytes);
 ID3D12Resource* fr_stage(int stream);
 bool            add_pending_copy(int stream, uint32_t slot, ID3D12Resource* dst,
                                  ID3D12Resource* src, uint64_t bytes);
+bool            add_pending_packed_copy(int stream, uint32_t slot, ID3D12Resource* dst,
+                                        ID3D12Resource* src, uint64_t hdr_bytes,
+                                        ID3D12Resource* hdr_rb);
+// packed wire 需要的一次性小缓冲（DLL 内懒创建）
+ID3D12Resource* packed_zero16();
+ID3D12Resource* packed_hdr_rb(int stream);
 bool            legacy_encode(ID3D12GraphicsCommandList* list, int stage_idx, int stream,
                               uint32_t slot, ID3D12Resource* src, uint32_t src_state,
                               DXGI_FORMAT fmt, ID3D12Resource* dst, uint32_t w, uint32_t h);

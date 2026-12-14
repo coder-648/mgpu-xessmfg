@@ -535,6 +535,51 @@ bool add_pending_copy(int stream, uint32_t slot, ID3D12Resource* dst,
     if (src == nullptr) { return false; }
     return stage::add_copy(stream, slot, dst, bytes, src);
 }
+bool add_pending_packed_copy(int stream, uint32_t slot, ID3D12Resource* dst,
+                             ID3D12Resource* src, uint64_t hdr_bytes,
+                             ID3D12Resource* hdr_rb) {
+    if (src == nullptr) { return false; }
+    return stage::add_packed_copy(stream, slot, dst, src, hdr_bytes, hdr_rb);
+}
+
+// ★ 2026-12-14（packed wire）：16B 全 0 的 upload buffer（清 header 计数器）+ 每流 16B readback。
+ID3D12Resource* packed_zero16() {
+    static ComPtr<ID3D12Resource> s_zero;
+    if (s_zero || g_dev == nullptr) { return s_zero.Get(); }
+    D3D12_HEAP_PROPERTIES hp{}; hp.Type = D3D12_HEAP_TYPE_UPLOAD;
+    D3D12_RESOURCE_DESC bd{};
+    bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    bd.Width = 64ull; bd.Height = 1; bd.DepthOrArraySize = 1; bd.MipLevels = 1;
+    bd.Format = DXGI_FORMAT_UNKNOWN; bd.SampleDesc.Count = 1;
+    bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    if (FAILED(g_dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &bd,
+            D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&s_zero)))) {
+        return nullptr;
+    }
+    void* p = nullptr;
+    const D3D12_RANGE rr{ 0, 64 };
+    if (SUCCEEDED(s_zero->Map(0, &rr, &p)) && p != nullptr) {
+        std::memset(p, 0, 64);
+        s_zero->Unmap(0, nullptr);
+    }
+    return s_zero.Get();
+}
+ID3D12Resource* packed_hdr_rb(int stream) {
+    static ComPtr<ID3D12Resource> s_rb[2];
+    if (stream < 0 || stream > 1 || g_dev == nullptr) { return nullptr; }
+    if (s_rb[stream]) { return s_rb[stream].Get(); }
+    D3D12_HEAP_PROPERTIES hp{}; hp.Type = D3D12_HEAP_TYPE_READBACK;
+    D3D12_RESOURCE_DESC bd{};
+    bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    bd.Width = 64ull; bd.Height = 1; bd.DepthOrArraySize = 1; bd.MipLevels = 1;
+    bd.Format = DXGI_FORMAT_UNKNOWN; bd.SampleDesc.Count = 1;
+    bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    if (FAILED(g_dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &bd,
+            D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&s_rb[stream])))) {
+        return nullptr;
+    }
+    return s_rb[stream].Get();
+}
 bool legacy_encode(ID3D12GraphicsCommandList* list, int stage_idx, int stream, uint32_t slot,
                    ID3D12Resource* src, uint32_t src_state, DXGI_FORMAT fmt,
                    ID3D12Resource* dst, uint32_t w, uint32_t h) {

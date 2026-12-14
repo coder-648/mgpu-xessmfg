@@ -165,21 +165,24 @@ proto  pct | out/s | 渲染卡: enc_mv enc_dp enc_h dma wait | GPU work_p50/p95 
 
 ### 7.3 仍未完成
 
-- **Phase 1 实测**：已完成（见 §8，两轮：修复前/修复后 + Phase 2 数据）。
+- **Phase 1 实测**：已完成（见 §8，多轮复测）。
 - **Phase 2 首刀**：生产者编码段 + 消费者 conv/dec_up2/hud/pres_* 已落地（§4.4）；
   仍缺 `dma_us`（COPY 队列独立 heap）、`tx_bytes`、`dec_mv/dec_dp` 按 lane 拆分。
 - **rs 假失败**：已修并复测（`fail_rows=0`，§8.1-6）。
+- **fr packed wire**：已落地（§8.4），写侧 −56%/−38%；**读侧仍整槽**，端到端 bit-exact 待补。
 
 ### 7.4 下一步
 
-1. **补 `dma_us` / `tx_bytes`**：DMA 在 COPY 队列，需独立 query heap（跨队列时间戳要用
-   `GetClockCalibration` 校准）或在 `add_pending_copy` 里按字节/带宽估算；`tx_bytes`
-   直接在 `[tx]` 累加实际拷贝字节。
-2. **解码按 lane 拆**：在 `copy_to_local` 的 mv/dp/patch 路径各插一对 stamp（同一 prep 列表），
-   汇总成 `dec_mv/dec_dp/dec_patch`；现在的 `dec_up2` 是合并值。
-3. **fr100 的 CPU 代价**：`rec_avg` 250 µs 值得单独看（编码 dispatch 数/状态转换），
-   若能把记录成本降下来，fr100 的 pub 有希望回到 58+。
-4. 新增对照只改 `matrix.tsv` + `run_matrix_win.py` 的 `CASES`（两处保持一致）。
+1. **消费端读侧也按 total 拷**：现在消费者仍 `CopyBufferRegion(priv, 0, slot, 0, 整槽)`；
+   要让 PCIe 总流量一起降，需要先从 header 拿 total（小 readback + 有界等待，
+   或让 consumer 的 copy 由 GPU 间接决定），再只拷 `header + total*4`。
+2. **端到端 bit-exact**：给 `fr_codec_bench` 加 packed 入口（或写一个小的 roundtrip 用例）
+   验证 `DecodePacked(EncodePacked(x)) == x`；当前只有 diag3/无移除/稳定运行。
+3. **fr packed 的额外成本**：fr100 编码段 296→386 µs（atomic 打包 + 每帧 encode 同步等待），
+   `pub` 56.2→54.7；优化方向：把 header readback 改成上一帧流水（免每帧等），
+   或减少 tile 级 atomic 竞争（per-block 计数）。
+4. **补 `dma_us` / `dec_mv/dec_dp` 分 lane**（§4.4 未实现项）。
+5. 新增对照只改 `matrix.tsv` + `run_matrix_win.py` 的 `CASES`（两处保持一致）。
 
 ```bash
 # 复现台（已实测过一次）
@@ -285,3 +288,38 @@ fr 的 `enc`/`dec` 成本是白付的（fr100 `mv_seg+dp_seg` 296+286 µs/帧 vs
 2. 消费者 decode shader 按 offset/length 取 tile（不能再用固定 258-word stride）；
 3. 收益预期：PCIe 流量 −56%（100%）/ 同比例缩小；但**帧率收益要等显示卡不再是瓶颈**
    才看得到（当前 50% 或 auto 更有机会；100% 要先降 `dec_up2`/`conv`）。
+
+### 8.4 packed wire 落地与复测（2026-12-14）
+
+**实现**（`MGPU_FR_PACKED=0` 可回退旧线格式；默认在 CSO 存在时启用）：
+- 线格式：`[u32 total][u32 tiles][u32 rsv][u32 rsv][u32 off[T]][u32 len[T]][tile blocks...]`
+  （每 tile 的块字节与原格式相同，只是基址由 `off[t]` 决定）。
+- Shader：`fr_codec.hlsl` 新增 `EncodePacked`/`DecodePacked`（编译宏 `PACKED_WIRE=1`，
+  生成 `fr_encodep(.32)/fr_decodep(.32).cso`）。编码用 `InterlockedAdd(word0, words)`
+  分配紧凑偏移并写 offset/len 表；解码按 offset 取块。
+- 生产端：dispatch 前用 16B 全 0 upload buffer 清 `word0`；同 list 末尾把 16B header
+  拷到 readback；`submit_streams` 等本帧 `g_copy_done`（有界 100ms）读 `total`，
+  把 DMA 长度设为 `align512(16 + tiles*8 + total*4)`，并把 `bytes(b_mv/b_dp)` 改成
+  **真实 DMA 字节**（perf 里的 BW 现在是线上字节）。
+- 消费端：`fr_decode_packed` 同开关；**读侧仍整槽拷贝**（未改，见下）。
+
+**复测（同一套 8 组矩阵，44s/项；8/8 优雅收尾、0 设备移除）**：
+
+| 配置 | 帧 DMA 字节（前 → 后） | BW GB/s（前 → 后） | out/s（前 → 后） | pub/s |
+|---|---|---|---|---|
+| fr 100% | 76.9 → **33.7 MB**（−56%） | 4.32 → **1.84** | 72.6 → 69.3 | 56.2 → 54.7 |
+| fr 50% | 25.5 → **15.9 MB**（−38%） | 1.53 → **0.95** | 98.1 → 100.1 | 60 → 60 |
+
+细节：fr100 每流 DMA = mv **11.48 MB** + dp **13.92 MB** + H 8.32 MB（原 34.28×2）；
+fr50 = 3.71 + 3.86 + 8.32 MB。编码段 GPU 从 296/286 涨到 386/377 µs/帧
+（atomic + 打包写），但远小于显示卡 `dec_up2`/`pres_exec`。
+
+**结论**：
+1. **"压缩→省带宽"现在成立**：跨卡**写**字节按压缩后长度走，fr100 −56%、fr50 −38%；
+2. **帧率没涨（fr100 略降）**：与 §8.1 预判一致——100% 时显示卡 GPU 已饱和
+   （`pres_exec` 19.5 ms/批），省 PCIe 不改变 `out`；fr 自己的 encode/decode 反而更贵；
+   想拿回帧率要降 `dec_up2`（pct）或减 XeFG/conv。
+3. **读侧还没省**：消费者仍把整槽（34 MB）从共享槽拷到本地，PCIe 总流量
+   ≈ 写 + 读；下一步要让消费者也只读 `header + total*4`（需 header 读回或间接拷贝）。
+4. 正确性：diag3 `nonzero=4096`、无设备移除、循环 44s 稳定；**逐位 bit-exact 端到端
+   校验**尚未做（bench 仍测旧固定格式入口），列在 §7.4。
