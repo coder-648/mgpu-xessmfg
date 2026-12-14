@@ -86,7 +86,7 @@ struct FrCodecGpu {
     //                    COPY 引擎写，见 lock_frame “3D 引擎不发这次跨卡写”）
     bool encode(ID3D12GraphicsCommandList* cl, ID3D12Resource* srcTex, uint32_t srcState,
                 ID3D12Resource* slotBuf, uint32_t w, uint32_t h, bool isDepth,
-                bool final_copy = true);
+                bool final_copy = true, bool leave_common = false);
     // ★ 2026-12-14（packed wire）：紧凑打包 encode（同上，但布局为 header+offsets+lens+data；
     //   outBuf 的 word0 由 zero16 清 0；若给 hdrRb，则同一 list 末尾把 16B header 拷过去）。
     bool encode_packed(ID3D12GraphicsCommandList* cl, ID3D12Resource* srcTex, uint32_t srcState,
@@ -385,7 +385,8 @@ inline bool FrCodecGpu::init(ID3D12Device* d, const std::string& hlsl, std::stri
 //   调用方负责：slotBuf 两端 desc 一致、状态为 COMMON、编码在同一 list 上。
 inline bool FrCodecGpu::encode(ID3D12GraphicsCommandList* cl, ID3D12Resource* srcTex,
                                uint32_t srcState, ID3D12Resource* slotBuf,
-                               uint32_t w, uint32_t h, bool isDepth, bool final_copy) {
+                               uint32_t w, uint32_t h, bool isDepth, bool final_copy,
+                               bool leave_common) {
     if (!ready || cl == nullptr || srcTex == nullptr || slotBuf == nullptr) { return false; }
     fr_detail::dred_marker(cl, isDepth ? 0x1002ull : 0x1001ull);   // DRED: encode
     const uint32_t rg   = ring++;
@@ -490,7 +491,9 @@ inline bool FrCodecGpu::encode(ID3D12GraphicsCommandList* cl, ID3D12Resource* sr
         oc.Transition.pResource = outBuf;
         oc.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
         oc.Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-        oc.Transition.StateAfter  = D3D12_RESOURCE_STATE_COPY_SOURCE;
+        // ★ 2026-12-14（fr_direct）：直写共享槽后回到 COMMON（跨适配器共享资源的规范状态）
+        oc.Transition.StateAfter  = leave_common ? D3D12_RESOURCE_STATE_COMMON
+                                                 : D3D12_RESOURCE_STATE_COPY_SOURCE;
         cl->ResourceBarrier(1, &oc);
         return true;   // 跨卡槽的写交给 COPY 引擎（生产端 PendingCopy）
     }

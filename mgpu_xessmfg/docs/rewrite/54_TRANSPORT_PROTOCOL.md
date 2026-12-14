@@ -12,7 +12,9 @@ TransportKind
   kTpResample   = 3   升降采样纹理槽（显式降级；degraded=1）
 
 TransportLane（每条流独立）
-  kLaneUnknown=0（老生产者→消费者退回 env） / kLaneLegacyCodec=1 / kLaneFrCodec=2 / kLaneRawTexture=3
+  kLaneUnknown=0（老生产者→消费者退回 env） / kLaneLegacyCodec=1 / kLaneFrCodec=2 /
+  kLaneRawTexture=3 / kLaneRawBuffer=4 /
+  kLaneFrCodecDirect=5（★ 2026-12-14：fr 直写/直读共享槽，lock_frame 式，无 staging/DMA）
 
 TransportSpec { magic, kind, mv_lane, dp_lane, ui_lane, mv_pct, slots, flags, crc }
   · mv_pct/slots 的 0 = "用生产者默认"

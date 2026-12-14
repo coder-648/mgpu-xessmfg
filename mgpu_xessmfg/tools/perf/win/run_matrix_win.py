@@ -43,6 +43,13 @@ CASES = [
                               "MGPU_MV_SCALE_PCT": "50"}, "4/4/4"),
     ("07_rs_50", "rs", 50, {"MGPU_TRANSPORT_MODE": "resample", "MGPU_FR_CODEC": "0",
                             "MGPU_MV_SCALE_PCT": "50"}, "3/3/3"),
+    # ★ 2026-12-14：lock_frame 式 fr——UAV 直写共享槽 + 直读共享槽解码（无 staging/DMA）
+    ("08_fr_direct_50", "fr_direct", 50, {"MGPU_FR_CODEC": "1", "MGPU_MV_IMPL": "fr_direct",
+                                         "MGPU_DP_IMPL": "fr_direct",
+                                         "MGPU_MV_SCALE_PCT": "50"}, "5/5/4"),
+    ("09_fr_direct_100", "fr_direct", 100, {"MGPU_FR_CODEC": "1", "MGPU_MV_IMPL": "fr_direct",
+                                           "MGPU_DP_IMPL": "fr_direct",
+                                           "MGPU_MV_SCALE_PCT": "100"}, "5/5/4"),
 ]
 
 # 每项开始前从环境里剔除，避免上一项/调用者 shell 污染

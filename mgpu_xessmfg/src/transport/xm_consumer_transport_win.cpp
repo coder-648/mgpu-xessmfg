@@ -281,6 +281,7 @@ bool XmConsumer::copy_to_local(uint32_t slot, ID3D12GraphicsCommandList* cl, uin
         const uint32_t lane = fr_dp ? c_->streams[xm::kStreamDepth].lane
                                     : c_->streams[xm::kStreamMv].lane;
         const bool use_fr = (lane == mgpu::fg::xm::kLaneFrCodec) ||
+                            (lane == mgpu::fg::xm::kLaneFrCodecDirect) ||
                             (lane == mgpu::fg::xm::kLaneUnknown &&
                              mgpu::fg::fr_enabled(fr_dp ? 1 : 0));
         if (!use_fr && (!codec.init(dev_) || !codec.supports_typed(f))) {
@@ -347,6 +348,14 @@ bool XmConsumer::copy_to_local(uint32_t slot, ID3D12GraphicsCommandList* cl, uin
                     // ★★ 2026-12-13：**不直接读跨进程共享内存**（注释里一直是这么写的，
                     //   但代码没实现）。先把共享槽 COPY 到消费端**私有 buffer**，再从私有
                     //   buffer 解码。直接对共享资源做 raw SRV 读在 AMD 上会挂起。
+                    const bool direct = (lane == mgpu::fg::xm::kLaneFrCodecDirect);
+                    ID3D12Resource* codec_src = src_buf;
+                    if (direct) {
+                        // ★ 2026-12-14（fr_direct / lock_frame 式）：直接对共享槽做 raw SRV 读
+                        //   （槽由生产者直写并留在 COMMON）。不再拷到消费端私有 buffer。
+                        B(src_buf, D3D12_RESOURCE_STATE_COMMON,
+                          D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                    } else {
                     const uint64_t nb = src_buf->GetDesc().Width;
                     if (priv == nullptr || priv->GetDesc().Width < nb) {
                         priv.Reset();
@@ -369,6 +378,8 @@ bool XmConsumer::copy_to_local(uint32_t slot, ID3D12GraphicsCommandList* cl, uin
                     L->CopyBufferRegion(priv.Get(), 0, src_buf, 0, nb);
                     B(priv.Get(), D3D12_RESOURCE_STATE_COPY_DEST,
                       D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                    codec_src = priv.Get();
+                    }
                     // ★★ 2026-12-13（**消费端把 GPU 挂死的直接原因**）：fr codec 按设计
                     //   **只放 UAV barrier、不转状态**（fr_codec_win.h），所以解码前必须自己
                     //   把目标转到 UNORDERED_ACCESS。以前没转：scratch 实际是 COMMON，
@@ -378,11 +389,16 @@ bool XmConsumer::copy_to_local(uint32_t slot, ID3D12GraphicsCommandList* cl, uin
                     B(scratch.Get(), D3D12_RESOURCE_STATE_COMMON,
                       D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
                     // ★ 2026-12-14（packed wire）：与生产端同一开关；消费端按 compact 解码。
-                    const bool pk = mgpu::fg::fr_packed_ready(dev_);
+                    //   fr_direct 走旧固定 stride（lock_frame 线格式），不能走 packed。
+                    const bool pk = !direct && mgpu::fg::fr_packed_ready(dev_);
                     const bool dec_ok = pk
-                        ? mgpu::fg::fr_decode_packed(L, dev_, priv.Get(), scratch.Get(), w, h, fr_dp)
-                        : mgpu::fg::fr_decode(L, dev_, priv.Get(), scratch.Get(), w, h, fr_dp);
+                        ? mgpu::fg::fr_decode_packed(L, dev_, codec_src, scratch.Get(), w, h, fr_dp)
+                        : mgpu::fg::fr_decode(L, dev_, codec_src, scratch.Get(), w, h, fr_dp);
                     if (!dec_ok) { return; }
+                    if (direct) {
+                        B(src_buf, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                          D3D12_RESOURCE_STATE_COMMON);
+                    }
                     {
                         D3D12_RESOURCE_BARRIER u{};
                         u.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;

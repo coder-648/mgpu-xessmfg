@@ -41,6 +41,7 @@ enum TransportLane : uint32_t {
     kLaneFrCodec      = 2,
     kLaneRawTexture   = 3,   // 共享纹理槽（直接 2D 纹理）
     kLaneRawBuffer    = 4,   // ★ 2026-12-14：raw 以 **buffer** 承载（任意尺寸都安全）
+    kLaneFrCodecDirect = 5,  // ★ 2026-12-14：lock_frame 式 fr——UAV 直写共享槽 / 直读共享槽解码（无 staging/DMA）
 };
 
 inline constexpr uint32_t kTpMagic = 0x4D525054u;   // 'TPRM'
@@ -63,6 +64,7 @@ enum StreamProtocol : uint32_t {
 enum StreamImpl : uint32_t {
     kImplLegacy = 0,     // 旧 LosslessCodecGpu
     kImplFr     = 1,     // fr_codec（CSO）
+    kImplFrDirect = 2,   // ★ 2026-12-14：fr_codec 直写/直读共享槽（lock_frame 式，无 staging/DMA）
 };
 
 // 一条流的完整描述（消费者决定：协议、编码器实现、尺寸/比例、槽数、标志）。
@@ -107,13 +109,16 @@ inline bool plan_validate(TransportPlan& p) {
     return (want == 0u) || (want == got);
 }
 inline bool plan_valid_proto(uint32_t p) { return p >= kSpCodec && p <= kSpResample; }
-inline bool plan_valid_impl(uint32_t i) { return i == kImplLegacy || i == kImplFr; }
+inline bool plan_valid_impl(uint32_t i) {
+    return i == kImplLegacy || i == kImplFr || i == kImplFrDirect;
+}
 
 // ---- 端到端对齐：规范的 lane 映射 + 语义校验 + 规范化字符串 -----------------
 //   生产者与消费者**都**用这一份规则：lane 由 (protocol, impl) 唯一决定，
 //   两边日志打印同一个 plan_format() 字符串，机械 diff 即可确认对齐。
 inline uint32_t plan_lane(const StreamSpec& s) {
     if (s.protocol == kSpCodec) {
+        if (s.impl == kImplFrDirect) { return kLaneFrCodecDirect; }
         return (s.impl == kImplFr) ? kLaneFrCodec : kLaneLegacyCodec;
     }
     if (s.protocol == kSpRawTexture) { return kLaneRawBuffer; }  // raw 统一 buffer 承载
@@ -185,6 +190,8 @@ inline StreamProtocol sp_from_name(const char* v, StreamProtocol def) {
 inline StreamImpl impl_from_name(const char* v, StreamImpl def) {
     if (v == nullptr || v[0] == '\0') { return def; }
     if (plan_stricmp(v, "fr") == 0) { return kImplFr; }
+    if (plan_stricmp(v, "fr_direct") == 0 || plan_stricmp(v, "frdirect") == 0 ||
+        plan_stricmp(v, "frd") == 0) { return kImplFrDirect; }
     if (plan_stricmp(v, "legacy") == 0 || plan_stricmp(v, "lossless") == 0) { return kImplLegacy; }
     return def;
 }
@@ -301,6 +308,8 @@ inline TransportLane tp_parse_lane(const char* v, TransportLane def) {
     if (v == nullptr || v[0] == '\0') { return def; }
     if (plan_stricmp(v, "legacy") == 0 || plan_stricmp(v, "lossless") == 0) { return kLaneLegacyCodec; }
     if (plan_stricmp(v, "fr") == 0 || plan_stricmp(v, "frcodec") == 0) { return kLaneFrCodec; }
+    if (plan_stricmp(v, "fr_direct") == 0 || plan_stricmp(v, "frdirect") == 0 ||
+        plan_stricmp(v, "frd") == 0) { return kLaneFrCodecDirect; }
     if (plan_stricmp(v, "raw") == 0 || plan_stricmp(v, "texture") == 0) { return kLaneRawTexture; }
     return def;
 }

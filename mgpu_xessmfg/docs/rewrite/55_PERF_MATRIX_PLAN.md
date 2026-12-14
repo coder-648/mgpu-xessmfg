@@ -170,19 +170,20 @@ proto  pct | out/s | 渲染卡: enc_mv enc_dp enc_h dma wait | GPU work_p50/p95 
   仍缺 `dma_us`（COPY 队列独立 heap）、`tx_bytes`、`dec_mv/dec_dp` 按 lane 拆分。
 - **rs 假失败**：已修并复测（`fail_rows=0`，§8.1-6）。
 - **fr packed wire**：已落地（§8.4），写侧 −56%/−38%；**读侧仍整槽**，端到端 bit-exact 待补。
+- **fr_direct（lock_frame 式直写/直读）**：已作为新协议 lane=5 落地并实测（§8.5）：
+  NV 渲染→AMD 显示方向 44s×2 稳定，100% out 88.2 / 50% out 107.4；AMD 当渲染卡的反向未测。
 
 ### 7.4 下一步
 
-1. **消费端读侧也按 total 拷**：现在消费者仍 `CopyBufferRegion(priv, 0, slot, 0, 整槽)`；
-   要让 PCIe 总流量一起降，需要先从 header 拿 total（小 readback + 有界等待，
-   或让 consumer 的 copy 由 GPU 间接决定），再只拷 `header + total*4`。
-2. **端到端 bit-exact**：给 `fr_codec_bench` 加 packed 入口（或写一个小的 roundtrip 用例）
-   验证 `DecodePacked(EncodePacked(x)) == x`；当前只有 diag3/无移除/稳定运行。
-3. **fr packed 的额外成本**：fr100 编码段 296→386 µs（atomic 打包 + 每帧 encode 同步等待），
-   `pub` 56.2→54.7；优化方向：把 header readback 改成上一帧流水（免每帧等），
-   或减少 tile 级 atomic 竞争（per-block 计数）。
-4. **补 `dma_us` / `dec_mv/dec_dp` 分 lane**（§4.4 未实现项）。
-5. 新增对照只改 `matrix.tsv` + `run_matrix_win.py` 的 `CASES`（两处保持一致）。
+1. **反向硬件验证**：`HARNESS_GPU_VENDOR=0x1002`（AMD 渲染卡）跑 08/09，确认直写/直读在 AMD
+   当生产者时是否仍稳定（此前挂起印象针对的就是这个方向）。
+2. **`fr_direct` 的真实字节**：像 lock_frame 一样 1 Hz 读回 `TileLen` 求 `Σlen`（`fr: coded X MB/frame`），
+   并把 `b_mv/b_dp` 指标改成 actual；再决定是否让 `fr_direct` 成为默认无损 lane。
+3. **端到端 bit-exact**：给 `fr_codec_bench` 加 packed/direct 入口（或小 roundtrip 用例），
+   验证 `Decode(Encode(x)) == x`（当前只有 diag3/nonzero/稳定运行）。
+4. **消费端读侧**（针对 staged fr）：如需保留 packed 方案，让 consumer 只拷 `header+total*4`。
+5. **补 `dma_us` / `dec_mv/dec_dp` 分 lane**（§4.4 未实现项）。
+6. 新增对照只改 `matrix.tsv` + `run_matrix_win.py` 的 `CASES`（两处保持一致）。
 
 ```bash
 # 复现台（已实测过一次）
@@ -323,3 +324,47 @@ fr50 = 3.71 + 3.86 + 8.32 MB。编码段 GPU 从 296/286 涨到 386/377 µs/帧
    ≈ 写 + 读；下一步要让消费者也只读 `header + total*4`（需 header 读回或间接拷贝）。
 4. 正确性：diag3 `nonzero=4096`、无设备移除、循环 44s 稳定；**逐位 bit-exact 端到端
    校验**尚未做（bench 仍测旧固定格式入口），列在 §7.4。
+
+### 8.5 新协议 `fr_direct`：lock_frame 式直写/直读共享槽（2026-12-14）
+
+**动机**：lock_frame 的无损码流不走 staging/DMA——encode 用 **UAV 直接写跨卡共享槽**，
+decode 用 **raw SRV 直接读共享槽**。这样跨卡字节 ≈ 实际用到的压缩字节（写/读都不扫空洞），
+且省掉两段拷贝引擎操作；代价是 GPU 里的跨适配器访存变慢。
+
+**接入**（新协议，不是开关）：
+- `StreamImpl` 新增 `kImplFrDirect=2`；`TransportLane` 新增 `kLaneFrCodecDirect=5`；
+  `plan_lane()` 映射 impl=2 → lane=5；env：`MGPU_MV_IMPL=fr_direct` / `MGPU_DP_IMPL=fr_direct`
+  （`MGPU_FR_CODEC=1` 仍要开，否则桥不启用 fr）。
+- 生产端 `xm_tx_codec_win.cpp`：`impl_is_fr_direct` → `fr_encode_direct()`
+  = fr_encode(final_copy=false, **leave_common=true**)：槽 `COMMON→UAV` 直写 → `UAV→COMMON`，
+  **不产生 pending copy**（槽 fence 仍由 `g_copyq` 在 list 完成后 signal）。
+- 消费端 `xm_consumer_transport_win.cpp`：lane=5 → 跳过 `slot→priv` 拷贝，
+  `COMMON→NON_PIXEL_SHADER_RESOURCE` 后直接 `fr_decode`（固定 stride，不走 packed），再还原 COMMON。
+- 线格式 = 旧固定 stride（264 words/tile，`TileLen` 只做长度）；不是 packed 格式。
+
+**复测（同一复现台：渲染卡 RTX 3080 Ti，显示卡 RX 6750 GRE；44 s/项）**：
+| 配置 | out/s | pub/s | P mv_seg+dp_seg | C dec_up2 | pres_exec | drainfail/10s |
+|---|---|---|---|---|---|---|
+| legacy 50% | 104.5 | 60.0 | 50 µs | 499 | 12670 | 1 |
+| fr packed 50% | 100.1 | 60.0 | 203 µs | 653 | 12608 | 4 |
+| **fr_direct 50%** | **107.4** | 60.0 | 874 µs | **356** | 13298 | 6 |
+| legacy 100% | 77.9 | 58.9 | 181 µs | 6094 | 14965 | 24 |
+| fr packed 100% | 69.3 | 54.7 | 763 µs | 5303 | 19520 | 77 |
+| **fr_direct 100%** | **88.2** | **60.0** | 6251 µs | 4627 | 13994 | 1 |
+
+（seg 单位 µs；`P=按帧`，`C=按批`。`fr_direct` 的 `bytes(b_*)` 仍是槽大小，BW 列不代表线上
+字节；按 bench 压缩比，实际 mv+dp ≈ 25.4 MB(100%) / 7.6 MB(50%)，加上 H 8.32 MB。）
+
+**结论**：
+1. **在这套双卡（NV 渲染 + AMD 显示）上直写/直读共享槽 44s×2 稳定**：0 设备移除、8/8 优雅
+   收尾、diag3 nonzero=4096。此前"AMD 直写/直读会挂"的印象**在本方向（NV→AMD）未复现**；
+   但 AMD 当渲染卡的反向（`HARNESS_GPU_VENDOR=0x1002`）还没测，不能据此推翻旧结论。
+2. **fr_direct 是本轮最快的无损方案**：100% 时 out 88.2（legacy 77.9 / fr packed 69.3），
+   50% 时 107.4（legacy 104.5 / fr packed 100.1）；`acq/pub` 0.74 / 0.90。
+3. **代价在 GPU 时间**：encode 直写跨卡使 P 段从 0.76 ms 涨到 6.25 ms/帧（100%）；
+   decode 直读使 `dec_up2` 从 5303 降到 4627 µs/批（省了整槽 COPY）——总账仍是正的，
+   因为渲染卡 GPU 还有余量而显示卡是瓶颈。
+4. **跨卡字节最少**：写侧 ≈ 压缩后 + H；读侧也只读用到的字（不像 staged 那样整槽读）。
+   粗算 PCIe 总流量（100%）：legacy ≈154 MB/帧，fr packed ≈110 MB，fr_direct ≈59 MB。
+5. 端到端 bit-exact 仍未做（同 §8.4 第 4 点）；`fr_direct` 的 `perf` 字节需改成读 `TileLen`
+   （像 lock_frame 的 `fr: coded X MB/frame`）才能直接看真实带宽。

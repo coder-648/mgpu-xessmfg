@@ -138,6 +138,20 @@ inline bool fr_ready(ID3D12Device* dev) {
     return ok;
 }
 
+// ★ 2026-12-14（fr_direct）：lock_frame 式直写——encode 直接 UAV 写共享槽，槽保持 COMMON；
+//   无 staging、无 DMA。调用方不能再用 packed 解码（线格式是旧固定 stride）。
+inline bool fr_encode_direct(ID3D12GraphicsCommandList* cl, ID3D12Device* dev, ID3D12Resource* src,
+                             uint32_t state, ID3D12Resource* slotBuf, uint32_t w, uint32_t h,
+                             bool depth) {
+    if (!fr_enabled(depth ? 1 : 0)) { return false; }
+    if (!fr_ready(dev)) { return false; }
+    std::lock_guard<std::mutex> gk(fr_lock());
+    const bool ok = fr_codec().encode(cl, src, state, slotBuf, w, h, depth, false, true);
+    static int told = 0;
+    if (ok && told < 3) { ++told; fr_log_line("[fr] encodeDirect %s %ux%u", depth ? "depth" : "mv", w, h); }
+    return ok;
+}
+
 inline bool fr_encode(ID3D12GraphicsCommandList* cl, ID3D12Device* dev, ID3D12Resource* src,
                       uint32_t state, ID3D12Resource* slot, uint32_t w, uint32_t h, bool depth,
                       bool final_copy = true) {   // final_copy=false：只写私有 staging（生产端交给 COPY 引擎）

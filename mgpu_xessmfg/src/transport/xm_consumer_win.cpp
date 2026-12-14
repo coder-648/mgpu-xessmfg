@@ -199,9 +199,9 @@ bool XmConsumer::init(ID3D12Device* device, const wchar_t* /*name*/) {
         const char* nm[3] = { "mv", "dp", "ui" };
         for (uint32_t i = 0; i < 3u && used < sizeof(b); ++i) {
             const xm::XmStreamShared& ss = c_->streams[i];
-            const uint32_t proto = (ss.lane == 1u || ss.lane == 2u) ? 1u
+            const uint32_t proto = (ss.lane == 1u || ss.lane == 2u || ss.lane == 5u) ? 1u
                                  : (ss.lane == 3u || ss.lane == 4u) ? 2u : 0u;
-            const uint32_t impl = (ss.lane == 2u) ? 1u : 0u;
+            const uint32_t impl = (ss.lane == 2u) ? 1u : (ss.lane == 5u ? 2u : 0u);
             const int w = std::snprintf(b + used, sizeof(b) - used,
                                         "%s(p%u i%u %ux%u sl%u L%u)%s", nm[i], proto, impl,
                                         ss.width, ss.height, ss.slots, ss.lane,

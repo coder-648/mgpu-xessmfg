@@ -29,6 +29,14 @@ namespace {
 bool encode_one(const StreamIo& io, uint32_t stream, int stage_idx) {
     if (!plan_ready() || io.list == nullptr || io.src == nullptr) { return false; }
     if (!proto_is_codec(stream)) { return false; }
+    if (impl_is_fr_direct(stream)) {
+        // ★ 2026-12-14（fr_direct / lock_frame 式）：encode 直接 UAV 写跨卡共享槽，
+        //   槽保持 COMMON；不落 staging、不走 DMA（跨卡字节≈实际写的压缩字节）。
+        ID3D12Resource* dst = (stream == kStreamDepth) ? detail::slot_dp(io.slot)
+                                                       : detail::slot_mv(io.slot);
+        return mgpu::fg::fr_encode_direct(io.list, detail::device(), io.src, io.src_state,
+                                          dst, io.w, io.h, stream == kStreamDepth);
+    }
     if (impl_is_fr(stream)) {
         if (!detail::dma_copy_enabled()) { return false; }
         if (!detail::ensure_fr_stage(stage_idx, detail::slot_width(io.slot))) { return false; }

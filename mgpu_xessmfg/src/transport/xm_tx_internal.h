@@ -44,6 +44,7 @@ inline bool proto_is_codec(uint32_t id)       { return proto_is(id, kSpCodec); }
 inline bool proto_is_raw(uint32_t id)         { return proto_is(id, kSpRawTexture); }
 inline bool proto_is_resample(uint32_t id)    { return proto_is(id, kSpResample); }
 inline bool impl_is_fr(uint32_t id)           { return plan_ready() && spec(id).impl == kImplFr; }
+inline bool impl_is_fr_direct(uint32_t id)    { return plan_ready() && spec(id).impl == kImplFrDirect; }
 
 // ---- 一条流的提交上下文（主文件填好；策略文件只做编码/拷贝）----
 struct StreamIo {

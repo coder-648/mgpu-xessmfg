@@ -9,7 +9,7 @@ bat 仍由复现台提供（不复制，避免与出货脚本打架）。
 
 | 文件 | 作用 |
 |---|---|
-| `matrix.tsv` | 7 组矩阵：`tag / proto / pct / env / expect_lanes`（55 §3 的表格，唯一数据源） |
+| `matrix.tsv` | 10 组矩阵（含 08/09 fr_direct）：`tag / proto / pct / env / expect_lanes`（55 §3 的表格，唯一数据源） |
 | `run_matrix.sh` | 按矩阵逐项启动 harness+consumer、计时、优雅关闭、按 run 分目录收日志 |
 | `summarize_matrix.py` | 把每个 run 目录汇总成 55 §5 的两张表 + CSV（Phase 2 有埋点就自动填） |
 | `test_summarize_matrix.py` | 纯 Python 单测（Linux 可跑；合成 CSV 验证口径） |
@@ -92,7 +92,7 @@ Windows 驱动脚本；已镜像到 `E:\mgpu_trackb_test\bench\perf\`：
 |---|---|
 | `win/prod_base.bat` | 渲染卡：`_fr_harness_run.bat` 的底座版（`MGPU_LOG_DIR`/`FR_CODEC`/`TRANSPORT` 可外部覆盖） |
 | `win/cons_base.bat` | 显示卡：`98f_raw.bat` 的底座版（去掉 `TRANSPORT_MODE=raw`，`LOG` 跟随 `MGPU_LOG_DIR`） |
-| `win/run_matrix_win.py` | 7 组矩阵驱动：每项独立 `logs\matrix\<tag>\`、先优雅关消费者、打印实际 `[host] plan` 并对比期望 lane |
+| `win/run_matrix_win.py` | 10 组矩阵驱动：每项独立 `logs\matrix\<tag>\`、先优雅关消费者、打印实际 `[host] plan` 并对比期望 lane |
 
 ```bat
 cd /d E:\mgpu_trackb_test
