@@ -107,8 +107,10 @@ python3 tools/perf/summarize_matrix.py logs/matrix \
 ### 4.3 带宽
 
 `bytes(b_mv b_dp b_h)` 已有（每帧布局字节）。带宽 = `(b_mv+b_dp+b_h) × pub/s`；
-注意 raw/fr 的**实际传输字节**不同（raw=buffer 全帧、fr=压缩后 tile、legacy=压缩码流），
-Phase 2 同时在 `[tx]` 里补一个 `tx_bytes` 计数（按 protocol 累加 `need`/`pc.bytes`）。
+**注意（2026-12-14 实测更正）**：fr/legacy/raw 在线上都是**整槽/固定长度整块**拷贝
+（`CopyBufferRegion(..., pc.bytes)`）：fr 拷 `tiles × 258 × 4`（4K = 33.44 MB/流），
+legacy 拷整槽（`264 words/tile` = 34.28 MB/流），raw 拷 33.23 MB/流。
+**压缩没有变成"少拷"**——详见 §8.3；`tx_bytes` 若要量，应直接累加 `pc.bytes`（当前≈槽字节）。
 
 ## 5. 结果表模板（每协议一行）
 
@@ -239,3 +241,47 @@ python3 tools/perf/summarize_matrix.py logs/matrix --csv logs/matrix/matrix.csv
   两个进程都写过表头；已改成 `fseek(END)` 再判空（旧数据汇总器会跳过坏行）。
 - 消费者 GPU 分段是**按批**的（stamp 包住整批 prep/pres 列表），不要当每帧值直接和
   `P/*` 比较。
+
+### 8.3 为什么 fr 压缩了却没省跨卡带宽（2026-12-14 实测）
+
+**fr 编码器本身确实压缩**（`fr_codec_bench.exe`，4K、10 帧、bit-exact）：
+
+| 流 | raw | coded p50 | 压缩比 p50 | 占用率 |
+|---|---|---|---|---|
+| MV | 31.64 MB | 11.77 MB | **2.69×**（p5 2.20 / p95 3.17） | 36.8% |
+| Depth | 31.64 MB | 12.46 MB | **2.54×**（p5 2.45 / p95 2.73） | 39.0% |
+
+**但传输层没有按 coded 长度拷**：
+- 线格式是**固定 stride**：每个 32×8 tile 固定占 258 words（`fr_codec_win.h:39`），
+  decode 用固定偏移索引；`TileLen` 只记块内有效长度，空洞不会被跳过。
+- 生产者传给 DMA 的字节直接是 `tiles × 258 × 4`（`xm_tx_codec_win.cpp:39-45`），
+  4K = 32400×1032 = **33.44 MB/流**；legacy 更直接，`need = 槽宽`（`xm_tx_encode_win.cpp:96,173`）
+  = 264 words/tile = **34.28 MB/流**；raw = **33.23 MB/流**。
+- DMA 执行 `CopyBufferRegion(dst, 0, src, 0, pc.bytes)`（`xm_present_streams_win.cpp:730`）。
+
+对比（4K、100%）：
+
+| 协议 | mv+dp 实际 DMA | +H | 帧总字节 | 与 raw |
+|---|---|---|---|---|
+| legacy | 34.28×2 | 8.32 | 76.9 MB | +2.8% |
+| fr | 33.44×2 | 8.32 | **75.2 MB** | **+0.6%（比 raw 还大）** |
+| raw | 33.23×2 | 8.32 | 74.8 MB | — |
+| fr 若按 coded | 11.77+12.46 | 8.32 | **32.6 MB** | −56% |
+
+所以：**压缩只发生在 tile 内部，没变成"少拷"**；fr 的 2.7× 压缩率在线上完全没有体现。
+fr 的 `enc`/`dec` 成本是白付的（fr100 `mv_seg+dp_seg` 296+286 µs/帧 vs legacy 95+85；
+显示卡 `dec_up2` 5900 vs 4699 µs/批）。
+
+**为什么"加一点 GPU 换带宽"也没换来帧率**（即使改成变长拷贝）：
+1. 跨卡拷贝不在关键路径：所有 run `starve=0`（消费者从不缺槽）；`wait_p50≈13–15 ms`
+   是 credit 反压，不是 DMA 慢；raw 100% 的 4.4 GB/s（读侧同量级）远低于 PCIe 4.0 x16。
+2. 100% 时显示卡 GPU 已接近饱和：`pres_exec` 15.7–17.6 ms + `dec_up2` 4.5–5.9 ms +
+   `conv` 1.6–1.8 ms ≈ 22–25 ms/批，批周期 ~26 ms。省 PCIe 字节不会让 `out` 变高。
+3. 真正的杠杆是 **pct**（`dec_up2` 4.7–5.9 ms → auto 0.1 ms）与 **XeFG/conv**。
+
+**要做成"无损压缩→省带宽"需要**：
+1. 变长紧凑线格式：每帧产出 `tile length table`（32400×4B ≈ 130 KB，或 GPU 前缀和），
+   DMA 只拷 `Σlen` 字节（4K 100% 约 24 MB mv+dp → +H 约 32.6 MB）；
+2. 消费者 decode shader 按 offset/length 取 tile（不能再用固定 258-word stride）；
+3. 收益预期：PCIe 流量 −56%（100%）/ 同比例缩小；但**帧率收益要等显示卡不再是瓶颈**
+   才看得到（当前 50% 或 auto 更有机会；100% 要先降 `dec_up2`/`conv`）。

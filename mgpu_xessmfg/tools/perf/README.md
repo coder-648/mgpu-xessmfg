@@ -55,7 +55,8 @@ harness_producer_console.log
 - `MGPU_MV_SCALE_PCT` 是"内容分辨率占渲染的百分比"：4K 默认 auto=33%，"100%" 行必须显式
   `MGPU_MV_SCALE_PCT=100`；
 - 带宽 = `(b_mv+b_dp+b_h) × pub/s`，`b_*` 取 `metrics:` 行中位数
-  ——这是**布局字节**（槽大小），fr 实际传压缩 tile，所以是上界；
+  ——这是**槽大小**；实测线上三条协议都是整块拷贝（fr 258 words/tile、legacy 264、
+  raw 4B/px），所以**压缩并没有减少跨卡字节**（见 55 §8.3）；
 - lane 从 `[host] plan:` / `[rx] streams:` 解析；两处不一致会打 `LANE MISMATCH plan/rx`
   警告（55 §6：改协议先核对三行 `L` 值）；
 - 再与 `matrix.tsv` 的 `expect_lanes` 比对：不符说明 **bat 内部 `set` 覆盖了 env**

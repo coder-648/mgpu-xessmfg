@@ -19,7 +19,8 @@
 #     · 只保留 out_per_s > 0 的窗口（过滤菜单/加载帧）；
 #     · 取最后 --last 个窗口（默认 3）的中位数；
 #     · 带宽 = (b_mv + b_dp + b_h) × pub/s，其中 b_* 取 metrics 行的中位数。
-#       注意这是**布局字节**（槽大小），fr 实际传输的是压缩后 tile ⇒ 该值只是上界。
+#       注意这是**布局字节**（槽大小）；实测三条协议线上都是整块拷贝
+#       （fr 固定 258 words/tile、legacy 264、raw 4B/px）⇒ 压缩没减少跨卡字节（55 §8.3）。
 #
 #  用法：
 #     python3 tools/perf/summarize_matrix.py runs/
@@ -401,7 +402,8 @@ def print_table(recs):
         vals += [fnum(_stage(r, "C", n), 0) for n in ("conv", "dec_up2", "hud", "pres_copy", "pres_exec")]
         print("| %d | %s | %s | %s |" % (i, r["proto"], pct_label(r["pct"]), " | ".join(vals)))
     print()
-    print("注：BW 用**布局字节**(b_mv+b_dp+b_h)×pub/s；fr 实际传压缩 tile，该值是上界。")
+    print("注：BW 用**布局字节**(b_mv+b_dp+b_h)×pub/s；实测三条协议线上都是整块拷贝（fr 固定")
+    print("    258 words/tile、legacy 264、raw 4B/px），压缩没有减少跨卡字节（55 §8.3）。")
     print("    P 段 = MV/DP/尾段 的 GPU 时间：legacy/fr 是编码，raw 是 tex→buffer 拷贝，rs=0；")
     print("    C 段按**批**（k 帧）计：conv=色彩转换、dec_up2=解码+上采样、pres_exec=XeFG。")
     print("    fail/延迟红线：fail 应 0；slot_max<200us、dma_max<500us（46 §4）。")
