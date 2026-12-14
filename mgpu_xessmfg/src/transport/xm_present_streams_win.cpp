@@ -388,6 +388,12 @@ bool submit_streams(void* queue_raw, SubmitCtx& ctx) {
                 mv_io.w = mv_w; mv_io.h = mv_h;
                 mv_io.fmt = rsp_ok ? DXGI_FORMAT_R16G16_FLOAT : g_pending.mvf;
                 const bool fr_mv_ok = mgpu::fg::xm::tx::codec_encode_mv(mv_io);
+                if (mgpu::fg::xm::tx::impl_is_fr_direct(mgpu::fg::xm::kStreamMv)) {
+                    // ★ 2026-12-14：真实 coded 字节 = 1Hz 读回 TileLen 的 Σlen（lock_frame 同款）
+                    mgpu::fg::fr_tilelen_tick(list, g_dev, false);
+                    const uint64_t cb = mgpu::fg::fr_coded_bytes(g_dev, false);
+                    if (cb != 0ull) { g_m.bytes_mv = cb; }
+                }
                 const bool fr_stage_ok = fr_mv_ok;
                 const bool fr_enc_ok = fr_mv_ok;
                 const bool fr_dma_ok = fr_mv_ok;
@@ -510,6 +516,11 @@ bool submit_streams(void* queue_raw, SubmitCtx& ctx) {
                     dp_io.w = dp_w; dp_io.h = dp_h;
                     dp_io.fmt = rsp_ok ? DXGI_FORMAT_R32_FLOAT : g_pending.df;
                     const bool dp_ok = mgpu::fg::xm::tx::codec_encode_dp(dp_io);
+                    if (mgpu::fg::xm::tx::impl_is_fr_direct(mgpu::fg::xm::kStreamDepth)) {
+                        mgpu::fg::fr_tilelen_tick(list, g_dev, true);
+                        const uint64_t cb = mgpu::fg::fr_coded_bytes(g_dev, true);
+                        if (cb != 0ull) { g_m.bytes_dp = cb; }
+                    }
                     const bool fr_dma_ok = dp_ok, fr_stage_ok = dp_ok, fr_enc_ok = dp_ok;
                     if (!dp_ok) {
                         // ★ 同 MV：绝不回退旧 codec（否则槽里混格式 ⇒ 消费端乱读）。

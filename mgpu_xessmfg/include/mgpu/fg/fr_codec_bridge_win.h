@@ -206,6 +206,31 @@ inline bool fr_decode_packed(ID3D12GraphicsCommandList* cl, ID3D12Device* dev, I
     return ok;
 }
 
+// ★ 2026-12-14：真实 coded 字节（1Hz 读回 TileLen；每秒变化时打一行 `[fr] coded ...`）
+inline void fr_tilelen_tick(ID3D12GraphicsCommandList* cl, ID3D12Device* dev, bool depth) {
+    if (!fr_ready(dev)) { return; }
+    FrCodecGpu& c = fr_codec();
+    static uint64_t last[2] = { 0ull, 0ull };
+    uint64_t b = 0ull;
+    {
+        std::lock_guard<std::mutex> gk(fr_lock());
+        c.tilelen_tick(cl, depth);
+        b = c.coded_bytes(depth);
+        if (b == last[depth ? 1 : 0] || b == 0ull) { return; }
+        last[depth ? 1 : 0] = b;
+    }
+    const int ds = depth ? 1 : 0;
+    const double coded = static_cast<double>(b) / 1048576.0;
+    const double raw = static_cast<double>(c.tl_tiles[ds]) * 1024.0 / 1048576.0;
+    fr_log_line("[fr] coded %s %.2f MB/frame (raw %.2f, %.2fx)", depth ? "depth" : "mv   ",
+                coded, raw, coded > 0.001 ? raw / coded : 0.0);
+}
+inline uint64_t fr_coded_bytes(ID3D12Device* dev, bool depth) {
+    if (!fr_ready(dev)) { return 0ull; }
+    std::lock_guard<std::mutex> gk(fr_lock());
+    return fr_codec().coded_bytes(depth);
+}
+
 inline bool fr_decode(ID3D12GraphicsCommandList* cl, ID3D12Device* dev, ID3D12Resource* slot,
                       ID3D12Resource* dst, uint32_t w, uint32_t h, bool depth) {
     if (!fr_enabled(depth ? 1 : 0)) { return false; }

@@ -50,6 +50,14 @@ struct FrCodecGpu {
     bool packed_ready = false;
     // 每个 stage 槽的 D3D12 资源状态（packed 路径自己维护：0=COMMON 1=COPY_DEST 2=UAV 3=COPY_SOURCE）
     uint32_t wire_state[16] = {};
+    // ★ 2026-12-14：真实 coded 字节统计（1 Hz 读回 TileLen 求 Σlen，lock_frame 同款）
+    Microsoft::WRL::ComPtr<ID3D12Resource> tl_rb[2];
+    uint32_t tl_rb_tiles[2] = {};
+    uint64_t tl_next_ms[2] = {};
+    uint64_t tl_last_bytes[2] = {};
+    bool     tl_pending[2] = {};
+    int      tl_si[2] = { -1, -1 };
+    uint32_t tl_tiles[2] = {};
     Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> heap;
     // ★ 2026-12-13（**最后一个共享资源**）：TileLen 被 encode shader **写入**
     //   （fr_codec.hlsl:337 `TileLen[tile] = ...`），原来只有一份 ⇒ 每帧 MV+DP 两次
@@ -94,6 +102,9 @@ struct FrCodecGpu {
                        ID3D12Resource* zero16, ID3D12Resource* hdrRb);
     bool decode(ID3D12GraphicsCommandList* cl, ID3D12Resource* slotBuf, ID3D12Resource* dstTex,
                 uint32_t w, uint32_t h, bool isDepth, bool packed = false);
+    // ★ 2026-12-14：真实 coded 字节（1Hz 读回 TileLen）。cl 可空（只取上次结果）。
+    void tilelen_tick(ID3D12GraphicsCommandList* cl, bool isDepth);
+    uint64_t coded_bytes(bool isDepth) const { return tl_last_bytes[isDepth ? 1 : 0]; }
 };
 
 
@@ -392,6 +403,8 @@ inline bool FrCodecGpu::encode(ID3D12GraphicsCommandList* cl, ID3D12Resource* sr
     const uint32_t rg   = ring++;
     const uint32_t slot = rg % kRing;
     const uint32_t si   = rg % 16u;     // staging 每 in-flight 槽一份（≥2×最大在飞帧数）
+    { const int ds_ = isDepth ? 1 : 0; tl_si[ds_] = static_cast<int>(si);
+      tl_tiles[ds_] = static_cast<uint32_t>(tiles(w, h)); }
     if (!fr_detail::ensure_tilelen(*this, si, static_cast<uint32_t>(tiles(w, h)))) { return false; }
     if (final_copy && !fr_detail::ensure_stage(*this, si, slotBuf->GetDesc().Width)) { return false; }
     ID3D12Resource* outBuf = final_copy ? stage[si].Get() : slotBuf;
@@ -553,6 +566,8 @@ inline bool FrCodecGpu::encode_packed(ID3D12GraphicsCommandList* cl, ID3D12Resou
     const uint32_t rg = ring++;
     const uint32_t slot = rg % kRing;
     const uint32_t si = rg % 16u;
+    { const int ds_ = isDepth ? 1 : 0; tl_si[ds_] = static_cast<int>(si);
+      tl_tiles[ds_] = static_cast<uint32_t>(tiles(w, h)); }
     if (!fr_detail::ensure_tilelen(*this, si, static_cast<uint32_t>(tiles(w, h)))) { return false; }
     const UINT inc = dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
     D3D12_CPU_DESCRIPTOR_HANDLE cpu = heap->GetCPUDescriptorHandleForHeapStart();
@@ -655,6 +670,55 @@ inline bool FrCodecGpu::encode_packed(ID3D12GraphicsCommandList* cl, ID3D12Resou
         cl->CopyBufferRegion(hdrRb, 0ull, outBuf, 0ull, 16ull);
     }
     return true;
+}
+
+// ★ 2026-12-14：真实 coded 字节（1Hz 读回 TileLen，lock_frame 同款）。
+//   · 每 ~1s：先把**上一次**拷进 readback 的 TileLen 求和 → tl_last_bytes[stream]；
+//   · 再把**最近一次** encode 的 TileLen[si] 拷到 readback（同 list，UAV barrier 后），
+//     下一次 tick 再读（此时 GPU 必已完成，不 stall）。
+inline void FrCodecGpu::tilelen_tick(ID3D12GraphicsCommandList* cl, bool isDepth) {
+    const int ds = isDepth ? 1 : 0;
+    const uint64_t now = GetTickCount64();
+    if (now < tl_next_ms[ds]) { return; }
+    tl_next_ms[ds] = now + 1000ull;
+    if (tl_pending[ds] && tl_rb[ds] != nullptr && tl_rb_tiles[ds] > 0u) {
+        void* p = nullptr;
+        const D3D12_RANGE rr{ 0, static_cast<SIZE_T>(tl_rb_tiles[ds]) * 4u };
+        if (SUCCEEDED(tl_rb[ds]->Map(0, &rr, &p)) && p != nullptr) {
+            const uint32_t* v = static_cast<const uint32_t*>(p);
+            uint64_t sum = 0ull;
+            for (uint32_t i = 0; i < tl_rb_tiles[ds]; ++i) { sum += v[i]; }
+            tl_rb[ds]->Unmap(0, nullptr);
+            if (sum > 0ull) { tl_last_bytes[ds] = sum; }
+        }
+        tl_pending[ds] = false;
+    }
+    if (cl == nullptr || tl_si[ds] < 0 || tl_tiles[ds] == 0u) { return; }
+    const uint32_t tiles_n = tl_tiles[ds];
+    if (tl_rb[ds] == nullptr || tl_rb_tiles[ds] < tiles_n) {
+        tl_rb[ds].Reset();
+        D3D12_HEAP_PROPERTIES hp{}; hp.Type = D3D12_HEAP_TYPE_READBACK;
+        D3D12_RESOURCE_DESC rd{};
+        rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        rd.Width = static_cast<UINT64>(tiles_n) * 4ull;
+        rd.Height = 1; rd.DepthOrArraySize = 1; rd.MipLevels = 1;
+        rd.Format = DXGI_FORMAT_UNKNOWN; rd.SampleDesc.Count = 1;
+        rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        if (FAILED(dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd,
+                D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&tl_rb[ds])))) {
+            tl_rb_tiles[ds] = 0u;
+            return;
+        }
+        tl_rb_tiles[ds] = tiles_n;
+    }
+    ID3D12Resource* tl = tilelen[tl_si[ds]].Get();
+    if (tl == nullptr) { return; }
+    D3D12_RESOURCE_BARRIER ub{};
+    ub.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+    ub.UAV.pResource = tl;
+    cl->ResourceBarrier(1, &ub);
+    cl->CopyBufferRegion(tl_rb[ds].Get(), 0, tl, 0, static_cast<UINT64>(tiles_n) * 4ull);
+    tl_pending[ds] = true;
 }
 
 // decode：slot（RAW SRV）→ 本地 typed 纹理（UAV），逐位还原编码前的内容。

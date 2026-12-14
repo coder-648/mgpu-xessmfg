@@ -171,19 +171,17 @@ proto  pct | out/s | 渲染卡: enc_mv enc_dp enc_h dma wait | GPU work_p50/p95 
 - **rs 假失败**：已修并复测（`fail_rows=0`，§8.1-6）。
 - **fr packed wire**：已落地（§8.4），写侧 −56%/−38%；**读侧仍整槽**，端到端 bit-exact 待补。
 - **fr_direct（lock_frame 式直写/直读）**：已作为新协议 lane=5 落地并实测（§8.5）：
-  NV 渲染→AMD 显示方向 44s×2 稳定，100% out 88.2 / 50% out 107.4；AMD 当渲染卡的反向未测。
+  NV 渲染→AMD 显示方向 44s×2 稳定，100% out 90.3 / 50% out 114.3；真实字节指标与 bit-exact 已完成（§8.6）。
 
 ### 7.4 下一步
 
 1. **反向硬件验证**：`HARNESS_GPU_VENDOR=0x1002`（AMD 渲染卡）跑 08/09，确认直写/直读在 AMD
    当生产者时是否仍稳定（此前挂起印象针对的就是这个方向）。
-2. **`fr_direct` 的真实字节**：像 lock_frame 一样 1 Hz 读回 `TileLen` 求 `Σlen`（`fr: coded X MB/frame`），
-   并把 `b_mv/b_dp` 指标改成 actual；再决定是否让 `fr_direct` 成为默认无损 lane。
-3. **端到端 bit-exact**：给 `fr_codec_bench` 加 packed/direct 入口（或小 roundtrip 用例），
-   验证 `Decode(Encode(x)) == x`（当前只有 diag3/nonzero/稳定运行）。
-4. **消费端读侧**（针对 staged fr）：如需保留 packed 方案，让 consumer 只拷 `header+total*4`。
-5. **补 `dma_us` / `dec_mv/dec_dp` 分 lane**（§4.4 未实现项）。
-6. 新增对照只改 `matrix.tsv` + `run_matrix_win.py` 的 `CASES`（两处保持一致）。
+2. **packed 的 atomic 优化**：tile 级 `InterlockedAdd` 在 AMD 上把 encode 从 0.64→3.1 ms；
+   可改 per-block 计数 + 前缀和（或只在 `fr_direct` 为默认时保留 packed 作备选）。
+3. **消费端读侧**（针对 staged fr）：如需保留 packed 方案，让 consumer 只拷 `header+total*4`。
+4. **补 `dma_us` / `dec_mv/dec_dp` 分 lane**（§4.4 未实现项）。
+5. 新增对照只改 `matrix.tsv` + `run_matrix_win.py` 的 `CASES`（两处保持一致）。
 
 ```bash
 # 复现台（已实测过一次）
@@ -368,3 +366,37 @@ decode 用 **raw SRV 直接读共享槽**。这样跨卡字节 ≈ 实际用到�
    粗算 PCIe 总流量（100%）：legacy ≈154 MB/帧，fr packed ≈110 MB，fr_direct ≈59 MB。
 5. 端到端 bit-exact 仍未做（同 §8.4 第 4 点）；`fr_direct` 的 `perf` 字节需改成读 `TileLen`
    （像 lock_frame 的 `fr: coded X MB/frame`）才能直接看真实带宽。
+
+### 8.6 指标与 bit-exact（2026-12-14）
+
+#### 8.6.1 `fr_direct` 真实字节指标（已落地）
+
+- `FrCodecGpu::tilelen_tick(cl, depth)`：每 ~1 s 把**最近一次** encode 的 `TileLen[si]` 拷到
+  readback（同 list，UAV barrier 后），**下一次** tick 再 Map 求和（不 stall）；
+  结果存 `tl_last_bytes[]`，并打 `[fr] coded mv|depth X MB/frame (raw Y, Zx)`（lock_frame 同款）。
+- `xm_present_streams_win.cpp`：`impl_is_fr_direct` 时把 `g_m.bytes_mv/dp` 改成读回的 coded 字节
+  ⇒ `perf_producer.csv` / `perf_stage` / `summarize_matrix.py` 的 **BW 现在是真实线上字节**（仅 fr_direct；
+  legacy/raw/fr-packed 仍是各自口径）。
+- 复测（44 s 矩阵，真实字节口径）：`08_fr_direct_50` **BW 0.94 GB/s**（15.7 MB/帧，out **114.3**）、
+  `09_fr_direct_100` **BW 1.98 GB/s**（33.1 MB/帧，out **90.3**）；日志里
+  `[fr] coded mv|depth X MB/frame (raw 31.64, Zx)`（100% 时 mv ≈ 10.7–11.2、depth ≈ 13.0–13.6 MB）。
+  槽字节口径分别是 1.5 / 4.6 GB/s —— 之前 `fr_direct` 的 BW 偏高是口径问题，现在已对齐真实字节。
+
+#### 8.6.2 端到端 bit-exact（已通过）
+
+给 `fr_codec_bench` 加了 `--packed`（`EncodePacked/DecodePacked`、零 header、从 header `total`
+算 coded 字节、VerifyOne 逐字节比对）；同一 manifest（4K，3840×2160）实测：
+
+| 入口 | 流 | 结果 | coded p50 | 压缩比 p50 |
+|---|---|---|---|---|
+| `--packed`（紧凑线格式） | MV | **BIT-EXACT** `maxdiff=0 diff_bytes=0` | 12.06 MB | 2.624× |
+| `--packed` | Depth | **BIT-EXACT** `maxdiff=0 diff_bytes=0` | 12.75 MB | 2.481× |
+| 默认（固定 stride，`fr_direct` 用） | MV / Depth | **BIT-EXACT** `maxdiff=0 diff_bytes=0` | 11.94 / 12.38 MB | 2.650 / 2.556× |
+
+- 日志：`E:\mgpu_trackb_test\bench\fr_packed.log`、`fr_fixed.log`。
+- 说明：`fr_direct` 与 legacy fr 共用固定 stride kernel，所以固定入口 BIT-EXACT 即覆盖 `fr_direct` 的
+  编解码正确性；packed 入口单独验证了 header/offset 布局不破坏还原。
+- 观察：同机测得的 encode/decode 时间受 GPU 时钟状态影响很大（空载低 P-state 时
+  3.0ms/2.3ms，热机时 0.64/0.51ms），**bit-exact 结论不受影响**；packed 的 tile 级
+  `InterlockedAdd` 在 AMD 上确实更贵（可改 per-block 计数优化）。
+- 仍待做：`fr_direct` 的 AMD-渲染卡反向稳定性（§7.4-1）、packed 的原子优化。
