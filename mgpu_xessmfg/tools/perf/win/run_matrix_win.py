@@ -50,12 +50,18 @@ CASES = [
     ("09_fr_direct_100", "fr_direct", 100, {"MGPU_FR_CODEC": "1", "MGPU_MV_IMPL": "fr_direct",
                                            "MGPU_DP_IMPL": "fr_direct",
                                            "MGPU_MV_SCALE_PCT": "100"}, "5/5/4"),
+    # ★ B: UI patch sparse (R10+alpha sparse, fr_direct)
+    ("10_fr_direct_patch", "fr_direct", 100, {"MGPU_FR_CODEC": "1", "MGPU_MV_IMPL": "fr_direct",
+                                           "MGPU_DP_IMPL": "fr_direct", "MGPU_UI_PROTO": "codec",
+                                           "MGPU_UI_IMPL": "fr_direct", "MGPU_HARNESS_HUDLESS": "1",
+                                           "MGPU_MV_SCALE_PCT": "100"}, "5/5/5"),
 ]
 
 # 每项开始前从环境里剔除，避免上一项/调用者 shell 污染
 PURGE = ["MGPU_TRANSPORT_MODE", "MGPU_TRANSPORT", "MGPU_MV_LANE", "MGPU_DP_LANE",
          "MGPU_UI_LANE", "MGPU_MV_PROTO", "MGPU_DP_PROTO", "MGPU_UI_PROTO",
-         "MGPU_FR_CODEC", "MGPU_MV_SCALE_PCT", "MGPU_XM_SLOTS", "MGPU_MV_RAW"]
+         "MGPU_FR_CODEC", "MGPU_MV_SCALE_PCT", "MGPU_XM_SLOTS", "MGPU_MV_RAW",
+         "MGPU_UI_IMPL", "MGPU_MV_IMPL", "MGPU_DP_IMPL", "MGPU_H_MODE", "MGPU_FR_DELTA", "MGPU_HARNESS_HUDLESS"]
 
 
 def run(args, **kw):

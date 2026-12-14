@@ -589,10 +589,15 @@ bool submit_streams(void* queue_raw, SubmitCtx& ctx) {
                 }
             } else if (ensure_h_objects(g_h_w, g_h_h)) {
                 if (h_codec) { ++g_m.path_h_codec; }
+                const bool ui_frd = h_codec && mgpu::fg::xm::tx::impl_is_fr_direct(xm::kStreamUi);
                 h_ok = record_h_down(list, g_pending.dh, g_pending.dhs, g_h_w, g_h_h) &&
                        (h_codec
-                            ? encode_patch_into_slot(list, g_slot[uslot].ui.Get(), uslot,
-                                                     g_h_w, g_h_h, true)
+                            ? (ui_frd
+                                   ? mgpu::fg::fr_encode_ui_direct(list, g_dev, g_ui_local.Get(),
+                                                                   D3D12_RESOURCE_STATE_COMMON,
+                                                                   g_slot[uslot].ui.Get(), g_h_w, g_h_h)
+                                   : encode_patch_into_slot(list, g_slot[uslot].ui.Get(), uslot,
+                                                            g_h_w, g_h_h, true))
                             : copy_h_to_slot(list, g_slot[uslot].ui.Get(), uslot,
                                              g_h_w, g_h_h));
                 if (h_ok) { ++g_m.path_h_down; }
@@ -626,8 +631,14 @@ bool submit_streams(void* queue_raw, SubmitCtx& ctx) {
             bool patch_ok = false;
             if (synth_ok) {
                 const uint32_t uslot = slot % g_c->streams[xm::kStreamUi].slots;
-                patch_ok = encode_patch_into_slot(list, g_slot[uslot].ui.Get(),
-                                                 uslot, g_pending.pw, g_pending.ph, true);
+                // ★ B：UI patch sparse —— fr_direct（R10 + UI_ALPHA_SPARSE）直写共享槽
+                patch_ok = mgpu::fg::xm::tx::impl_is_fr_direct(xm::kStreamUi)
+                    ? mgpu::fg::fr_encode_ui_direct(list, g_dev, g_ui_local.Get(),
+                                                    D3D12_RESOURCE_STATE_COMMON,
+                                                    g_slot[uslot].ui.Get(),
+                                                    g_pending.pw, g_pending.ph)
+                    : encode_patch_into_slot(list, g_slot[uslot].ui.Get(),
+                                             uslot, g_pending.pw, g_pending.ph, true);
             }
             bar(g_pending.bb, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, g_pending.bbs);
             bar(g_pending.dh, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, g_pending.dhs);

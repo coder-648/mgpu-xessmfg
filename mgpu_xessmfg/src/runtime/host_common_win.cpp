@@ -289,8 +289,19 @@ bool decode_codec_slot(HostCtx& h, ID3D12GraphicsCommandList* cl, ID3D12Resource
     bar(buf, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     bar(dst, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     const bool fr_dp3 = (f == DXGI_FORMAT_R32_FLOAT || f == DXGI_FORMAT_D32_FLOAT);
-    if (!mgpu::fg::fr_decode(cl, h.dev.Get(), buf, dst, dw, dh, fr_dp3)) {
-        codec.decode(cl, h.dev.Get(), buf, dst, dw, dh, f);
+    // ★ B（UI patch）：按发布出来的 UI 流 lane 选解码器 —— fr/fr_direct 走 R10 fr 解码，
+    //   否则走 legacy codec（sparse/普通）。之前固定先试 fr_decode(mv PSO) 会把 R10 解坏。
+    const uint32_t ulane = h.ring.stream_lane(mgpu::fg::xm::kStreamUi);
+    bool ui_fr = false;
+    if (ulane == mgpu::fg::xm::kLaneFrCodec || ulane == mgpu::fg::xm::kLaneFrCodecDirect) {
+        ui_fr = mgpu::fg::fr_decode_ui(cl, h.dev.Get(), buf, dst, dw, dh);
+    }
+    if (!ui_fr) {
+        if (fr_dp3 && mgpu::fg::fr_decode(cl, h.dev.Get(), buf, dst, dw, dh, true)) {
+            // depth（非 UI）path 保留
+        } else {
+            codec.decode(cl, h.dev.Get(), buf, dst, dw, dh, f);
+        }
     }
     {
         D3D12_RESOURCE_BARRIER u{};

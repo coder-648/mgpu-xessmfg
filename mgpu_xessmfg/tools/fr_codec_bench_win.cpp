@@ -287,10 +287,7 @@ struct Stream {
     DXGI_FORMAT tex_fmt = DXGI_FORMAT_R16G16_FLOAT;
     uint32_t bpp = 4;
     bool packed = false;   // packed wire（EncodePacked/DecodePacked）
-    bool delta = false;    // ★ C：TILE_DELTA（与上一帧同 tile 跳过）
     ComPtr<ID3D12Resource> src, slot, tilelen, dst, zero;
-    ComPtr<ID3D12Resource> prev[2];
-    D3D12_GPU_DESCRIPTOR_HANDLE h_prev_srv[2]{}, h_prev_uav[2]{};
     ComPtr<ID3D12RootSignature> rs_enc, rs_dec;
     ComPtr<ID3D12PipelineState> pso_enc, pso_dec;
     ComPtr<ID3D12DescriptorHeap> heap;
@@ -320,26 +317,26 @@ void DumpInfoQueue(ID3D12Device* dev) {
 
 bool BuildRootSigs(Ctx& c, Stream& s, std::string& err) {
     {
-        D3D12_DESCRIPTOR_RANGE r0{}, r1{}, r2{}, r3{}, r4{};
+        D3D12_DESCRIPTOR_RANGE r0{}, r1{}, r2{};
         r0.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV; r0.NumDescriptors = 1; r0.BaseShaderRegister = 0;
         r1.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV; r1.NumDescriptors = 1; r1.BaseShaderRegister = 0;
         r2.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV; r2.NumDescriptors = 1; r2.BaseShaderRegister = 1;
-        r3.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV; r3.NumDescriptors = 1; r3.BaseShaderRegister = 1;
-        r4.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV; r4.NumDescriptors = 1; r4.BaseShaderRegister = 2;
-        D3D12_ROOT_PARAMETER p[6]{};
+        D3D12_ROOT_PARAMETER p[4]{};
         p[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
-        p[0].Constants.Num32BitValues = 8;
+        p[0].Constants.Num32BitValues = 6;
         p[0].Constants.ShaderRegister = 0;
         p[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
-        D3D12_DESCRIPTOR_RANGE* rr[5] = { &r0, &r1, &r2, &r3, &r4 };
-        for (int i = 0; i < 5; ++i) {
-            p[i + 1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
-            p[i + 1].DescriptorTable.NumDescriptorRanges = 1;
-            p[i + 1].DescriptorTable.pDescriptorRanges = rr[i];
-            p[i + 1].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
-        }
+        p[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+        p[1].DescriptorTable.NumDescriptorRanges = 1; p[1].DescriptorTable.pDescriptorRanges = &r0;
+        p[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+        p[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+        p[2].DescriptorTable.NumDescriptorRanges = 1; p[2].DescriptorTable.pDescriptorRanges = &r1;
+        p[2].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+        p[3].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+        p[3].DescriptorTable.NumDescriptorRanges = 1; p[3].DescriptorTable.pDescriptorRanges = &r2;
+        p[3].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
         D3D12_ROOT_SIGNATURE_DESC rs{};
-        rs.NumParameters = 6; rs.pParameters = p;
+        rs.NumParameters = 4; rs.pParameters = p;
         ComPtr<ID3DBlob> blob, berr;
         if (FAILED(D3D12SerializeRootSignature(&rs, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &berr))) {
             err = "serialize rs_enc";
@@ -357,7 +354,7 @@ bool BuildRootSigs(Ctx& c, Stream& s, std::string& err) {
         r2.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV; r2.NumDescriptors = 1; r2.BaseShaderRegister = 0;
         D3D12_ROOT_PARAMETER p[3]{};
         p[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
-        p[0].Constants.Num32BitValues = 8;
+        p[0].Constants.Num32BitValues = 6;
         p[0].Constants.ShaderRegister = 0;
         p[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
         p[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
@@ -384,15 +381,13 @@ bool BuildRootSigs(Ctx& c, Stream& s, std::string& err) {
 
 
 bool g_depth_fp16 = false;   // ★ A：--depth-fp16（深度码字按 fp16 取整，解码端不变）
-bool g_delta = false;        // ★ C：--delta（TILE_DELTA，无损同 tile 跳过）
 
 bool BuildShaders(Ctx& c, Stream& s, const std::string& src, const std::string& dbg,
                   std::string& err) {
-    D3D_SHADER_MACRO macros[6]{};
+    D3D_SHADER_MACRO macros[5]{};
     int nm = 0;
     if (s.is_depth) { macros[nm].Name = "DEPTH32"; macros[nm].Definition = "1"; ++nm; }
     if (s.is_depth && g_depth_fp16) { macros[nm].Name = "DEPTH_FP16"; macros[nm].Definition = "1"; ++nm; }
-    if (s.delta) { macros[nm].Name = "TILE_DELTA"; macros[nm].Definition = "1"; ++nm; }
     if (s.packed) { macros[nm].Name = "PACKED_WIRE"; macros[nm].Definition = "1"; ++nm; }
     macros[nm].Name = nullptr;
     ComPtr<ID3DBlob> enc, dec, e1, e2;
@@ -432,7 +427,7 @@ bool BuildShaders(Ctx& c, Stream& s, const std::string& src, const std::string& 
     }
     D3D12_DESCRIPTOR_HEAP_DESC hd{};
     hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-    hd.NumDescriptors = 16;
+    hd.NumDescriptors = 8;
     hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
     if (FAILED(c.dev->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&s.heap)))) {
         err = "heap"; return false;
@@ -486,22 +481,6 @@ bool BuildShaders(Ctx& c, Stream& s, const std::string& src, const std::string& 
     }
     s.h_enc_srv = at_g(0); s.h_enc_u0 = at_g(1); s.h_enc_u1 = at_g(2);
     s.h_dec_srv = at_g(3); s.h_dec_u0 = at_g(4);
-    if (s.delta) {
-        for (int i = 0; i < 2; ++i) {
-            D3D12_SHADER_RESOURCE_VIEW_DESC sv{};
-            sv.Format = s.tex_fmt;
-            sv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
-            sv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-            sv.Texture2D.MipLevels = 1;
-            c.dev->CreateShaderResourceView(s.prev[i].Get(), &sv, at_c(5 + i));
-            D3D12_UNORDERED_ACCESS_VIEW_DESC uv{};
-            uv.Format = s.tex_fmt;
-            uv.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
-            c.dev->CreateUnorderedAccessView(s.prev[i].Get(), nullptr, &uv, at_c(7 + i));
-            s.h_prev_srv[i] = at_g(5 + i);
-            s.h_prev_uav[i] = at_g(7 + i);
-        }
-    }
     return true;
 }
 
@@ -516,7 +495,6 @@ struct Args {
     bool verify = true;
     bool packed = false;   // ★ 2026-12-14：EncodePacked/DecodePacked 紧凑线格式
     bool depth_fp16 = false;   // ★ 2026-12-14：DepthFp16（深度按 f16 精度编码）
-    bool delta = false;        // ★ 2026-12-14：TILE_DELTA（与上一帧同 tile 跳过，无损）
 };
 
 // ★ 2026-12-14（packed）：清零 header 的 word0（atomic 计数器）。
@@ -550,33 +528,20 @@ bool VerifyOne(Ctx& c, Stream& s, const std::vector<uint8_t>& raw) {
     Bar(list.Get(), s.src.Get(), D3D12_RESOURCE_STATE_COPY_DEST,
         D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     ZeroPackedHeader(s, list.Get());
-    if (s.delta) {
-        Bar(list.Get(), s.prev[1].Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-            D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-    }
-    const uint32_t cb[8] = { s.w, s.h, 1u, s.tilesX, s.tilesY, s.slot_words, 0u, 0u };
+    const uint32_t cb[6] = { s.w, s.h, 1u, s.tilesX, s.tilesY, s.slot_words };
     list->SetDescriptorHeaps(1, s.heap.GetAddressOf());
     list->SetComputeRootSignature(s.rs_enc.Get());
     list->SetPipelineState(s.pso_enc.Get());
-    list->SetComputeRoot32BitConstants(0, 8, cb, 0);
+    list->SetComputeRoot32BitConstants(0, 6, cb, 0);
     list->SetComputeRootDescriptorTable(1, s.h_enc_srv);
     list->SetComputeRootDescriptorTable(2, s.h_enc_u0);
     list->SetComputeRootDescriptorTable(3, s.h_enc_u1);
-    if (s.delta) {
-        list->SetComputeRootDescriptorTable(4, s.h_prev_srv[0]);
-        list->SetComputeRootDescriptorTable(5, s.h_prev_uav[1]);
-    }
     list->Dispatch(s.tiles, 1u, 1u);
     UavBar(list.Get(), s.slot.Get());
     UavBar(list.Get(), s.tilelen.Get());
-    if (s.delta) {
-        UavBar(list.Get(), s.prev[1].Get());
-        Bar(list.Get(), s.prev[1].Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-    }
     list->SetComputeRootSignature(s.rs_dec.Get());
     list->SetPipelineState(s.pso_dec.Get());
-    list->SetComputeRoot32BitConstants(0, 8, cb, 0);
+    list->SetComputeRoot32BitConstants(0, 6, cb, 0);
     list->SetComputeRootDescriptorTable(1, s.h_dec_srv);
     list->SetComputeRootDescriptorTable(2, s.h_dec_u0);
     list->Dispatch(s.tiles, 1u, 1u);
@@ -648,121 +613,6 @@ bool VerifyOne(Ctx& c, Stream& s, const std::vector<uint8_t>& raw) {
 }
 
 
-// ★ C（TILE_DELTA）：多帧顺序验证 —— 第 i 帧的 encode 用第 i-1 帧作 prev，decode 写进
-//   持久 dst（delta tile 跳过写 → 保留上一帧），逐帧与 raw[i] 逐字节比对（应完全 bit-exact）。
-bool VerifySeq(Ctx& c, Stream& s, const std::vector<FrameIn>& man, bool is_depth) {
-    ComPtr<ID3D12CommandAllocator> alloc;
-    ComPtr<ID3D12GraphicsCommandList> list;
-    if (FAILED(c.dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&alloc))) ||
-        FAILED(c.dev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc.Get(), nullptr,
-                                        IID_PPV_ARGS(&list)))) {
-        return false;
-    }
-    (void)list->Close();   // CreateCommandList 返回的是 open list；下面每帧 Reset 前必须先关
-    const UINT pitch = Align256(s.w * s.bpp);
-    ComPtr<ID3D12Resource> drb = MakeBuffer(c.dev.Get(), static_cast<uint64_t>(pitch) * s.h,
-                                            D3D12_HEAP_TYPE_READBACK,
-                                            D3D12_RESOURCE_STATE_COPY_DEST,
-                                            D3D12_RESOURCE_FLAG_NONE);
-    if (drb == nullptr) { return false; }
-    uint32_t prev_cur = 0u;
-    bool prev_valid = false;
-    uint64_t maxd = 0ull, nbad_tot = 0ull;
-    const uint32_t nseq = static_cast<uint32_t>(man.size());
-    uint32_t checked = 0u;
-    for (uint32_t fi = 0u; fi < nseq; ++fi) {
-        const std::string& pth = is_depth ? man[fi].dp_path : man[fi].mv_path;
-        std::vector<uint8_t> raw;
-        if (!ReadFileVec(pth, raw)) { break; }
-        (void)alloc->Reset();
-        if (FAILED(list->Reset(alloc.Get(), nullptr))) { return false; }
-        Bar(list.Get(), s.src.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-            D3D12_RESOURCE_STATE_COPY_DEST);
-        std::vector<ComPtr<ID3D12Resource>> keep;
-        (void)UploadTex(c.dev.Get(), list.Get(), s.src.Get(), raw, s.w, s.h, s.bpp, &keep);
-        Bar(list.Get(), s.src.Get(), D3D12_RESOURCE_STATE_COPY_DEST,
-            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-        const uint32_t nc = prev_cur ^ 1u;
-        Bar(list.Get(), s.prev[nc].Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-            D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-        const uint32_t cb[8] = { s.w, s.h, 1u, s.tilesX, s.tilesY, s.slot_words,
-                                 prev_valid ? 1u : 0u, 0u };
-        list->SetDescriptorHeaps(1, s.heap.GetAddressOf());
-        list->SetComputeRootSignature(s.rs_enc.Get());
-        list->SetPipelineState(s.pso_enc.Get());
-        list->SetComputeRoot32BitConstants(0, 8, cb, 0);
-        list->SetComputeRootDescriptorTable(1, s.h_enc_srv);
-        list->SetComputeRootDescriptorTable(2, s.h_enc_u0);
-        list->SetComputeRootDescriptorTable(3, s.h_enc_u1);
-        list->SetComputeRootDescriptorTable(4, s.h_prev_srv[prev_cur]);
-        list->SetComputeRootDescriptorTable(5, s.h_prev_uav[nc]);
-        list->Dispatch(s.tiles, 1u, 1u);
-        UavBar(list.Get(), s.slot.Get());
-        UavBar(list.Get(), s.tilelen.Get());
-        UavBar(list.Get(), s.prev[nc].Get());
-        Bar(list.Get(), s.prev[nc].Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-        list->SetComputeRootSignature(s.rs_dec.Get());
-        list->SetPipelineState(s.pso_dec.Get());
-        list->SetComputeRoot32BitConstants(0, 8, cb, 0);
-        list->SetComputeRootDescriptorTable(1, s.h_dec_srv);
-        list->SetComputeRootDescriptorTable(2, s.h_dec_u0);
-        list->Dispatch(s.tiles, 1u, 1u);
-        Bar(list.Get(), s.dst.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-            D3D12_RESOURCE_STATE_COPY_SOURCE);
-        D3D12_TEXTURE_COPY_LOCATION d{};
-        d.pResource = drb.Get();
-        d.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
-        d.PlacedFootprint.Footprint.Format = s.tex_fmt;
-        d.PlacedFootprint.Footprint.Width = s.w;
-        d.PlacedFootprint.Footprint.Height = s.h;
-        d.PlacedFootprint.Footprint.Depth = 1;
-        d.PlacedFootprint.Footprint.RowPitch = pitch;
-        D3D12_TEXTURE_COPY_LOCATION sct{};
-        sct.pResource = s.dst.Get();
-        sct.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-        sct.SubresourceIndex = 0;
-        list->CopyTextureRegion(&d, 0, 0, 0, &sct, nullptr);
-        Bar(list.Get(), s.dst.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE,
-            D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-        if (FAILED(list->Close())) { DumpInfoQueue(c.dev.Get()); return false; }
-        ID3D12CommandList* ls[1] = { list.Get() };
-        c.q->ExecuteCommandLists(1, ls);
-        ++c.val;
-        (void)c.q->Signal(c.fence.Get(), c.val);
-        if (c.fence->GetCompletedValue() < c.val) {
-            (void)c.fence->SetEventOnCompletion(c.val, c.ev);
-            (void)WaitForSingleObject(c.ev, 20000u);
-        }
-        keep.clear();
-        void* p = nullptr;
-        if (FAILED(drb->Map(0, nullptr, &p)) || p == nullptr) { return false; }
-        const size_t row = static_cast<size_t>(s.w) * s.bpp;
-        uint64_t nbad = 0ull;
-        for (uint32_t y = 0; y < s.h; ++y) {
-            const uint8_t* got = static_cast<const uint8_t*>(p) + static_cast<size_t>(pitch) * y;
-            const uint8_t* want = raw.data() + row * y;
-            for (size_t x = 0; x < row; ++x) {
-                const int diff = static_cast<int>(got[x]) - static_cast<int>(want[x]);
-                const uint32_t ad = static_cast<uint32_t>(diff < 0 ? -diff : diff);
-                if (ad != 0u) { ++nbad; if (ad > maxd) { maxd = ad; } }
-            }
-        }
-        drb->Unmap(0, nullptr);
-        nbad_tot += nbad;
-        if (nbad == 0ull) { ++s.st.frames_exact; }
-        prev_cur = nc;
-        prev_valid = true;
-        ++checked;
-    }
-    s.st.maxdiff = maxd;
-    s.st.diff_bytes = nbad_tot;
-    std::printf("[fr] delta verify: frames=%u exact=%u maxdiff=%llu diff_bytes=%llu\n",
-                checked, s.st.frames_exact, static_cast<unsigned long long>(maxd),
-                static_cast<unsigned long long>(nbad_tot));
-    return checked > 0u;
-}
-
 // 计时循环：每帧 encode+decode，时间戳按 4 槽环延迟读取；TileLen 统计压缩比
 bool TimeStream(Ctx& c, Stream& s, const std::vector<FrameIn>& man,
                 const std::vector<std::vector<uint8_t>>& raw, const Args& a) {
@@ -804,8 +654,6 @@ bool TimeStream(Ctx& c, Stream& s, const std::vector<FrameIn>& man,
         }
     }
     bool pending[kRing] = {};
-    uint32_t prev_cur = 0u;
-    bool prev_valid = false;
     uint64_t pval[kRing] = {};
     std::vector<ComPtr<ID3D12Resource>> keep[kRing];   // ★ 每槽的上传缓冲，drain 时释放
     const uint32_t nfr = static_cast<uint32_t>(man.size());
@@ -876,42 +724,24 @@ bool TimeStream(Ctx& c, Stream& s, const std::vector<FrameIn>& man,
         Bar(list, s.src.Get(), D3D12_RESOURCE_STATE_COPY_DEST,
             D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
         ZeroPackedHeader(s, list);
-        if (s.delta) {
-            const uint32_t nc = prev_cur ^ 1u;
-            Bar(list, s.prev[nc].Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-        }
-        const uint32_t cb[8] = { s.w, s.h, 1u, s.tilesX, s.tilesY, s.slot_words,
-                                 (s.delta && prev_valid) ? 1u : 0u, 0u };
+        const uint32_t cb[6] = { s.w, s.h, 1u, s.tilesX, s.tilesY, s.slot_words };
         list->SetDescriptorHeaps(1, s.heap.GetAddressOf());
         list->SetComputeRootSignature(s.rs_enc.Get());
         list->SetPipelineState(s.pso_enc.Get());
-        list->SetComputeRoot32BitConstants(0, 8, cb, 0);
+        list->SetComputeRoot32BitConstants(0, 6, cb, 0);
         list->SetComputeRootDescriptorTable(1, s.h_enc_srv);
         list->SetComputeRootDescriptorTable(2, s.h_enc_u0);
         list->SetComputeRootDescriptorTable(3, s.h_enc_u1);
-        if (s.delta) {
-            list->SetComputeRootDescriptorTable(4, s.h_prev_srv[prev_cur]);
-            list->SetComputeRootDescriptorTable(5, s.h_prev_uav[prev_cur ^ 1u]);
-        }
         list->EndQuery(qh.Get(), D3D12_QUERY_TYPE_TIMESTAMP, slot * 4u + 0u);
         list->Dispatch(s.tiles, 1u, 1u);
         list->EndQuery(qh.Get(), D3D12_QUERY_TYPE_TIMESTAMP, slot * 4u + 1u);
         UavBar(list, s.slot.Get());
         UavBar(list, s.tilelen.Get());
-        if (s.delta) {
-            const uint32_t nc = prev_cur ^ 1u;
-            UavBar(list, s.prev[nc].Get());
-            Bar(list, s.prev[nc].Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-            prev_cur = nc;
-            prev_valid = true;
-        }
         list->CopyBufferRegion(tlrb[slot].Get(), 0, s.tilelen.Get(), 0, 4ull * s.tiles);
         if (s.packed) { list->CopyBufferRegion(hrb[slot].Get(), 0, s.slot.Get(), 0, 16); }
         list->SetComputeRootSignature(s.rs_dec.Get());
         list->SetPipelineState(s.pso_dec.Get());
-        list->SetComputeRoot32BitConstants(0, 8, cb, 0);
+        list->SetComputeRoot32BitConstants(0, 6, cb, 0);
         list->SetComputeRootDescriptorTable(1, s.h_dec_srv);
         list->SetComputeRootDescriptorTable(2, s.h_dec_u0);
         list->EndQuery(qh.Get(), D3D12_QUERY_TYPE_TIMESTAMP, slot * 4u + 2u);
@@ -953,7 +783,6 @@ bool ParseArgs(int argc, char** argv, Args& a) {
         else if (s == "--no-verify") { a.verify = false; }
         else if (s == "--packed") { a.packed = true; }
         else if (s == "--depth-fp16") { a.depth_fp16 = true; }
-        else if (s == "--delta") { a.delta = true; }
         else if (s == "--slot-words") { g_slot_words = static_cast<uint32_t>(std::atoi(nxt().c_str())); }
         else if (s == "--streams") {
             const std::string v = nxt();
@@ -1022,14 +851,6 @@ bool SetupStream(Ctx& c, Stream& s, const std::string& shaderSrc, std::string& e
     s.tilelen = MakeBuffer(c.dev.Get(), 4ull * s.tiles, D3D12_HEAP_TYPE_DEFAULT,
                            D3D12_RESOURCE_STATE_COMMON,
                            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
-    if (g_delta) {
-        s.delta = true;
-        for (int i = 0; i < 2; ++i) {
-            s.prev[i] = MakeTex2D(c.dev.Get(), s.w, s.h, s.tex_fmt,
-                                  D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                                  D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
-        }
-    }
     if (packed) {
         s.zero = MakeBuffer(c.dev.Get(), 64ull, D3D12_HEAP_TYPE_UPLOAD,
                             D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_RESOURCE_FLAG_NONE);
@@ -1043,8 +864,7 @@ bool SetupStream(Ctx& c, Stream& s, const std::string& shaderSrc, std::string& e
         }
     }
     if (s.src == nullptr || s.dst == nullptr || s.slot == nullptr || s.tilelen == nullptr ||
-        (packed && s.zero == nullptr) ||
-        (s.delta && (s.prev[0] == nullptr || s.prev[1] == nullptr))) {
+        (packed && s.zero == nullptr)) {
         err = "resource";
         return false;
     }
@@ -1066,7 +886,6 @@ int main(int argc, char** argv) {
     }
     if (a.shader.empty()) { a.shader = "fr_codec.hlsl"; }
     g_depth_fp16 = a.depth_fp16;
-    g_delta = a.delta;
     const std::string shaderSrc = ReadText(a.shader);
     if (shaderSrc.empty()) {
         std::printf("[fr] 读不到 shader: %s\n", a.shader.c_str());
@@ -1107,18 +926,12 @@ int main(int argc, char** argv) {
                     s.name.c_str(), s.w, s.h, s.tiles,
                     static_cast<double>(s.slot_bytes) / (1024.0 * 1024.0));
         if (a.verify) {
-            if (a.delta) {
-                if (!VerifySeq(c, s, man, s.is_depth)) {
-                    std::printf("[fr] %s delta verify 失败\n", s.name.c_str());
-                }
+            std::vector<uint8_t> raw0;
+            const std::string& p0 = s.is_depth ? f0.dp_path : f0.mv_path;
+            if (ReadFileVec(p0, raw0)) {
+                if (!VerifyOne(c, s, raw0)) { std::printf("[fr] %s verify 失败\n", s.name.c_str()); }
             } else {
-                std::vector<uint8_t> raw0;
-                const std::string& p0 = s.is_depth ? f0.dp_path : f0.mv_path;
-                if (ReadFileVec(p0, raw0)) {
-                    if (!VerifyOne(c, s, raw0)) { std::printf("[fr] %s verify 失败\n", s.name.c_str()); }
-                } else {
-                    std::printf("[fr] 读不到 %s\n", p0.c_str());
-                }
+                std::printf("[fr] 读不到 %s\n", p0.c_str());
             }
         }
         const uint32_t nfr = static_cast<uint32_t>(man.size());

@@ -287,7 +287,7 @@ int main(int argc, char** argv) {
     {
         D3D12_DESCRIPTOR_HEAP_DESC hd{};
         hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
-        hd.NumDescriptors = 4;
+        hd.NumDescriptors = 8;
         if (FAILED(dev->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&rtv_heap)))) { return 3; }
     }
     if (FAILED(sc.As(&sc3))) { std::printf("[harness] swapchain3 QI 失败\n"); return 3; }
@@ -300,6 +300,63 @@ int main(int argc, char** argv) {
         dev->CreateRenderTargetView(bb_res[i].Get(), nullptr, cd);
     }
     std::printf("[harness] 可见窗口 %ux%u + swapchain(R10G10B10A2, 4 bufs)\n", a.w, a.h);
+
+    // ---- ★ B：可选 HUDLESS 流（MGPU_HARNESS_HUDLESS=1）-------------------------
+    //   patch 模式（MGPU_H_MODE=0）需要 HUDless 与 backbuffer 做差得到 UI 支撑掩码。
+    //   这里造一个简单的支撑场景：hudless = 纯色（与 bb 底色相同），
+    //   bb 额外贴一块 1200×800 的实心 UI 区域 → patch 支撑约 12% 面积、其余 sparse 跳过。
+    const bool want_hud = [] {
+        const char* e = std::getenv("MGPU_HARNESS_HUDLESS");
+        return e != nullptr && e[0] == '1';
+    }();
+    ComPtr<ID3D12Resource> hud_res[4], blk_up;
+    UINT blkW = 1200u, blkH = 800u, blkPitch = 0u;
+    if (want_hud) {
+        D3D12_HEAP_PROPERTIES hp{};
+        hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+        D3D12_RESOURCE_DESC td{};
+        td.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        td.Width = a.w; td.Height = a.h;
+        td.DepthOrArraySize = 1; td.MipLevels = 1;
+        td.Format = DXGI_FORMAT_R10G10B10A2_UNORM;
+        td.SampleDesc.Count = 1;
+        td.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+        td.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+        for (UINT hi = 0; hi < 4; ++hi) {
+            if (FAILED(dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &td,
+                    D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr, IID_PPV_ARGS(&hud_res[hi])))) {
+                std::printf("[harness] hudless texture failed\n");
+                return 4;
+            }
+            D3D12_CPU_DESCRIPTOR_HANDLE hd = rtv_heap->GetCPUDescriptorHandleForHeapStart();
+            hd.ptr += static_cast<SIZE_T>(4 + hi) * rtv_inc;
+            dev->CreateRenderTargetView(hud_res[hi].Get(), nullptr, hd);
+        }
+        blkPitch = (blkW * 4u + 255u) & ~255u;
+        D3D12_HEAP_PROPERTIES up{}; up.Type = D3D12_HEAP_TYPE_UPLOAD;
+        D3D12_RESOURCE_DESC bd{};
+        bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        bd.Width = static_cast<UINT64>(blkPitch) * blkH;
+        bd.Height = 1; bd.DepthOrArraySize = 1; bd.MipLevels = 1;
+        bd.Format = DXGI_FORMAT_UNKNOWN; bd.SampleDesc.Count = 1;
+        bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        if (FAILED(dev->CreateCommittedResource(&up, D3D12_HEAP_FLAG_NONE, &bd,
+                D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&blk_up)))) {
+            std::printf("[harness] hudless upload failed\n");
+            return 4;
+        }
+        void* p = nullptr;
+        if (SUCCEEDED(blk_up->Map(0, nullptr, &p)) && p != nullptr) {
+            const uint32_t word = 1023u | (64u << 10) | (64u << 20) | (3u << 30);
+            for (UINT y = 0; y < blkH; ++y) {
+                uint32_t* row = reinterpret_cast<uint32_t*>(
+                    static_cast<uint8_t*>(p) + static_cast<size_t>(blkPitch) * y);
+                for (UINT x = 0; x < blkW; ++x) { row[x] = word; }
+            }
+            blk_up->Unmap(0, nullptr);
+        }
+        std::printf("[harness] HUDLESS stream ON (%ux%u, UI block %ux%u@240,240)\n", a.w, a.h, blkW, blkH);
+    }
 
     const auto F_UAV = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
     const uint32_t rw = a.w, rh = a.h;    // 与游戏一致：MV/depth 也在渲染分辨率
@@ -443,6 +500,27 @@ int main(int argc, char** argv) {
         cd.ptr += static_cast<SIZE_T>(bi) * rtv_inc;
         const FLOAT col[4] = { (f & 63) / 63.0f, ((f >> 2) & 63) / 63.0f, 0.25f, 1.0f };
         list->ClearRenderTargetView(cd, col, 0, nullptr);
+        if (want_hud) {
+            const UINT hi = static_cast<UINT>(f) & 3u;
+            D3D12_CPU_DESCRIPTOR_HANDLE hd = rtv_heap->GetCPUDescriptorHandleForHeapStart();
+            hd.ptr += static_cast<SIZE_T>(4 + hi) * rtv_inc;
+            list->ClearRenderTargetView(hd, col, 0, nullptr);
+            tr(bb, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_DEST);
+            D3D12_TEXTURE_COPY_LOCATION dl{};
+            dl.pResource = bb;
+            dl.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+            dl.SubresourceIndex = 0;
+            D3D12_TEXTURE_COPY_LOCATION sl{};
+            sl.pResource = blk_up.Get();
+            sl.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+            sl.PlacedFootprint.Footprint.Format = DXGI_FORMAT_R10G10B10A2_UNORM;
+            sl.PlacedFootprint.Footprint.Width = blkW;
+            sl.PlacedFootprint.Footprint.Height = blkH;
+            sl.PlacedFootprint.Footprint.Depth = 1;
+            sl.PlacedFootprint.Footprint.RowPitch = blkPitch;
+            list->CopyTextureRegion(&dl, 240, 240, 0, &sl, nullptr);
+            tr(bb, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_RENDER_TARGET);
+        }
 
         if (api->frame_begin != nullptr) { api->frame_begin(q.Get()); }
         MgpuFgFrame fr{};
@@ -478,6 +556,10 @@ int main(int argc, char** argv) {
             D3D12_RESOURCE_STATE_COPY_DEST);
         set(MGPU_FG_STREAM_DEPTH, depth.Get(), DXGI_FORMAT_R32_FLOAT, rw, rh,
             D3D12_RESOURCE_STATE_COPY_DEST);
+        if (want_hud) {
+            set(MGPU_FG_STREAM_HUDLESS, hud_res[static_cast<UINT>(f) & 3u].Get(),
+                DXGI_FORMAT_R10G10B10A2_UNORM, a.w, a.h, D3D12_RESOURCE_STATE_RENDER_TARGET);
+        }
 
         g_sink(&fr, g_sink_user);
         tr(bb, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PRESENT);

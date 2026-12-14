@@ -121,6 +121,9 @@ public:
     bool stream_codec(uint32_t stream) const {
         return (c_ != nullptr && stream < xm::kMaxStreams && c_->streams[stream].codec != 0u);
     }
+    uint32_t stream_lane(uint32_t stream) const {
+        return (c_ != nullptr && stream < xm::kMaxStreams) ? c_->streams[stream].lane : 0u;
+    }
     // 槽资源本身（codec 时是 BUFFER；否则是 TEXTURE2D）
     ID3D12Resource* slot_mv(uint32_t s) const { return (s < mv_.size()) ? mv_[s].Get() : nullptr; }
     ID3D12Resource* slot_depth(uint32_t s) const { return (s < dp_.size()) ? dp_[s].Get() : nullptr; }

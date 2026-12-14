@@ -511,50 +511,38 @@ legacy50 有余量升到 k=3（out 到 120，`pub` 被限到 40fps），其余�
 - 与真实游戏仍不同的一点：harness 渲染卡除编码外没有游戏渲染负载、也没有随机 hitch。
   若要更贴合可在 harness 里加背景 GPU 负载（可选，当前结论不受影响）。
 
-### 8.10 A（DepthFp16）/ C（TILE_DELTA）落地，B（UI patch sparse）现状（2026-12-14）
+### 8.10 A（DepthFp16）落地；B（UI/H 车道 fr R10）落地；C 已放弃；E 评估（2026-12-14）
 
 **A. DepthFp16（默认 ON，`MGPU_DEPTH_FP16=0` 关闭）**
-- 复用 lock_frame `fr_codec.hlsl` 已有 `DEPTH32 && DEPTH_FP16` 变体（ldPix 经 f16 取整，
-  解码端不变）；新增构建期 CSO：`fr_encode32f16.cso`、`fr_encodep32f16.cso`。
-- `FrCodecGpu` 增加 `enc_dp_f16/encp_dp_f16`（可选加载，缺 CSO 自动关）；bridge 按
-  `MGPU_DEPTH_FP16` 设置并打 `[fr] depth fp16 -> ON/OFF`。
-- 实测：
-  - `fr_codec_bench --depth-fp16`（4K depth 8 帧）：coded p50 **12.46 → 8.40 MB**，
-    压缩比 2.54× → **3.77×**（−33%）；最大相对误差 0.089%（采样 >0.1% 的相对误差像素 1/202303）。
-  - 复现台 09_fr_direct_100（20s）：`[fr] coded depth 13.6 → 8.54 MB/frame (3.71×)`，
-    0 设备移除，out 100–115（波动来自 GPU 时钟/热态）。
+- 复用 lock_frame `fr_codec.hlsl` 已有 `DEPTH32 && DEPTH_FP16` 变体；新增构建期 CSO：
+  `fr_encode32f16.cso`、`fr_encodep32f16.cso`（`tools/perf/win/build_fr_cso.bat` 一次产出全部 fr CSO）。
+- `FrCodecGpu` 增加 fp16 编码 PSO（缺 CSO 自动回退普通深度）；bridge 按 `MGPU_DEPTH_FP16` 设置并打
+  `[fr] depth fp16 -> ON/OFF`。
+- 实测：`fr_codec_bench --depth-fp16`：depth coded **12.46 → 8.40 MB**，压缩比 **2.54× → 3.77×（−33%）**；
+  复现台 09_fr_direct_100：`[fr] coded depth 8.54 MB/frame (3.71×)`，0 设备移除。
 
-**C. TILE_DELTA（无损；默认 OFF，`MGPU_FR_DELTA=1` 开启，两端都要设）**
-- `fr_codec.hlsl` 新增编译宏 `TILE_DELTA`（新增 `HasPrev`；t1=上一帧纹理 SRV；
-  u2=写下一帧 prev 纹理 UAV）：每个 32×8 tile 与上一帧逐像素相同 → 只写 4B 头
-  （`hdr &= 0x100`），解码端直接跳过写（目标纹理保留上一帧内容），**完全无损**。
-- `FrCodecGpu`：root signature 扩展（常量 6→8；t1/u2 两个描述符表），ping-pong prev
-  纹理（MV R16G16F / depth R32F），PSO 来自 `fr_encd(.32/.32f16).cso`、`fr_decd(.32).cso`。
-- 验证（bench 新增 `--delta`，`VerifySeq` 顺序多帧逐字节比对）：
-  - 32 帧互不相同的 dump：`delta verify: frames=32 exact=32 maxdiff=0 diff_bytes=0`（BIT-EXACT）。
-  - 重复同一帧（帧间全相同）：coded **0.12 MB/frame（256×）**，decode 0.24ms（跳过写），
-    4/4 帧 bit-exact。
-  - 复现台 harness 的 MV/DP 是启动时上传一次的真实 dump（**帧间完全静态**），
-    因此 09 跑出 `coded mv/depth = 0.12 MB/frame（256×）`，encode 段 266/291 µs/帧。
-- **现实内容命中率**：对 `f00` vs `f01` dump 采样统计“整 tile 与上一帧完全相同”的比例：
-  MV ≈ **0.0%**、depth ≈ **0.7%** —— 真实运动场景下“整 tile 逐像素相同”很少见。
-  所以 TILE_DELTA 目前的价值主要在菜单/暂停/静止画面；真实运动场景收益有限且
-  producer 还要每帧写 prev 纹理（2×33MB）。**默认保持 OFF**；若要在真实场景也省字节，
-  下一步应把“整 tile 相同跳过”升级为 **temporal residual（bit9）**：与上一帧逐像素做残差
-  再走现有位宽打包（解码端需要 prev SRV，且同样要求消费端 1:1 顺序解码）。
+**C. TILE_DELTA —— 已放弃（代码回滚）**
+- 原型（整 tile 与上一帧逐像素相同则只写 4B 头，解码端跳过写）曾实现并通过 bench 多帧
+  bit-exact（32/32 maxdiff=0；同帧重复 0.12MB/帧 256×）。
+- 但真实 dump 相邻帧的“整 tile 逐像素相同”命中率：MV ≈ **0.0%**、depth ≈ **0.7%**；
+  真实运动场景几乎不省字节，producer 还要每帧写 prev 纹理（2×33MB）。性价比不成立 ⇒ **放弃并回滚**。
 
-**B. UI patch sparse/dirty 的现状（未在 fr_direct 矩阵启用）**
-- 现有 sparse 实现（`codec_encode_ui_sparse.hlsl`，alpha=0 表示支撑外，空 tile 只写 4B 头，
-  4K patch 34MB→3–5MB）依赖 **UI patch 的 alpha 支撑掩码**（lock_frame 合成 patch 的形态）。
-- 但当前 fr_direct 矩阵的 UI 车道是 **raw 半分辨率 HUDless（`hudless_down.hlsl` 输出 alpha 恒 1）**，
-  8.3MB/帧；对它做 sparse 不会跳过任何 tile；且 `FrCodecGpu` 目前没有 UIFMT_R10 的
-  encode/decode PSO 与 host 侧 R10 解码路由（`decode_codec_slot` 只按 MV/depth 调）。
-- 因此 B 需要下一步接线：① 给 `FrCodecGpu` 加 `UIFMT_R10` 变体（`fr_encode10/fr_decode10`，
-  并在 TILE_DELTA 的 R10 分支补 `ldPrev/stPrev`）；② `MGPU_UI_PROTO=codec` + `MGPU_UI_IMPL=fr/fr_direct`
-  时 UI 槽改 buffer 码流，host `decode_codec_slot` 按 UI 流走 R10 解码；③ 生产端已有
-  `encode_patch_into_slot` 的 sparse 路径可复用/替换成 fr R10 sparse+dirty。
+**B. UI/H 车道 fr R10 码流（已接线，复现台 H 模式验证通过）**
+- 新增 R10 变体：`fr_encode10`（`UIFMT_R10` + `UI_ALPHA_SPARSE`：alpha=0=支撑外，整空 tile 只写
+  4B mode=3 头）、`fr_decode10`（mode=3 解 0）；`FrCodecGpu::encode_ui_direct`（UAV 直写共享槽→COMMON，
+  与 fr_direct 同形）和 `decode(..., ui=true)`；bridge `fr_encode_ui_direct/fr_decode_ui`。
+- 生产端：H 车道 / patch 分支在 `impl_is_fr_direct(kStreamUi)` 时走 `fr_encode_ui_direct`；
+  host `decode_codec_slot` 按 UI 流 lane 选 R10 fr / legacy 解码（之前固定先试 fr MV PSO 会解坏 R10）。
+- 复现台：`fm_fakefg_win.cpp` 新增可选 `MGPU_HARNESS_HUDLESS=1`（4 环 HUDLESS 纹理，避免与
+  producer 异步列表竞争；hudless=纯色、bb 贴 1200×800 UI 块）。矩阵新增 `10_fr_direct_ui`（H 模式，
+  UI proto=codec/impl=fr_direct）。实测（15s pilot）：plan `ui(... L5)`、`[fr] encodeUiDirect 1920x1080`、
+  out **114.5**（out_in 119.9）、in_hz 59.5、pairmiss=0、**0 设备移除**，consumer `hud` 0.2ms/批。
+- 说明：H 车道的图像是**整幅半分辨率 HUDless**（`hudless_down.hlsl` alpha 恒 1），所以
+  `UI_ALPHA_SPARSE` 在当前 H 形状下跳过 0 个 tile；当前收益是 R10 无损码流（替代 8.3MB raw 拷贝）+
+  fr_direct 直写。真正 sparse 需要 **alpha=支撑掩码的 patch 流**；旧 patch 路径 `MGPU_H_MODE=0` 是文档
+  标注的历史调试路径（实测连 legacy 都会让 producer device removed 0x887A002B）→ 不恢复；
+  若要做 sparse UI patch，应在 H lane 上生成 support（或重做 patch 流）。
 
-**E. conv 观察**：同一 09 配置下 `conv` 在 0.65–1.5 ms/批之间波动（GPU 时钟/热态）；
-根因仍是 WGC 的 D3D11 66MB `CopyResource` + 格式转换。下一步可评估 D3D11on12 直读
-WGC 纹理或把转换融合进现有 pass，目标省 ~1–2ms 显示卡 GPU。
-
+**E. conv 观察**：同配置 `conv` 0.65–2.8 ms/批波动（GPU 时钟/热态）；根因是 WGC 的 D3D11 66MB
+`CopyResource` + 格式转换（`colour_bridge_win.h::update/convert`）。可行的下一步是把 WGC 帧纹理直接
+当 D3D11 SRV（若与共享设备同设备）做 D3D11 compute 转换进共享槽，省掉一次 66MB 拷贝；需较大改动。

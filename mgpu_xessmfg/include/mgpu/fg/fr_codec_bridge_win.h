@@ -56,22 +56,11 @@ inline FrCodecGpu& fr_codec() {
 }
 
 // ★ 2026-12-14（A：DepthFp16）：深度按 fp16 精度编码（-34% 字节 / ~70% tile 常量提前退出 /
-//   最大相对距离误差 0.089%）。默认开（A 已采纳），`MGPU_DEPTH_FP16=0` 可退回逐位无损深度。
+//   最大相对距离误差 0.089%）。默认开，`MGPU_DEPTH_FP16=0` 可退回逐位无损深度。
 inline bool fr_depth_fp16() {
     static const bool on = [] {
         const char* e = std::getenv("MGPU_DEPTH_FP16");
         return !(e != nullptr && e[0] == '0');
-    }();
-    return on;
-}
-
-// ★ 2026-12-14（C：TILE_DELTA）：与上一帧同位置 tile 完全相同则只发 4B 头（无损）。
-//   默认 OFF（需要两端都部署 fr_encd*/fr_decd*.cso，且消费端必须逐帧有序解码）；
-//   `MGPU_FR_DELTA=1` 开启（生产端+消费端都要设）。
-inline bool fr_delta() {
-    static const bool on = [] {
-        const char* e = std::getenv("MGPU_FR_DELTA");
-        return (e != nullptr && e[0] == '1');
     }();
     return on;
 }
@@ -160,9 +149,6 @@ inline bool fr_ready(ID3D12Device* dev) {
         const bool want_f16 = fr_depth_fp16();
         c.depth_fp16 = want_f16 && c.depth_fp16_ready;
         fr_log_line("[fr] depth fp16 -> %s", c.depth_fp16 ? "ON" : (want_f16 ? "OFF (CSO missing)" : "OFF"));
-        const bool want_delta = fr_delta();
-        c.delta = want_delta && c.delta_ready;
-        fr_log_line("[fr] tile-delta -> %s", c.delta ? "ON" : (want_delta ? "OFF (CSO missing)" : "OFF"));
     }
     return ok;
 }
@@ -179,6 +165,26 @@ inline bool fr_encode_direct(ID3D12GraphicsCommandList* cl, ID3D12Device* dev, I
     static int told = 0;
     if (ok && told < 3) { ++told; fr_log_line("[fr] encodeDirect %s %ux%u", depth ? "depth" : "mv", w, h); }
     return ok;
+}
+
+// ★ 2026-12-14（B：UI patch sparse）：R10 patch 直写共享槽 / R10 解码。
+inline bool fr_encode_ui_direct(ID3D12GraphicsCommandList* cl, ID3D12Device* dev, ID3D12Resource* src,
+                                uint32_t state, ID3D12Resource* slotBuf, uint32_t w, uint32_t h) {
+    if (!(fr_enabled(0) || fr_enabled(1))) { return false; }
+    if (!fr_ready(dev)) { return false; }
+    std::lock_guard<std::mutex> gk(fr_lock());
+    const bool ok = fr_codec().encode_ui_direct(cl, src, state, slotBuf, w, h);
+    static int told = 0;
+    if (ok && told < 3) { ++told; fr_log_line("[fr] encodeUiDirect %ux%u", w, h); }
+    return ok;
+}
+
+inline bool fr_decode_ui(ID3D12GraphicsCommandList* cl, ID3D12Device* dev, ID3D12Resource* slot,
+                         ID3D12Resource* dst, uint32_t w, uint32_t h) {
+    if (!(fr_enabled(0) || fr_enabled(1))) { return false; }
+    if (!fr_ready(dev)) { return false; }
+    std::lock_guard<std::mutex> gk(fr_lock());
+    return fr_codec().decode(cl, slot, dst, w, h, false, false, true);
 }
 
 inline bool fr_encode(ID3D12GraphicsCommandList* cl, ID3D12Device* dev, ID3D12Resource* src,
