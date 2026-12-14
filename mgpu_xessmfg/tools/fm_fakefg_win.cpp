@@ -253,9 +253,13 @@ int main(int argc, char** argv) {
     // 用**普通应用窗口**形状（有标题栏/边框、非 topmost）：
     //   WGC 的 CreateForWindow 对"裸 popup + topmost"窗口返回 E_INVALIDARG（实测
     //   0x80070057），对普通窗口正常。
+    // ★ 2026-12-14：**无边框 3840x2160**（对齐真实游戏的 borderless fullscreen）。
+    //   以前用 WS_OVERLAPPEDWINDOW + AdjustWindowRectEx：窗口比屏幕高 → 客户区被压成
+    //   3840x2135，WGC 抓到 3842x2174 ⇒ 消费端 marker 角点（按 WGC 尺寸算）与生产端画在
+    //   3840x2160 后缓冲上的角点错位 ⇒ marker 永远解不出（ok=0 fail=N），配对退回时间窗。
+    //   改成 WS_POPUP（注意不加 topmost：WGC CreateForWindow 对 popup+topmost 会拒绝）。
     RECT rc{ 0, 0, static_cast<LONG>(a.w), static_cast<LONG>(a.h) };
-    const DWORD style = WS_OVERLAPPEDWINDOW;
-    AdjustWindowRectEx(&rc, style, FALSE, 0);
+    const DWORD style = WS_POPUP;
     HWND hwnd = CreateWindowExW(0, kCls, L"fr_harness", style | WS_VISIBLE,
                                 0, 0, rc.right - rc.left, rc.bottom - rc.top,
                                 nullptr, nullptr, wc.hInstance, nullptr);

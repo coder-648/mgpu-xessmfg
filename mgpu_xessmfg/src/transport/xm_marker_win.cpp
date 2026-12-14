@@ -114,7 +114,7 @@ bool build_pipeline() {
     }
     D3D12_DESCRIPTOR_HEAP_DESC hd{};
     hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
-    hd.NumDescriptors = 1;
+    hd.NumDescriptors = 4;   // ★ 2026-12-14：4 环（in-flight 帧不覆盖同一 RTV 描述符）
     if (FAILED(g_st.dev->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&g_st.rtv_heap)))) { return false; }
     return true;
 }
@@ -205,30 +205,52 @@ bool marker_stamp(void* cmd_raw, void* target_raw, uint32_t dxgi_format,
     b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
     b.Transition.pResource = target;
     b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-    b.Transition.StateBefore = declared;
-    b.Transition.StateAfter  = D3D12_RESOURCE_STATE_RENDER_TARGET;
-    cl->ResourceBarrier(1, &b);
+    // ★★ 2026-12-14：**同状态 transition 是非法 barrier**（D3D12 要求 StateBefore !=
+    //   StateAfter）。真机上 declared 常见 PRESENT（要转）；复现台 harness 的 backbuffer
+    //   已经是 RENDER_TARGET ⇒ 以前做 RENDER_TARGET→RENDER_TARGET，跑几帧后
+    //   DEVICE REMOVED 0x887A0001（INVALID_CALL）。同状态时直接跳过 barrier。
+    const bool need_bar = (declared != D3D12_RESOURCE_STATE_RENDER_TARGET);
+    if (need_bar) {
+        b.Transition.StateBefore = declared;
+        b.Transition.StateAfter  = D3D12_RESOURCE_STATE_RENDER_TARGET;
+        cl->ResourceBarrier(1, &b);
+    }
 
+    const UINT rtt_inc = g_st.dev->GetDescriptorHandleIncrementSize(
+        D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
     D3D12_CPU_DESCRIPTOR_HANDLE rtv = g_st.rtv_heap->GetCPUDescriptorHandleForHeapStart();
+    rtv.ptr += static_cast<SIZE_T>(frame.frame_id & 3u) * rtt_inc;   // 4 环：避免覆盖在飞帧的描述符
     g_st.dev->CreateRenderTargetView(target, nullptr, rtv);
     cl->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
     cl->SetGraphicsRootSignature(g_st.rs.Get());
     const uint32_t mc[8] = { code, out_w, out_h, snow::kMarkerSide, snow::kMarkerCells, 0u, 0u, 0u };
     cl->SetGraphicsRoot32BitConstants(0, 8, mc, 0);
     cl->SetPipelineState(pso);
-    D3D12_VIEWPORT vp{};
-    vp.Width = static_cast<float>(out_w);
-    vp.Height = static_cast<float>(out_h);
-    vp.MaxDepth = 1.0f;
-    cl->RSSetViewports(1, &vp);
-    const D3D12_RECT rc{ 0, 0, static_cast<LONG>(out_w), static_cast<LONG>(out_h) };
-    cl->RSSetScissorRects(1, &rc);
     cl->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-    cl->DrawInstanced(3, 1, 0, 0);
+    // ★ 2026-12-14：只光栅化四个 6x6 角块（PS 用绝对 SV_Position，viewport 原点透明）——
+    //   lock_frame v32 同款：像素覆盖从 8.3M 降到 144，少一轮全屏 PS 开销。
+    for (uint32_t ci = 0u; ci < snow::kMarkerCorners; ++ci) {
+        uint32_t x = 0u, y = 0u;
+        snow::marker_corner(ci, out_w, out_h, &x, &y);
+        D3D12_VIEWPORT vp{};
+        vp.TopLeftX = static_cast<float>(x);
+        vp.TopLeftY = static_cast<float>(y);
+        vp.Width  = static_cast<float>(snow::kMarkerSide);
+        vp.Height = static_cast<float>(snow::kMarkerSide);
+        vp.MaxDepth = 1.0f;
+        cl->RSSetViewports(1, &vp);
+        const D3D12_RECT rc{ static_cast<LONG>(x), static_cast<LONG>(y),
+                             static_cast<LONG>(x + snow::kMarkerSide),
+                             static_cast<LONG>(y + snow::kMarkerSide) };
+        cl->RSSetScissorRects(1, &rc);
+        cl->DrawInstanced(3, 1, 0, 0);
+    }
 
-    b.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
-    b.Transition.StateAfter  = declared;
-    cl->ResourceBarrier(1, &b);
+    if (need_bar) {
+        b.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
+        b.Transition.StateAfter  = declared;
+        cl->ResourceBarrier(1, &b);
+    }
     return true;
 }
 

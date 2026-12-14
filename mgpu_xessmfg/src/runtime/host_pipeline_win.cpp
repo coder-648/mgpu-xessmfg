@@ -38,8 +38,19 @@ StageResult stage_capture(LoopState& lc) {
     //   整体错位一拍，正是重影的来源之一。lock_frame 的做法就是直接丢这一帧。
     if (h.mv_on && h.cap_fid != 0u && h.cap_fid == h.pair_last_fid &&
         h.pair_last_fid != 0u) {
-        ++h.n_pair_dup;
-        return StageResult::Skip;
+        // ★★ 2026-12-14（marker 启用后暴露的活锁）：cap_fid 只在 drain_game() 里更新，
+        //   原来在这里**不 drain 就直接 Skip** ⇒ marker 解出 fid 后每轮都看到同一个
+        //   cap_fid，永远 Skip、不再 Present（实测 24 帧后彻底停住）。先 drain 再判重：
+        //   · 拿到新颜色（新 fid）→ 继续走配对；
+        //   · 仍是同一 fid（面板 120Hz 重复交付 / 无新帧）→ 才 Skip。
+        const double td0 = now_ms();
+        const bool gc = drain_game(h);
+        h.loop_sum_drain += (now_ms() - td0);
+        (void)gc;   // 这里只是判重前补一次 drain，不算 WGC 失败（drainfail 指标保持干净）
+        if (h.cap_fid != 0u && h.cap_fid == h.pair_last_fid && h.pair_last_fid != 0u) {
+            ++h.n_pair_dup;
+            return StageResult::Skip;
+        }
     }
     // v4 canonical（13 §13.8）：会话不是"100% 码流 + patch"形态 -> 停在 1X（不 tag/不插帧）。
     const bool     wg_fg1x = h.pf_fg1x() || h.ring.unsupported();
@@ -169,16 +180,20 @@ StageResult stage_capture(LoopState& lc) {
                 views[sIdx].frame_id     = fm.frame_id;
                 views[sIdx].frame_qpc_ms = fm.qpc_ms;
                 views[sIdx].published    = fm.published;
+                views[sIdx].frame_key    = fm.frame_key;
             }
             const uint32_t seq12 = static_cast<uint32_t>(h.cap_fid & 0xFFFu);
             const uint32_t ms12  = static_cast<uint32_t>(h.cap_qpc_ms & 0xFFFu);
             const mgpu_pair::Match m = mgpu_pair::find_exact(views, static_cast<int>(nsl2),
                                                            seq12, ms12, 120u, true);
             if (m.slot >= 0 && !m.ambiguous) {
-                if (views[m.slot].published > h.pair_last_seq) {
+                // ★ 2026-12-14：用**全局 frame_key**（与无 marker 时间路径同一把尺），
+                //   不能用 `published`（槽内代数 1/2…，轮转到槽 0 时还会回退）。
+                const uint64_t fk = views[m.slot].frame_key;
+                if (fk != 0ull && fk > h.pair_last_seq) {
                     h.mv_slot = static_cast<uint32_t>(m.slot);
-                    h.mv_seq  = views[m.slot].published;
-                    h.pair_last_seq = views[m.slot].published;
+                    h.mv_seq  = fk;
+                    h.pair_last_seq = fk;
                     h.pair_last_fid = h.cap_fid;
                     got = true;
                     ++h.n_pair_hit; ++h.n_pair_hit_total;
@@ -244,7 +259,7 @@ StageResult stage_capture(LoopState& lc) {
                         const uint32_t d = static_cast<uint32_t>(
                             mgpu_pair::ms12_distance(mgpu_pair::ms12_of(fm.qpc_ms), ms12));
                         if (d < best_ms) { best_ms = d; same_seq = static_cast<int>(sIdx); }
-                        if (fm.published > best_pub) { best_pub = fm.published; }
+                        if (fm.frame_key > best_pub) { best_pub = fm.frame_key; }
                     }
                     const char* why = (same_seq < 0) ? "no_seq12"
                                     : (best_ms > 120u) ? "ms_win"

@@ -468,3 +468,45 @@ decode 用 **raw SRV 直接读共享槽**。这样跨卡字节 ≈ 实际用到�
 
 10/10 `forced=0`、0 设备移除、`pairmiss=0`。注意 k 是 FSM 根据显示卡余量自选的：
 legacy50 有余量升到 k=3（out 到 120，`pub` 被限到 40fps），其余仍是 k=2。
+
+### 8.9 复现台补齐 marker 盖章 + 回压评估（2026-12-14）
+
+**背景**：§8.8 关 `MGPU_MARKER_READ` 只是绕开"复现台生产端没盖章"的缺口；marker 的本意是
+**WGC 颜色帧 ↔ MV/Depth 的精确配对**。按真实场景补齐：生产端盖章、消费端读回，并优先用
+非阻塞的延迟读法（`MGPU_WGC_LAGMARK=1`：本帧只提交拷贝，Map 上一帧的 staging）。
+
+**复现台配置（已写入 `tools/perf/win/{prod,cons}_base.bat`）**：
+- `prod_base`: `if not defined MGPU_MARKER set "MGPU_MARKER=1"`
+- `cons_base`: `MGPU_MARKER_READ=1` + `MGPU_WGC_LAGMARK=1`（替代原来的 `MARKER_READ=1` 同步 Map）
+
+**过程中修掉的 4 个真实 bug（都是补齐 marker 后暴露的）**：
+1. `marker_stamp` 对同状态做 transition barrier（`declared` 已是 RENDER_TARGET 时
+   `RT→RT` 非法）→ 复现台跑 ~27 帧 `DEVICE REMOVED 0x887A0001`。改为同状态跳过 barrier；
+   RTV 描述符改 4 环；绘制改成 4 个 6×6 小 viewport/scissor（像素覆盖 8.3M→144，lock_frame v32 同款）。
+2. harness 窗口是 `WS_OVERLAPPEDWINDOW + AdjustWindowRect`：客户区被压成 3840×2135、
+   WGC 抓到 3842×2174 ⇒ marker 角点（按 WGC 尺寸算）与生产端画在 3840×2160 后缓冲上的错位，
+   `marker decode ok=0`。改为 `WS_POPUP` 3840×2160（贴合真实 borderless fullscreen）→ WGC client 3840×2160。
+3. 配对键混用：marker 路径拿 `published`（槽内代数）与无 marker 时间路径写入的 `frame_key`
+   比较，还把它当 `mv_seq` 回报 credit ⇒ `pairmiss`。统一改为 `frame_key`（`pair_core.h` SlotView 加 `frame_key`）。
+4. 重复颜色守卫在 `drain_game()` **之前**就 `Skip`：marker 解出 fid 后 `cap_fid` 不再更新 ⇒
+   24 帧后永久 Skip（活锁）。改为先 drain 再判重。
+- 另加 `[wgc] marker decode: ok=.. fail=..` 统计日志（每 300 帧一行）便于确认。
+
+**验证（20 s pilot，默认 N 渲染 / A 显示）**：
+| 配置 | out/s | pairmiss | marker decode | loop period | 设备移除 |
+|---|---|---|---|---|---|
+| fr_direct 100% | 115.6（末窗 119.1） | **0** | ok=892 fail=8 | 16.8 ms | 0 |
+| fr_direct 50% | 115.7（末窗 119.6） | **0** | ok=893 fail=7 | 16.7 ms | 0 |
+
+`dr` ≈5.1–5.6 ms（lagmark 的 Map 仍要等前一帧 D3D11 的 66MB 颜色拷贝；比同步读 9.4 ms 好，
+且 loop period 已到 16.7ms≈120Hz 上限）。
+
+**回压评估：已存在且生效，无需新增机制**：
+- 两端 `MGPU_PACE=1`；消费端 FSM 把 pace 目标写进 DfSync，生产端 `api_present` 的
+  `before_present()` 在**游戏 Present 里真实阻塞**：如 `02_legacy_50`（k=3）metrics
+  `lim(calls=1 engage=1 waits=1 wait_sum=22548 lk=3)` —— harness 被从 60 压到 40fps
+  （`pub=40`，out=120=3×40）。
+- `MGPU_CREDIT=1`：credit 闸门按 `frames[].frame_key` 与 `df_presented_seq` 有界等待
+  （50ms 上限，超时丢帧），防止覆盖消费端还在读的槽。
+- 与真实游戏仍不同的一点：harness 渲染卡除编码外没有游戏渲染负载、也没有随机 hitch。
+  若要更贴合可在 harness 里加背景 GPU 负载（可选，当前结论不受影响）。

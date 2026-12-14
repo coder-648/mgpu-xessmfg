@@ -115,6 +115,18 @@ static bool decode_marker_block(const uint8_t* base, size_t pitch, size_t bpp,
     return true;
 }
 
+// ★ 2026-12-14：marker 解码统计（验证生产端盖章↔消费端读回真的配对）
+static void marker_stat_note(bool ok) {
+    static uint64_t s_ok = 0ull, s_fail = 0ull;
+    if (ok) { ++s_ok; } else { ++s_fail; }
+    if (((s_ok + s_fail) % 300ull) == 0ull) {
+        std::printf("[wgc] marker decode: ok=%llu fail=%llu\n",
+                    static_cast<unsigned long long>(s_ok),
+                    static_cast<unsigned long long>(s_fail));
+        std::fflush(stdout);
+    }
+}
+
 }  // namespace
 
 struct WgcCapture::Impl {
@@ -404,6 +416,7 @@ bool WgcCapture::next_latest(FrameArrival& out) {
             out.qpc_ms   = static_cast<uint64_t>(GetTickCount64());
             out.flags    = 1u;
             D3D11_MAPPED_SUBRESOURCE m{};
+            bool dec_ok = false;
             if (impl_->lstage[impl_->lm_prev_i] != nullptr &&
                 SUCCEEDED(impl_->ctx->Map(impl_->lstage[impl_->lm_prev_i].Get(), 0,
                                           D3D11_MAP_READ, 0, &m))) {
@@ -430,9 +443,11 @@ bool WgcCapture::next_latest(FrameArrival& out) {
                         out.frame_id = mgpu::fg::snow::seq_from_payload(code);
                         out.qpc_ms   = mgpu::fg::snow::ms_from_payload(code);
                         out.flags    = 0u;
+                        dec_ok = true;
                     }
                 }
             }
+            marker_stat_note(dec_ok);
             D3D11_TEXTURE2D_DESC ptd{};
             impl_->lm_prev_tex->GetDesc(&ptd);
             out.width  = ptd.Width;
@@ -625,6 +640,7 @@ bool WgcCapture::emit(ID3D11Texture2D* src, FrameArrival& out) {
         out.qpc_ms   = static_cast<uint64_t>(GetTickCount64());
         out.flags    = 1u;   // bit0 = no-marker
     }
+    marker_stat_note(mr.ok);
     out.width    = td.Width;
     out.height   = td.Height;
     out.native   = native;        // borrow：WGC 纹理；否则 ring 拷贝目标
