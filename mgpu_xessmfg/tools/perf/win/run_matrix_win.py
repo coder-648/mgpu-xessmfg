@@ -53,7 +53,7 @@ CASES = [
     # ★ B: UI patch sparse (R10+alpha sparse, fr_direct)
     ("10_fr_direct_patch", "fr_direct", 100, {"MGPU_FR_CODEC": "1", "MGPU_MV_IMPL": "fr_direct",
                                            "MGPU_DP_IMPL": "fr_direct", "MGPU_UI_PROTO": "codec",
-                                           "MGPU_UI_IMPL": "fr_direct", "MGPU_HARNESS_HUDLESS": "1",
+                                           "MGPU_UI_IMPL": "fr_direct", "MGPU_H_MODE": "0", "MGPU_HARNESS_HUDLESS": "1",
                                            "MGPU_MV_SCALE_PCT": "100"}, "5/5/5"),
 ]
 

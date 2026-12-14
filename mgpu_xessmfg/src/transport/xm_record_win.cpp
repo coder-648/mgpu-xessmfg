@@ -97,7 +97,13 @@ bool record_patch_on_title_list(ID3D12GraphicsCommandList* cl, uint32_t slot) {
                                       g_pending.pw, g_pending.ph);
     bool ok = false;
     if (synth_ok) {
-        ok = encode_patch_into_slot(cl, dst, uslot, g_pending.pw, g_pending.ph, false);
+        // ★ 2026-12-14（B：UI 支撑域 sparse）：UI impl=fr_direct 时走 R10 + UI_ALPHA_SPARSE 直写共享槽
+        ok = mgpu::fg::xm::tx::impl_is_fr_direct(xm::kStreamUi)
+            ? mgpu::fg::fr_encode_ui_direct(cl, g_dev, g_ui_local.Get(),
+                                            D3D12_RESOURCE_STATE_COMMON,
+                                            dst, g_pending.pw, g_pending.ph)
+            : encode_patch_into_slot(cl, dst, uslot, g_pending.pw, g_pending.ph, false);
+        if (ok) { mgpu::fg::fr_tilelen_tick_ui(cl, g_dev); }
     }
     bar(g_pending.bb, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, g_pending.bbs);
     bar(g_pending.dh, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, g_pending.dhs);
@@ -424,7 +430,15 @@ void MGPU_FG_CALL on_record(const MgpuFgFrame* f, void* /*user*/) {
             (now_hbr < g_sync->hb_consumer_ms + 1000ull);
         if (!rec_consumer_alive) { g_pending.pw = 0u; g_pending.ph = 0u; }
     }
-    if (!g_h_mode && !g_rec_slot_valid && g_psess_engage && g_transport == kTransportCodec &&
+    // ★ 2026-12-14（B：UI 支撑域）：只要消费者在线（心跳有效）就优先在**游戏自己的 open list**
+    //   上录制 synth+encode —— 与游戏对 backbuffer 的状态迁移同队列有序，避免 present 侧异步
+    //   读 backbuffer 时状态已变（PRESENT）造成非法 barrier → device removed 0x887A002B。
+    const bool title_patch_ok = [] {
+        if (g_sync == nullptr || g_sync->hb_consumer_ms == 0ull) { return false; }
+        return static_cast<uint64_t>(GetTickCount64()) < g_sync->hb_consumer_ms + 1000ull;
+    }();
+    if (!g_h_mode && !g_rec_slot_valid && (g_psess_engage || title_patch_ok) &&
+        g_transport == kTransportCodec &&
         g_ui_patch && g_bisect != 1 && (f->flags & MGPU_FG_FRAME_CMD_OPEN) != 0 &&
         f->cmd_list != nullptr && g_c != nullptr &&
         g_pending.pw != 0u && g_pending.ph != 0u &&

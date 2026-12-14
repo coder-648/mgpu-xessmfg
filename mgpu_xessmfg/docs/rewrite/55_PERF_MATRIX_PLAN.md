@@ -527,21 +527,25 @@ legacy50 有余量升到 k=3（out 到 120，`pub` 被限到 40fps），其余�
 - 但真实 dump 相邻帧的“整 tile 逐像素相同”命中率：MV ≈ **0.0%**、depth ≈ **0.7%**；
   真实运动场景几乎不省字节，producer 还要每帧写 prev 纹理（2×33MB）。性价比不成立 ⇒ **放弃并回滚**。
 
-**B. UI/H 车道 fr R10 码流（已接线，复现台 H 模式验证通过）**
-- 新增 R10 变体：`fr_encode10`（`UIFMT_R10` + `UI_ALPHA_SPARSE`：alpha=0=支撑外，整空 tile 只写
-  4B mode=3 头）、`fr_decode10`（mode=3 解 0）；`FrCodecGpu::encode_ui_direct`（UAV 直写共享槽→COMMON，
-  与 fr_direct 同形）和 `decode(..., ui=true)`；bridge `fr_encode_ui_direct/fr_decode_ui`。
-- 生产端：H 车道 / patch 分支在 `impl_is_fr_direct(kStreamUi)` 时走 `fr_encode_ui_direct`；
-  host `decode_codec_slot` 按 UI 流 lane 选 R10 fr / legacy 解码（之前固定先试 fr MV PSO 会解坏 R10）。
-- 复现台：`fm_fakefg_win.cpp` 新增可选 `MGPU_HARNESS_HUDLESS=1`（4 环 HUDLESS 纹理，避免与
-  producer 异步列表竞争；hudless=纯色、bb 贴 1200×800 UI 块）。矩阵新增 `10_fr_direct_ui`（H 模式，
-  UI proto=codec/impl=fr_direct）。实测（15s pilot）：plan `ui(... L5)`、`[fr] encodeUiDirect 1920x1080`、
-  out **114.5**（out_in 119.9）、in_hz 59.5、pairmiss=0、**0 设备移除**，consumer `hud` 0.2ms/批。
-- 说明：H 车道的图像是**整幅半分辨率 HUDless**（`hudless_down.hlsl` alpha 恒 1），所以
-  `UI_ALPHA_SPARSE` 在当前 H 形状下跳过 0 个 tile；当前收益是 R10 无损码流（替代 8.3MB raw 拷贝）+
-  fr_direct 直写。真正 sparse 需要 **alpha=支撑掩码的 patch 流**；旧 patch 路径 `MGPU_H_MODE=0` 是文档
-  标注的历史调试路径（实测连 legacy 都会让 producer device removed 0x887A002B）→ 不恢复；
-  若要做 sparse UI patch，应在 H lane 上生成 support（或重做 patch 流）。
+**B. UI 支撑域 sparse 传输（fr R10 + alpha sparse，已跑通）**
+- 方案对齐双卡补帧实际 UI 方案：生产端用 **HUDless 与 backbuffer 做差**得到 UI 支撑域（`synth_patch`），
+  支撑像素写 HUDless 颜色+alpha=1，其余 alpha=0；码流用 **UI_ALPHA_SPARSE**（整空 tile 只写 4B
+  mode=3 头）；消费端解出 patch，经 3D LUT 映射后与 WGC 颜色 (`hud.record`) 重建完整 HUDless 交给 XeFG。
+- 改动：`fr_codec.hlsl` 加 `UI_ALPHA_SPARSE`；新增 CSO `fr_encode10`（UIFMT_R10+UI_ALPHA_SPARSE）/
+  `fr_decode10`；`FrCodecGpu::encode_ui_direct`（UAV 直写共享槽→COMMON）与 `decode(..., ui=true)`；
+  bridge `fr_encode_ui_direct/fr_decode_ui`，UI `TileLen` 1Hz 统计 `[fr] coded ui`；
+  生产端 `record_patch_on_title_list`/present 分支在 `impl_is_fr_direct(kStreamUi)` 时走 fr R10 直写；
+  host `decode_codec_slot` 按 UI lane 选 R10 fr 解码。
+- **修复 patch 模式 device removed 0x887A002B**：原 `record_patch_on_title_list` 要等 `g_psess_engage`，
+  首帧改走 present 侧异步读 backbuffer（此时游戏已把 bb 转到 PRESENT）⇒ 非法 barrier。现在只要
+  消费者心跳有效就在**游戏 open list** 优先录 synth+encode（与游戏状态迁移同队列有序）。
+- 复现台：harness `MGPU_HARNESS_HUDLESS=1` 提供 4 环 HUDless（hudless=纯色，bb 贴 1200×800 UI 块，
+  支撑≈12% 面积）；矩阵 `10_fr_direct_patch`（UI proto=codec/impl=fr_direct/H_MODE=0）。
+- 实测（15s pilot）：`[fr] encodeUiDirect 3840x2160`；**`[fr] coded ui 0.14 MB/frame（raw 31.64，219×）`**
+  （空 tile 被 sparse 跳过，本场景 UI 块为纯色所以压缩比更高）；out **115.9**（out_in 119.0）、in_hz 59.5、
+  pairmiss=0、**0 设备移除**；consumer `hud`(重建+LUT+reconstruct) ~1.7–2.0ms/批（可接受）。
+- 备注：此路径取代了之前 H 车道整幅半分辨率 HUDless 的 raw 传输；H 车道（`g_h_mode=1`）仍可独立走
+  fr R10（已接线，适用于不支持 CMD_OPEN 或无 HUDless 的场景）。
 
 **E. conv 实测结论（暂缓重写）**：`[gpu] prep conv` 逐秒日志显示中位数仅 **0.22 ms/批**，偶发
 2.8 ms 尖峰（GPU 时钟/与 XeFG 争用），不是之前认为的 2–3ms 常态。`colour.update` 的 CPU 侧

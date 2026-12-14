@@ -260,6 +260,24 @@ inline void fr_tilelen_tick(ID3D12GraphicsCommandList* cl, ID3D12Device* dev, bo
     fr_log_line("[fr] coded %s %.2f MB/frame (raw %.2f, %.2fx)", depth ? "depth" : "mv   ",
                 coded, raw, coded > 0.001 ? raw / coded : 0.0);
 }
+// ★ B（UI 支撑域 sparse）：UI 流真实 coded 字节（1Hz 读回 TileLen，流索引 2）
+inline void fr_tilelen_tick_ui(ID3D12GraphicsCommandList* cl, ID3D12Device* dev) {
+    if (!fr_ready(dev)) { return; }
+    FrCodecGpu& c = fr_codec();
+    static uint64_t last = 0ull;
+    uint64_t b = 0ull;
+    {
+        std::lock_guard<std::mutex> gk(fr_lock());
+        c.tilelen_tick(cl, 2);
+        b = c.coded_ui_bytes();
+        if (b == last || b == 0ull) { return; }
+        last = b;
+    }
+    const double coded = static_cast<double>(b) / 1048576.0;
+    const double raw = static_cast<double>(c.tl_tiles[2]) * 1024.0 / 1048576.0;
+    fr_log_line("[fr] coded ui    %.2f MB/frame (raw %.2f, %.2fx)",
+                coded, raw, coded > 0.001 ? raw / coded : 0.0);
+}
 inline uint64_t fr_coded_bytes(ID3D12Device* dev, bool depth) {
     if (!fr_ready(dev)) { return 0ull; }
     std::lock_guard<std::mutex> gk(fr_lock());

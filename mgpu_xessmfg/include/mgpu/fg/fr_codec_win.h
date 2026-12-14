@@ -58,13 +58,13 @@ struct FrCodecGpu {
     // 每个 stage 槽的 D3D12 资源状态（packed 路径自己维护：0=COMMON 1=COPY_DEST 2=UAV 3=COPY_SOURCE）
     uint32_t wire_state[16] = {};
     // ★ 2026-12-14：真实 coded 字节统计（1 Hz 读回 TileLen 求 Σlen，lock_frame 同款）
-    Microsoft::WRL::ComPtr<ID3D12Resource> tl_rb[2];
-    uint32_t tl_rb_tiles[2] = {};
-    uint64_t tl_next_ms[2] = {};
-    uint64_t tl_last_bytes[2] = {};
-    bool     tl_pending[2] = {};
-    int      tl_si[2] = { -1, -1 };
-    uint32_t tl_tiles[2] = {};
+    Microsoft::WRL::ComPtr<ID3D12Resource> tl_rb[3];
+    uint32_t tl_rb_tiles[3] = {};   // 0=MV 1=depth 2=UI
+    uint64_t tl_next_ms[3] = {};
+    uint64_t tl_last_bytes[3] = {};
+    bool     tl_pending[3] = {};
+    int      tl_si[3] = { -1, -1, -1 };
+    uint32_t tl_tiles[3] = {};
     Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> heap;
     // ★ 2026-12-13（**最后一个共享资源**）：TileLen 被 encode shader **写入**
     //   （fr_codec.hlsl:337 `TileLen[tile] = ...`），原来只有一份 ⇒ 每帧 MV+DP 两次
@@ -113,8 +113,9 @@ struct FrCodecGpu {
     bool encode_ui_direct(ID3D12GraphicsCommandList* cl, ID3D12Resource* srcTex, uint32_t srcState,
                           ID3D12Resource* slotBuf, uint32_t w, uint32_t h);
     // ★ 2026-12-14：真实 coded 字节（1Hz 读回 TileLen）。cl 可空（只取上次结果）。
-    void tilelen_tick(ID3D12GraphicsCommandList* cl, bool isDepth);
+    void tilelen_tick(ID3D12GraphicsCommandList* cl, int stream);
     uint64_t coded_bytes(bool isDepth) const { return tl_last_bytes[isDepth ? 1 : 0]; }
+    uint64_t coded_ui_bytes() const { return tl_last_bytes[2]; }
 };
 
 
@@ -587,6 +588,8 @@ inline bool FrCodecGpu::encode_ui_direct(ID3D12GraphicsCommandList* cl, ID3D12Re
     const uint32_t rg   = ring++;
     const uint32_t slot = rg % kRing;
     const uint32_t si   = rg % 16u;
+    tl_si[2] = static_cast<int>(si);
+    tl_tiles[2] = static_cast<uint32_t>(tiles(w, h));
     if (!fr_detail::ensure_tilelen(*this, si, static_cast<uint32_t>(tiles(w, h)))) { return false; }
     const UINT inc = dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
     D3D12_CPU_DESCRIPTOR_HANDLE cpu = heap->GetCPUDescriptorHandleForHeapStart();
@@ -808,8 +811,8 @@ inline bool FrCodecGpu::encode_packed(ID3D12GraphicsCommandList* cl, ID3D12Resou
 //   · 每 ~1s：先把**上一次**拷进 readback 的 TileLen 求和 → tl_last_bytes[stream]；
 //   · 再把**最近一次** encode 的 TileLen[si] 拷到 readback（同 list，UAV barrier 后），
 //     下一次 tick 再读（此时 GPU 必已完成，不 stall）。
-inline void FrCodecGpu::tilelen_tick(ID3D12GraphicsCommandList* cl, bool isDepth) {
-    const int ds = isDepth ? 1 : 0;
+inline void FrCodecGpu::tilelen_tick(ID3D12GraphicsCommandList* cl, int stream) {
+    const int ds = (stream >= 0 && stream <= 2) ? stream : 0;
     const uint64_t now = GetTickCount64();
     if (now < tl_next_ms[ds]) { return; }
     tl_next_ms[ds] = now + 1000ull;
