@@ -543,6 +543,10 @@ legacy50 有余量升到 k=3（out 到 120，`pub` 被限到 40fps），其余�
   标注的历史调试路径（实测连 legacy 都会让 producer device removed 0x887A002B）→ 不恢复；
   若要做 sparse UI patch，应在 H lane 上生成 support（或重做 patch 流）。
 
-**E. conv 观察**：同配置 `conv` 0.65–2.8 ms/批波动（GPU 时钟/热态）；根因是 WGC 的 D3D11 66MB
-`CopyResource` + 格式转换（`colour_bridge_win.h::update/convert`）。可行的下一步是把 WGC 帧纹理直接
-当 D3D11 SRV（若与共享设备同设备）做 D3D11 compute 转换进共享槽，省掉一次 66MB 拷贝；需较大改动。
+**E. conv 实测结论（暂缓重写）**：`[gpu] prep conv` 逐秒日志显示中位数仅 **0.22 ms/批**，偶发
+2.8 ms 尖峰（GPU 时钟/与 XeFG 争用），不是之前认为的 2–3ms 常态。`colour.update` 的 CPU 侧
+aq=0.02ms / copy=0.00ms / flush=0.08ms；66MB D3D11 `CopyResource` 的 GPU 带宽开销隐含在 WGC
+路径里但未显现在 conv。WGC 与 ColourBridge 确实共用同一台 D3D11 设备（`host_init` 只建一个
+`h.d11`），理论上可把 WGC 帧直接当 D3D11 SRV、用 D3D11 compute 转成 R10 写共享槽，省一次
+66MB 拷贝与 D3D12 convert pass；但按当前 0.22ms 中位数，ROI 很低，**暂不做**（除非后面 GPU
+瓶颈确认落在这一项）。
