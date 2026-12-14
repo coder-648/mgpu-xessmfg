@@ -194,7 +194,19 @@ int host_init_device(HostCtx& h, HostInitParams& p, HostSetup& s) {
         std::printf("[host] CreateDXGIFactory2 failed\n");
         return 3;
     }
-    for (UINT i = 0;; ++i) {
+    // ★ 2026-12-14：MGPU_ADAPTER=<n> 显式指定消费端适配器（默认仍是第一个接桌面的）。
+    if (const char* ea = std::getenv("MGPU_ADAPTER"); ea != nullptr && ea[0] != '\0') {
+        const int want = std::atoi(ea);
+        if (want >= 0) {
+            ComPtr<IDXGIAdapter1> a;
+            if (SUCCEEDED(s.factory->EnumAdapters1(static_cast<UINT>(want), &a)) && a != nullptr) {
+                s.pick = a;
+                ComPtr<IDXGIOutput> o;
+                if (SUCCEEDED(a->EnumOutputs(0, &o)) && o != nullptr) { s.out = o; }
+            }
+        }
+    }
+    for (UINT i = 0; !s.pick && i < 64u; ++i) {
         ComPtr<IDXGIAdapter1> a;
         if (s.factory->EnumAdapters1(i, &a) == DXGI_ERROR_NOT_FOUND) { break; }
         ComPtr<IDXGIOutput> o;

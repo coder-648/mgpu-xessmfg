@@ -175,8 +175,8 @@ proto  pct | out/s | 渲染卡: enc_mv enc_dp enc_h dma wait | GPU work_p50/p95 
 
 ### 7.4 下一步
 
-1. **反向硬件验证**：`HARNESS_GPU_VENDOR=0x1002`（AMD 渲染卡）跑 08/09，确认直写/直读在 AMD
-   当生产者时是否仍稳定（此前挂起印象针对的就是这个方向）。
+1. **AMD 渲染的跨卡验证**（§8.7）：复现台的 AMD→NV 方向连 legacy 都 `0x887A0006`，方向本身
+   不可用；同卡 AMD 上 `fr_direct` 稳定。需要在可用环境复测 AMD 渲染的跨适配器。
 2. **packed 的 atomic 优化**：tile 级 `InterlockedAdd` 在 AMD 上把 encode 从 0.64→3.1 ms；
    可改 per-block 计数 + 前缀和（或只在 `fr_direct` 为默认时保留 packed 作备选）。
 3. **消费端读侧**（针对 staged fr）：如需保留 packed 方案，让 consumer 只拷 `header+total*4`。
@@ -377,7 +377,7 @@ decode 用 **raw SRV 直接读共享槽**。这样跨卡字节 ≈ 实际用到�
 - `xm_present_streams_win.cpp`：`impl_is_fr_direct` 时把 `g_m.bytes_mv/dp` 改成读回的 coded 字节
   ⇒ `perf_producer.csv` / `perf_stage` / `summarize_matrix.py` 的 **BW 现在是真实线上字节**（仅 fr_direct；
   legacy/raw/fr-packed 仍是各自口径）。
-- 复测（44 s 矩阵，真实字节口径）：`08_fr_direct_50` **BW 0.94 GB/s**（15.7 MB/帧，out **114.3**）、
+- 复测（44 s 矩阵，真实字节口径）：`08_fr_direct_50` **BW 0.94 GB/s**（15.7 MB/帧，out 107.8–114.3）、
   `09_fr_direct_100` **BW 1.98 GB/s**（33.1 MB/帧，out **90.3**）；日志里
   `[fr] coded mv|depth X MB/frame (raw 31.64, Zx)`（100% 时 mv ≈ 10.7–11.2、depth ≈ 13.0–13.6 MB）。
   槽字节口径分别是 1.5 / 4.6 GB/s —— 之前 `fr_direct` 的 BW 偏高是口径问题，现在已对齐真实字节。
@@ -400,3 +400,23 @@ decode 用 **raw SRV 直接读共享槽**。这样跨卡字节 ≈ 实际用到�
   3.0ms/2.3ms，热机时 0.64/0.51ms），**bit-exact 结论不受影响**；packed 的 tile 级
   `InterlockedAdd` 在 AMD 上确实更贵（可改 per-block 计数优化）。
 - 仍待做：`fr_direct` 的 AMD-渲染卡反向稳定性（§7.4-1）、packed 的原子优化。
+
+### 8.7 反向双卡（AMD 渲染 → NVIDIA 显示）测试结果（2026-12-14）
+
+**配置**：`HARNESS_GPU_VENDOR=0x1002`（生产/渲染卡 = RX 6750 GRE），`MGPU_ADAPTER=1`
+（消费/显示卡 = RTX 3080 Ti；`host_init_device` 新增支持该 env，见提交记录）。
+
+| 用例 | 结果 |
+|---|---|
+| 08 `fr_direct` 50%（AMD→NV） | 跑 ~11 s 正常（out ~120）后消费端卡在 `prep-submit` 1516 ms → `0x887A0006 DEVICE_HUNG`（消费者 DRED）；**生产者 AMD 全程存活**，随后走 `no consumer` 门 |
+| 04 `fr` staged 50%（AMD→NV） | 同样失败：消费端 `device removed reason @present-streak: hr=0x887A0006`（~2 s 内） |
+| 00 `legacy` auto（AMD→NV） | **同样失败**：消费端 `@present-streak 0x887A0006` |
+
+**结论**：
+1. 这套复现台的 **AMD 渲染 → NVIDIA 显示 方向本身不可用**（连 legacy 都挂），失败点在消费端的
+   present/prep 一侧，与本传输协议无关；因此不能用它判定 `fr_direct` 的 AMD 渲染稳定性。
+2. 同适配器 AMD（`HARNESS_GPU_VENDOR=0x1002` + 消费端默认 AMD 桌面卡）跑 08 20 s 稳定：
+   `encodeDirect`/完整解码、out ≈116/s、0 设备移除 → **fr_direct 的直写/直读在 AMD GPU 上本身能跑**
+   （只是不是跨适配器）。
+3. `fr_direct` 的 **AMD→NV 跨适配器** 稳定性仍未验证；需要在真正的 AMD 渲染 + 显示卡环境（或修好
+   复现台反向 NV 消费端）复测。失败日志留在 `logs/reverse_fail/{00,04,08}_*_rev_fail/`。
