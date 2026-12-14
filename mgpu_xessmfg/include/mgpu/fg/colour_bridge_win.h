@@ -54,23 +54,27 @@ struct ColourBridge {
     bool     ready_ = false;
     uint32_t copy_check_n = 0;
     uint32_t copy_fail_n = 0;
+    bool     direct_srv_ = false;   // ★ 实验：直接在共享 res 上建 SRV（跳过 res_local CopyResource）
 
 
     // 描述符 0 = 源 SRV；源重建后必须重写。
     bool write_srv() {
-        if (!heap || !res_local || d12_ == nullptr) { return false; }
+        if (!heap || d12_ == nullptr) { return false; }
+        // ★ 2026-12-14：MGPU_COLOUR_DIRECT_SRV=1 时直接在共享 res 上建 SRV（跳过本地副本）。
+        ID3D12Resource* sres = (direct_srv_ && res != nullptr) ? res.Get() : res_local.Get();
+        if (sres == nullptr) { return false; }
         D3D12_SHADER_RESOURCE_VIEW_DESC sv{};
         sv.Format = src_fmt;   // 必须与资源格式同一族（WGC 是 B8G8R8A8，写死 R8G8B8A8 会 INVALID_CALL）
         sv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
         sv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
         sv.Texture2D.MipLevels = 1;
         const D3D12_CPU_DESCRIPTOR_HANDLE base = heap->GetCPUDescriptorHandleForHeapStart();
-        d12_->CreateShaderResourceView(res_local.Get(), &sv, base);
+        d12_->CreateShaderResourceView(sres, &sv, base);
         // 双 sink 的两张表各自需要一份 SRV：[0]=SRV_A, [1]=UAV_A, [2]=SRV_B, [3]=UAV_B
         const UINT inc = d12_->GetDescriptorHandleIncrementSize(
             D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
         D3D12_CPU_DESCRIPTOR_HANDLE srv_b = base; srv_b.ptr += inc * 2u;
-        d12_->CreateShaderResourceView(res_local.Get(), &sv, srv_b);
+        d12_->CreateShaderResourceView(sres, &sv, srv_b);
         std::printf("[colour] after CreateSRV removed=0x%08lX\n",
                     static_cast<unsigned long>(d12_->GetDeviceRemovedReason()));
         std::fflush(stdout);
@@ -118,6 +122,7 @@ struct ColourBridge {
                                                        IID_PPV_ARGS(&res_local));
         if (FAILED(hl)) { std::printf("[colour] local copy tex hr=0x%08lX\n", (unsigned long)hl); return false; }
         src_w = sw; src_h = sh; src_fmt = sfmt;
+        direct_srv_ = mgpu::env_flag_value(std::getenv("MGPU_COLOUR_DIRECT_SRV"), false);
         return write_srv();
     }
 
@@ -329,12 +334,18 @@ struct ColourBridge {
             t.Transition.StateBefore = a; t.Transition.StateAfter = b;
             cl->ResourceBarrier(1, &t);
         };
-        bar(res.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
-        bar(res_local.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
-        cl->CopyResource(res_local.Get(), res.Get());
-        bar(res_local.Get(), D3D12_RESOURCE_STATE_COPY_DEST,
-            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-        bar(res.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
+        if (direct_srv_) {
+            // ★ 实验：共享 res 直接当 SRV（省掉 66MB CopyResource）
+            bar(res.Get(), D3D12_RESOURCE_STATE_COMMON,
+                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        } else {
+            bar(res.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            bar(res_local.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+            cl->CopyResource(res_local.Get(), res.Get());
+            bar(res_local.Get(), D3D12_RESOURCE_STATE_COPY_DEST,
+                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            bar(res.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
+        }
         bar(target.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         ID3D12DescriptorHeap* heaps[1] = { heap.Get() };
         cl->SetDescriptorHeaps(1, heaps);
@@ -373,8 +384,13 @@ struct ColourBridge {
         }
         bar(target.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON);
         sink = target;   // 当前可用的是“刚写好的这张”
-        bar(res_local.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-            D3D12_RESOURCE_STATE_COMMON);
+        if (direct_srv_) {
+            bar(res.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                D3D12_RESOURCE_STATE_COMMON);
+        } else {
+            bar(res_local.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                D3D12_RESOURCE_STATE_COMMON);
+        }
     }
 
     // 老消费者没有回向同步：这里保持空实现（保留调用点，便于将来按需加回）。

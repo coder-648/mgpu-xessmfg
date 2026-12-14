@@ -40,7 +40,10 @@ set "MGPU_XEFG_PACING=self"
 set "MGPU_FLIP_METER=sw"
 set "MGPU_SW_VARIANCE=0"
 rem VERIFY: Map(READ) blocking test - only 1/8 frames read the marker
-set "MGPU_MARKER_READ=1"
+rem perf: prod marker off -> skip per-frame marker sync-Map (dr 9.4ms -> 0.9ms)
+if not defined MGPU_MARKER_READ set "MGPU_MARKER_READ=0"
+rem perf: SRV straight on the shared colour texture (skip 66MB local CopyResource; validated on bench)
+if not defined MGPU_COLOUR_DIRECT_SRV set "MGPU_COLOUR_DIRECT_SRV=1"
 set "MGPU_FSR_REGULATE=1"
 set "MGPU_HAS_LIMITER=1"
 set "MGPU_CREDIT=1"

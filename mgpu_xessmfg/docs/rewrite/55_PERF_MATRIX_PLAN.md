@@ -420,3 +420,33 @@ decode 用 **raw SRV 直接读共享槽**。这样跨卡字节 ≈ 实际用到�
    （只是不是跨适配器）。
 3. `fr_direct` 的 **AMD→NV 跨适配器** 稳定性仍未验证；需要在真正的 AMD 渲染 + 显示卡环境（或修好
    复现台反向 NV 消费端）复测。失败日志留在 `logs/reverse_fail/{00,04,08}_*_rev_fail/`。
+
+### 8.8 N 渲染 → A 显示 性能优化（2026-12-14）
+
+**瓶颈定位**（100% fr_direct，marker 关前）：显示卡 GPU ≈ `pres_exec` 13.8 + `conv` 2.3 +
+`dec_up2` 1.5 ≈ 18.6 ms/批，批周期 19.4–21.5 ms；`pres_exec`（XeFG Execute，每插值帧一次）
+是固定大头；另一块是 host 循环里的 `dr=9.39ms`。
+
+**优化 1：关掉无用的 marker 同步读**（`MGPU_MARKER_READ=0`，cons_base 新默认）
+- 生产端 `MGPU_MARKER=0`（不盖章），消费端却每帧拷 4 角 + `Map(READ)` 等 D3D11 队列，
+  结果永远 mr.ok=false 走"无 marker"兜底 → 纯浪费同步。
+- 实测：`dr` 9.39 → **0.89 ms**；周期 21.5 → 19.35 ms；out 100% 90.3→99.6、50% 107.8→116.1；
+  **pairmiss 仍为 0**（按抓取时刻配对足够）。
+
+**优化 2：颜色转换直读共享纹理**（`MGPU_COLOUR_DIRECT_SRV=1`，cons_base 新默认）
+- `conv` 每批先把共享纹理 `CopyResource`（3842×2174 FP16 ≈66MB）到 `res_local` 再采样；
+  实测可直接在共享 `res` 上建 SRV 采样（`write_srv`/`convert` 加了 env 门控分支）。
+- 实测：`conv` 2.3 → **1.1–1.4 ms**（20s 单测；44s 与 XeFG 并发时中位 2.1ms）；
+  总 out 100% → **101.4**、50% → **117.2**。
+- 备注：旧注释称"共享纹理建 SRV 会 INVALID_CALL"；本复现台（AMD 6750 GRE）实测 0 设备移除、
+  diag3 正常（4096 非零）。若其他驱动复现失败，把 `MGPU_COLOUR_DIRECT_SRV=0` 即可回退。
+
+**最终（44 s/项，默认 cons_base 已含两项优化）**：
+
+| 配置 | out/s（前 → 后） | conv µs | dec µs | pres_exec µs | 备注 |
+|---|---|---|---|---|---|
+| fr_direct 50% | 107.8 → **117.2**（+9%） | 1135 | 164 | 11429 | 接近 120Hz 上限（k=2×60） |
+| fr_direct 100% | 90.3 → **101.4**（+12%） | 2121 | 1533 | 14697 | 仍受显示卡 GPU 限制 |
+
+**剩余**：显示卡 GPU 70–75% 仍是 XeFG `pres_exec`（固定 11–15ms/批）；再往上需要 XeFG 层面
+或继续削 `conv`/`dec`。两项优化只改消费端，对所有协议生效（本表 08/09 实测；其余项同配置重跑）。
