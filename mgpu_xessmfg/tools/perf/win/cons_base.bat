@@ -43,6 +43,7 @@ rem VERIFY: Map(READ) blocking test - only 1/8 frames read the marker
 rem perf: prod marker off -> skip per-frame marker sync-Map (dr 9.4ms -> 0.9ms)
 rem marker read: pair WGC colour with producer frame_id (stamped by prod_base MGPU_MARKER=1);
 rem LAGMARK=1 = copy marker now, Map last frame (no sync-Map stall)
+if not defined MGPU_FR_DELTA set "MGPU_FR_DELTA=1"
 if not defined MGPU_MARKER_READ set "MGPU_MARKER_READ=1"
 if not defined MGPU_WGC_LAGMARK set "MGPU_WGC_LAGMARK=1"
 rem perf: SRV straight on the shared colour texture (skip 66MB local CopyResource; validated on bench)

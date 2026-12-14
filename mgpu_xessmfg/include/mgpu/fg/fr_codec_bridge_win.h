@@ -55,6 +55,27 @@ inline FrCodecGpu& fr_codec() {
     return c;
 }
 
+// ★ 2026-12-14（A：DepthFp16）：深度按 fp16 精度编码（-34% 字节 / ~70% tile 常量提前退出 /
+//   最大相对距离误差 0.089%）。默认开（A 已采纳），`MGPU_DEPTH_FP16=0` 可退回逐位无损深度。
+inline bool fr_depth_fp16() {
+    static const bool on = [] {
+        const char* e = std::getenv("MGPU_DEPTH_FP16");
+        return !(e != nullptr && e[0] == '0');
+    }();
+    return on;
+}
+
+// ★ 2026-12-14（C：TILE_DELTA）：与上一帧同位置 tile 完全相同则只发 4B 头（无损）。
+//   默认 OFF（需要两端都部署 fr_encd*/fr_decd*.cso，且消费端必须逐帧有序解码）；
+//   `MGPU_FR_DELTA=1` 开启（生产端+消费端都要设）。
+inline bool fr_delta() {
+    static const bool on = [] {
+        const char* e = std::getenv("MGPU_FR_DELTA");
+        return (e != nullptr && e[0] == '1');
+    }();
+    return on;
+}
+
 // which: 0 = MV, 1 = depth
 // 开关优先级：环境变量 MGPU_FR_CODEC → 同目录的 fr_codec.cfg（内容：1 / d / m）。
 // ★ 为什么要文件：游戏常见由 Steam 重新拉起，环境变量会在那一步丢失；
@@ -135,6 +156,14 @@ inline bool fr_ready(ID3D12Device* dev) {
     ok = c.init(dev, hlsl, &err);
     fr_log_line("[fr] fr_codec init -> %s%s%s", ok ? "ok" : "FAILED",
                 ok ? "" : " : ", ok ? "" : err.c_str());
+    if (ok) {
+        const bool want_f16 = fr_depth_fp16();
+        c.depth_fp16 = want_f16 && c.depth_fp16_ready;
+        fr_log_line("[fr] depth fp16 -> %s", c.depth_fp16 ? "ON" : (want_f16 ? "OFF (CSO missing)" : "OFF"));
+        const bool want_delta = fr_delta();
+        c.delta = want_delta && c.delta_ready;
+        fr_log_line("[fr] tile-delta -> %s", c.delta ? "ON" : (want_delta ? "OFF (CSO missing)" : "OFF"));
+    }
     return ok;
 }
 

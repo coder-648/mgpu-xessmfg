@@ -36,6 +36,8 @@ cbuffer Params : register(b0)
     uint TilesX;
     uint TilesY;
     uint SlotWords;  // words per output slot
+    uint HasPrev;    // ★ TILE_DELTA：上一帧纹理可用（1=可用）——首帧/几何变化时为 0
+    uint Pad0;
 };
 
 // I/O, production shape:
@@ -69,6 +71,20 @@ RWStructuredBuffer<uint> TileLen : register(u1);   // used by the offline harnes
 #ifdef UI_SPARSE
 StructuredBuffer<uint> GroupMask : register(t4);     // per-8x8 UI hit mask
 groupshared uint g_sparse_empty;
+#endif
+#ifdef TILE_DELTA
+// ★ C（无损 tile-delta）：与上一帧同位置 tile 完全相同时只写 1-word 头（bit8=1），
+// 解码端直接跳过该 tile —— 目标纹理里保留的正是上一帧的解码结果（完全无损）。
+#if UIFMT_R10 || UIFMT_RGBA8
+// UI 变体暂不做 delta（保留接口占位，走正常路径）
+#elif DEPTH32
+Texture2D<float>  SrcPrevF : register(t1);
+RWTexture2D<float> PrevOutF : register(u2);
+#else
+Texture2D<float2>  SrcPrev  : register(t1);
+RWTexture2D<float2> PrevOut : register(u2);
+#endif
+groupshared uint g_delta;
 #endif
 
 static const uint kTileW = 32;     // tile width: 32 px = 128 B per row store (= 1 cache line)
@@ -151,6 +167,28 @@ uint ldPix(uint y, uint x) {
 void stPix(uint y, uint x, uint v) {
     DstTex[int2((int)x, (int)y)] = float2(f16tof32(v & 0xFFFFu), f16tof32(v >> 16));
 }
+#endif
+
+#ifdef TILE_DELTA
+// 上一帧同位置像素（打包成与 ldPix 相同的 uint）/ 把当前帧写进下一帧的 prev 缓冲
+#if UIFMT_R10 || UIFMT_RGBA8
+uint ldPrev(uint y, uint x) { return 0u; }
+void stPrev(uint y, uint x, uint v) { }
+#elif DEPTH32 && DEPTH_FP16
+uint ldPrev(uint y, uint x) { return asuint(SrcPrevF.Load(int3((int)x, (int)y, 0))); }
+void stPrev(uint y, uint x, uint v) { PrevOutF[int2((int)x, (int)y)] = asfloat(v); }
+#elif DEPTH32
+uint ldPrev(uint y, uint x) { return asuint(SrcPrevF.Load(int3((int)x, (int)y, 0))); }
+void stPrev(uint y, uint x, uint v) { PrevOutF[int2((int)x, (int)y)] = asfloat(v); }
+#else
+uint ldPrev(uint y, uint x) {
+    const float2 v = SrcPrev.Load(int3((int)x, (int)y, 0));
+    return (f32tof16(v.x) & 0xFFFFu) | (f32tof16(v.y) << 16);
+}
+void stPrev(uint y, uint x, uint v) {
+    PrevOut[int2((int)x, (int)y)] = float2(f16tof32(v & 0xFFFFu), f16tof32(v >> 16));
+}
+#endif
 #endif
 
 uint zOf(uint i, uint tx, uint ty) {
@@ -269,7 +307,33 @@ void Encode(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID)
 #endif
     }
     for (uint k = t; k < 520u; k += 256u) { e_out[k] = 0u; }
+#ifdef TILE_DELTA
+    if (t == 0u) { g_delta = (HasPrev != 0u) ? 1u : 0u; }
+#endif
     GroupMemoryBarrierWithGroupSync();
+#ifdef TILE_DELTA
+    if (t < np) {
+        const uint py0 = ty + (t / kTileW), px0 = tx + (t % kTileW);
+        stPrev(py0, px0, e_px[t * NW]);
+        if (HasPrev != 0u && e_px[t * NW] != ldPrev(py0, px0)) { InterlockedAnd(g_delta, 0u); }
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (g_delta != 0u) {
+        if (t == 0u) {
+#ifdef PACKED_WIRE
+            uint bd = 0u;
+            DstBytes.InterlockedAdd(0u, 1u, bd);
+            DstBytes.Store(16u + tile * 4u, bd);
+            DstBytes.Store(16u + (TilesX * TilesY) * 4u + tile * 4u, 1u);
+            DstBytes.Store(PackedDataByteOff(bd), 0x100u);
+#else
+            DstBytes.Store(tile * SlotWords * 4, 0x100u);
+#endif
+            TileLen[tile] = 4u;
+        }
+        return;
+    }
+#endif
 
     // residual of this thread's own value (index t, pixel-major, absolute excluded)
     uint z = 0u, bl = 0u;
@@ -470,6 +534,9 @@ void Decode(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID)
     const uint base = tile * SlotWords * 4;
 #endif
     const uint hdr = SrcBytes.Load(base);
+#ifdef TILE_DELTA
+    if ((hdr & 0x100u) != 0u) { return; }   // 与上一帧相同的 tile：保留 Dst 里的上一帧内容
+#endif
     const uint width = hdr & 0x3Fu;
     const uint mode = (hdr >> 6) & 0x3u;
     const uint cnt = pw * ph * NW - NW;
