@@ -613,3 +613,8 @@ out 116.9、period 16.67ms、pairmiss=0、0 设备移除。
 - **双 drain 修复后 44s 定版（10_fr_direct_patch，k=2）**：窗口 out = 115.98 / 119.99 / 120.00 / 119.62，
   末三窗中位 **119.99/s**（≈60×2 上限 100%，out_in 119.9）；`drainfail=0`（四窗全 0）、`pairmiss=0`、`dr=1.1–2.3ms`、
   period 16.68ms、0 设备移除；coded mv 10.66 / depth 8.54 / ui 0.14 MB/帧。
+
+- **X6 量化（2026-12-15）**：给 `record_patch_on_title_list` 加 CPU 计时（`[ui-rec] synth+encode record
+  cpu=54–59us/frame`）。帧内 UI synth+sparse encode 的录制 CPU 只有 ~56µs/帧，GPU 也远小于 MV/DP encode；
+  若搬 off-frame 需在帧内多拷 P+H 两份 4K（~66MB）并引入快照环/状态管理，ROI 很低 ⇒ **不搬**，
+  UI 支撑域继续在游戏 open list 上合成（也保证了 backbuffer 状态安全）。

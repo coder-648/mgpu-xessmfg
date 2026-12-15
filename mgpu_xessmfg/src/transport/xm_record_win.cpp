@@ -444,8 +444,24 @@ void MGPU_FG_CALL on_record(const MgpuFgFrame* f, void* /*user*/) {
         g_pending.pw != 0u && g_pending.ph != 0u &&
         g_pending.bb != nullptr && g_pending.dh != nullptr) {
         uint32_t slot = 0;
-        if (xm::pick_slot(*g_c, g_seq, slot) &&
-            record_patch_on_title_list(static_cast<ID3D12GraphicsCommandList*>(f->cmd_list), slot)) {
+        const uint64_t t_ui0 = qpc_us_now();
+        const bool ui_ok = xm::pick_slot(*g_c, g_seq, slot) &&
+            record_patch_on_title_list(static_cast<ID3D12GraphicsCommandList*>(f->cmd_list), slot);
+        {
+            static uint64_t s_sum = 0ull, s_n = 0ull, s_last = 0ull;
+            s_sum += qpc_us_now() - t_ui0; ++s_n;
+            const uint64_t nowm = GetTickCount64();
+            if (nowm - s_last >= 1000ull) {
+                s_last = nowm;
+                char b[128];
+                std::snprintf(b, sizeof(b), "[ui-rec] synth+encode record cpu=%lluus/frame (n=%llu)",
+                              static_cast<unsigned long long>(s_n ? s_sum / s_n : 0ull),
+                              static_cast<unsigned long long>(s_n));
+                dbg(b);
+                s_sum = 0ull; s_n = 0ull;
+            }
+        }
+        if (ui_ok) {
             g_rec_slot = slot;
             g_rec_slot_valid = true;
             g_patch_on_title = true;
