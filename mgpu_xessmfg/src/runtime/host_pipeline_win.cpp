@@ -605,11 +605,15 @@ StageResult stage_prepare(LoopState& lc) {
                     decode_codec_slot(h, h.prep_list[pi].Get(), patch,
                                       h.ui_local.Get(), h.W, h.H)) {
                     patch = h.ui_local.Get();
-                    // 3D LUT：把 patch 的颜色映射到 WGC 色彩空间（消亮度接缝）。
-                    // 失败返回 nullptr -> 继续用原始 patch（不会把链路带崩）。
-                    if (ID3D12Resource* mapped = h.lut.apply(
-                            h.dev.Get(), h.prep_list[pi].Get(), h.colour.sink.Get(),
-                            patch, h.W, h.H)) {
+                    // ★ X1：LUT apply + hudless_reconstruct 融合成一个 pass，直接写 hud.out。
+                    //   失败（如 LUT 关闭/探测 stage<=2）→ 回退旧的两段路径（apply + hud.record）。
+                    if (h.lut.apply(h.dev.Get(), h.prep_list[pi].Get(), h.colour.sink.Get(),
+                                    patch, h.W, h.H, h.hud.out.Get()) != nullptr) {
+                        hud_ok = true;
+                        patch = nullptr;
+                    } else if (ID3D12Resource* mapped = h.lut.apply(
+                                   h.dev.Get(), h.prep_list[pi].Get(), h.colour.sink.Get(),
+                                   patch, h.W, h.H)) {
                         patch = mapped;
                     }
                 } else {
