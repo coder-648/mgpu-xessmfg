@@ -149,6 +149,20 @@ if (WIN32)
             list(APPEND MGPU_CSO_FILES ${MGPU_CSO_OUT}/${sh}.cso)
         endif()
     endforeach()
+    # ★ X2：D3D11 compute 变体必须用 fxc cs_5_0（dxc cs_6_0 无法被 D3D11 加载）
+    if (MGPU_FXC)
+        add_custom_command(OUTPUT ${MGPU_CSO_OUT}/colour_convert_d11_vs.cso
+            COMMAND ${MGPU_FXC} /nologo /T vs_5_0 /E main_vs
+                    /Fo ${MGPU_CSO_OUT}/colour_convert_d11_vs.cso ${MGPU_SHADER_DIR}/colour_convert_d11.hlsl
+            DEPENDS ${MGPU_SHADER_DIR}/colour_convert_d11.hlsl
+            COMMENT "fxc colour_convert_d11.hlsl vs_5_0")
+        add_custom_command(OUTPUT ${MGPU_CSO_OUT}/colour_convert_d11_ps.cso
+            COMMAND ${MGPU_FXC} /nologo /T ps_5_0 /E main_ps
+                    /Fo ${MGPU_CSO_OUT}/colour_convert_d11_ps.cso ${MGPU_SHADER_DIR}/colour_convert_d11.hlsl
+            DEPENDS ${MGPU_SHADER_DIR}/colour_convert_d11.hlsl
+            COMMENT "fxc colour_convert_d11.hlsl ps_5_0")
+        list(APPEND MGPU_CSO_FILES ${MGPU_CSO_OUT}/colour_convert_d11_vs.cso ${MGPU_CSO_OUT}/colour_convert_d11_ps.cso)
+    endif()
     add_custom_target(mgpu_shaders ALL DEPENDS ${MGPU_CSO_FILES})
     foreach(sh ${MGPU_SHADER_NAMES})
         add_custom_command(TARGET mgpu_shaders POST_BUILD

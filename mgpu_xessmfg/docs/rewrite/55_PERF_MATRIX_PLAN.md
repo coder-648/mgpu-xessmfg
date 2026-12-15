@@ -568,3 +568,18 @@ UI 方案统一为“生产端 P/H 差分 → UI 支撑域 sparse R10 码流 →
 - 布局：UI 槽固定按 patch 几何（输出尺寸）分配 codec buffer，不再有 half-res / raw 纹理槽分支。
 - 复现台：`10_fr_direct_patch` 去掉 `MGPU_H_MODE=0` 依赖；实测 15s：`coded ui 0.14 MB/frame`、
   out 115.3（out_in 119.9）、pairmiss=0、0 设备移除。`09_fr_direct_100`（无 HUDless，UI idle）改为 ui lane=2（fr）也正常。
+
+### 8.12 优化实验记录（2026-12-15）
+
+- **X1（已落地，默认开，提交 6ccf5168）**：新增 `hudless_final.hlsl`，把 `lut.apply` + `hudless_reconstruct`
+  融合成单 pass（Present + Patch + LUT → hud.out）；LUT build/fill 默认 2→4 帧（`MGPU_LUT_EVERY` 可调）。
+  实测 `10_fr_direct_patch`：`hud` GPU **0.87–1.18ms → 0.67–0.69ms**，pairmiss=0、0 移除、out 115.3–116.4。
+- **X2（实验开关 `MGPU_COLOUR_D11=1`，默认关）**：D3D11 全屏三角形 + PS（`colour_convert_d11.hlsl`，
+  fxc vs/ps_5_0）直接读 WGC FP16→共享 R10（RTV；D3D11 不支持 R10 typed UAV），D3D12 只做 33MB CopyResource
+  到本地 sink，省掉 66MB FP16 CopyResource + D3D12 convert pass；需 NTHANDLE|KEYEDMUTEX 才能建共享 R10。
+  实测：`d11 conv ON`、0 移除、pairmiss=0、out 115.5/119.9；但 `conv` 仍呈 0.2↔2.8ms 尖峰 ⇒ 尖峰不是
+  转换数学，而是 GPU 争用/时钟；k=2 无帧率收益，**保持默认关**。
+- **X3（PF_THREAD=1 真实测试）**：在 cons_base 内设 `MGPU_PF_THREAD=1`（注意 WSL→Windows 传 env 不生效，
+  必须写进 bat）。worker 确实运行（take avg≈6ms），out 116.4/118.1、0 移除、pairmiss=0；比单线程
+  （115.5/119.9）无帧率收益且 out_in 略低（worker 周期 16.9ms），**保持默认 0**。
+- 结论：4K/100%/60×2 已顶到 `k × 源帧率`；剩余优化价值在 k=3/更高刷新与稳定性（X4 Frame Bundle、X5 prep/exec 重叠）。

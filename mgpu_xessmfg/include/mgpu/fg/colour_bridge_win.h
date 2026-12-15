@@ -55,6 +55,19 @@ struct ColourBridge {
     uint32_t copy_check_n = 0;
     uint32_t copy_fail_n = 0;
     bool     direct_srv_ = false;   // ★ 实验：直接在共享 res 上建 SRV（跳过 res_local CopyResource）
+    // ★ X2：D3D11 compute 直转（WGC FP16 -> 共享 R10），D3D12 只做本地 sink CopyResource
+    bool     d11_conv_ = false;
+    bool     d11_ready_ = false;
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> d11_r10_;
+    Microsoft::WRL::ComPtr<ID3D12Resource> shared_r10_;
+    Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> uav_r10_;
+    Microsoft::WRL::ComPtr<ID3D11VertexShader> vs_d11_;
+    Microsoft::WRL::ComPtr<ID3D11PixelShader> ps_d11_;
+    Microsoft::WRL::ComPtr<ID3D11RenderTargetView> rtv_r10_;
+    Microsoft::WRL::ComPtr<ID3D11RasterizerState> rs_d11_;
+    Microsoft::WRL::ComPtr<ID3D11DepthStencilState> ds_d11_;
+    Microsoft::WRL::ComPtr<ID3D11SamplerState> samp_d11_;
+    Microsoft::WRL::ComPtr<ID3D11Buffer> cb_d11_;
 
 
     // 描述符 0 = 源 SRV；源重建后必须重写。
@@ -217,10 +230,86 @@ struct ColourBridge {
         return true;
     }
 
+    // ★ X2：建 D3D11 共享 R10 目标（RT 视图，R10 不是 D3D11 typed UAV 格式）+ VS/PS
+    bool init_d11_conv() {
+        if (d11 == nullptr || ctx == nullptr || d12_ == nullptr) { return false; }
+        D3D11_TEXTURE2D_DESC td{};
+        td.Width = w; td.Height = h; td.MipLevels = 1; td.ArraySize = 1;
+        td.Format = DXGI_FORMAT_R10G10B10A2_UNORM;
+        td.SampleDesc.Count = 1;
+        td.Usage = D3D11_USAGE_DEFAULT;
+        td.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+        td.MiscFlags = D3D11_RESOURCE_MISC_SHARED_NTHANDLE | D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX;
+        const HRESULT htex = d11->CreateTexture2D(&td, nullptr, &d11_r10_);
+        if (FAILED(htex) || d11_r10_ == nullptr) {
+            char b[96]; std::snprintf(b, sizeof(b), "[colour] d11 conv: create R10 tex hr=0x%08lX", (unsigned long)htex);
+            puts(b); return false;
+        }
+        D3D11_RENDER_TARGET_VIEW_DESC rv{};
+        rv.Format = DXGI_FORMAT_R10G10B10A2_UNORM;
+        rv.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
+        if (FAILED(d11->CreateRenderTargetView(d11_r10_.Get(), &rv, &rtv_r10_))) { return false; }
+        Microsoft::WRL::ComPtr<IDXGIResource1> dx;
+        if (FAILED(d11_r10_.As(&dx)) || dx == nullptr) { return false; }
+        HANDLE sh = nullptr;
+        if (FAILED(dx->CreateSharedHandle(nullptr, GENERIC_ALL, nullptr, &sh)) || sh == nullptr) {
+            return false;
+        }
+        const HRESULT hr = d12_->OpenSharedHandle(sh, IID_PPV_ARGS(&shared_r10_));
+        CloseHandle(sh);
+        if (FAILED(hr) || shared_r10_ == nullptr) { return false; }
+        D3D11_SAMPLER_DESC sd{};
+        sd.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
+        sd.AddressU = sd.AddressV = sd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+        sd.MaxLOD = D3D11_FLOAT32_MAX;
+        if (FAILED(d11->CreateSamplerState(&sd, &samp_d11_))) { return false; }
+        D3D11_BUFFER_DESC bd{};
+        bd.ByteWidth = 16;
+        bd.Usage = D3D11_USAGE_DYNAMIC;
+        bd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+        bd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+        if (FAILED(d11->CreateBuffer(&bd, nullptr, &cb_d11_))) { return false; }
+        D3D11_RASTERIZER_DESC rd{};
+        rd.FillMode = D3D11_FILL_SOLID;
+        rd.CullMode = D3D11_CULL_NONE;
+        rd.DepthClipEnable = FALSE;
+        if (FAILED(d11->CreateRasterizerState(&rd, &rs_d11_))) { return false; }
+        D3D11_DEPTH_STENCIL_DESC dd{};
+        dd.DepthEnable = FALSE;
+        dd.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ZERO;
+        if (FAILED(d11->CreateDepthStencilState(&dd, &ds_d11_))) { return false; }
+        void* data = nullptr; size_t sz = 0;
+        if (!mgpu::fg::cso_load("colour_convert_d11_vs", &data, &sz) || data == nullptr || sz == 0) {
+            puts("[colour] d11 conv: colour_convert_d11_vs.cso missing"); return false;
+        }
+        HRESULT h = d11->CreateVertexShader(data, sz, nullptr, &vs_d11_);
+        mgpu::fg::cso_free(data);
+        if (FAILED(h) || vs_d11_ == nullptr) { return false; }
+        data = nullptr; sz = 0;
+        if (!mgpu::fg::cso_load("colour_convert_d11_ps", &data, &sz) || data == nullptr || sz == 0) {
+            puts("[colour] d11 conv: colour_convert_d11_ps.cso missing"); return false;
+        }
+        h = d11->CreatePixelShader(data, sz, nullptr, &ps_d11_);
+        mgpu::fg::cso_free(data);
+        if (FAILED(h) || ps_d11_ == nullptr) { return false; }
+        puts("[colour] d11 conv ON (WGC FP16 -> shared R10 via RTV/PS, D3D12 copy only)");
+        std::fflush(stdout);
+        return true;
+    }
+
     bool init(ID3D12Device* d12, ID3D11Device* dev, uint32_t width, uint32_t height) {
         d11 = dev; dev->GetImmediateContext(&ctx); w = width; h = height;
         d12_ = d12; dev_ = dev;
         mode = mgpu::env_flag_value(std::getenv("MGPU_HDR"), false) ? 1u : 0u;
+        d11_conv_ = mgpu::env_flag_value(std::getenv("MGPU_COLOUR_D11"), false);
+        if (d11_conv_) {
+            if (!make_sink(d12_) || !init_d11_conv()) {
+                std::printf("[colour] d11 conv unavailable -> fallback to D3D12 convert\n");
+                d11_conv_ = false; d11_ready_ = false;
+            } else {
+                d11_ready_ = true;
+            }
+        }
         // 资源**不在这里建**：老消费者是"用 WGC 帧的真实尺寸/格式一次建好，之后从不重建"。
         // 我们之前先按输出尺寸建、第一帧再销毁重建 —— 带 D3D12 引用的共享纹理被销毁重建
         // 在本机 AMD 上会打挂驱动。改为在 update() 里按首帧 desc 惰性创建一次。
@@ -229,6 +318,7 @@ struct ColourBridge {
 
     // 惰性创建（尺寸/格式变化时才会重建；正常运行只发生一次）。
     bool ensure(uint32_t sw, uint32_t sh, DXGI_FORMAT sfmt) {
+        if (d11_conv_ && d11_ready_) { src_w = sw; src_h = sh; src_fmt = sfmt; return true; }
         if (ready_ && sw == src_w && sh == src_h && sfmt == src_fmt) { return true; }
         mutex.Reset(); tex.Reset(); res.Reset(); res_local.Reset();
         if (!make_sink(d12_)) { return false; }
@@ -265,6 +355,46 @@ struct ColourBridge {
         if (!frame) return false;
         D3D11_TEXTURE2D_DESC fd{};
         frame->GetDesc(&fd);
+        if (d11_conv_ && d11_ready_) {
+            // ★ X2：D3D11 全屏三角形 + PS 读 WGC 帧 -> 共享 R10（不走 66MB FP16 CopyResource）
+            D3D11_SHADER_RESOURCE_VIEW_DESC sv{};
+            sv.Format = fd.Format;
+            if (fd.Format == DXGI_FORMAT_R16G16B16A16_TYPELESS) { sv.Format = DXGI_FORMAT_R16G16B16A16_FLOAT; }
+            sv.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+            sv.Texture2D.MostDetailedMip = 0;
+            sv.Texture2D.MipLevels = 1;
+            Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> srv;
+            if (FAILED(d11->CreateShaderResourceView(frame, &sv, &srv)) || srv == nullptr) { return false; }
+            ID3D11RenderTargetView* rtv = rtv_r10_.Get();
+            ctx->OMSetRenderTargets(1, &rtv, nullptr);
+            D3D11_VIEWPORT vp{};
+            vp.Width = static_cast<FLOAT>(w); vp.Height = static_cast<FLOAT>(h);
+            vp.MinDepth = 0.0f; vp.MaxDepth = 1.0f;
+            ctx->RSSetViewports(1, &vp);
+            ctx->RSSetState(rs_d11_.Get());
+            ctx->OMSetDepthStencilState(ds_d11_.Get(), 0);
+            ctx->VSSetShader(vs_d11_.Get(), nullptr, 0);
+            ctx->PSSetShader(ps_d11_.Get(), nullptr, 0);
+            ID3D11ShaderResourceView* srvs[1] = { srv.Get() };
+            ctx->PSSetShaderResources(0, 1, srvs);
+            ID3D11SamplerState* samps[1] = { samp_d11_.Get() };
+            ctx->PSSetSamplers(0, 1, samps);
+            D3D11_MAPPED_SUBRESOURCE ms{};
+            if (SUCCEEDED(ctx->Map(cb_d11_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &ms)) && ms.pData != nullptr) {
+                uint32_t* p = static_cast<uint32_t*>(ms.pData);
+                p[0] = w; p[1] = h; p[2] = mode; p[3] = 0u;
+                ctx->Unmap(cb_d11_.Get(), 0);
+            }
+            ID3D11Buffer* cbs[1] = { cb_d11_.Get() };
+            ctx->PSSetConstantBuffers(0, 1, cbs);
+            ctx->Draw(3, 0);
+            ctx->OMSetRenderTargets(0, nullptr, nullptr);
+            ID3D11ShaderResourceView* nul_srv = nullptr;
+            ctx->PSSetShaderResources(0, 1, &nul_srv);
+            if (f11 && ctx4) { ++fv; ctx4->Signal(f11.Get(), fv); fv_written = fv; }
+            ctx->Flush();
+            return true;
+        }
         if (!ensure(fd.Width, fd.Height, fd.Format)) { return false; }
         if (!tex) return false;
         // ★ 2026-12-10：把 update() 拆三段计时（跨设备 keyed mutex / 4K 拷贝 / Flush）。
@@ -316,7 +446,31 @@ struct ColourBridge {
     // 记录转换 pass：res(BGRA8) -> sink(R10G10B10A2)。双 sink 交替写入，
     // 这样“提前 convert 下一帧”不会覆盖上一帧 still-in-flight 的输出。
     void convert(ID3D12GraphicsCommandList* cl, ID3D12CommandQueue* q = nullptr) {
-        if (cl == nullptr || !pso || !sinkA_ || !sinkB_) { return; }
+        if (cl == nullptr) { return; }
+        if (d11_conv_ && d11_ready_ && shared_r10_ != nullptr && sinkA_ && sinkB_) {
+            // ★ X2：D3D11 已转好共享 R10；这里只等共享 fence，然后 33MB copy 到本地 sink
+            const bool dual = !mgpu::env_flag_value(std::getenv("MGPU_DUAL_COLOUR_OFF"), false);
+            Microsoft::WRL::ComPtr<ID3D12Resource>& target =
+                (!dual || sink == sinkA_) ? sinkA_ : sinkB_;
+            if (q != nullptr && f12 != nullptr && fv_written != 0ull) { q->Wait(f12.Get(), fv_written); }
+            auto bar = [&](ID3D12Resource* r, D3D12_RESOURCE_STATES a, D3D12_RESOURCE_STATES b) {
+                if (r == nullptr || a == b) { return; }
+                D3D12_RESOURCE_BARRIER t{};
+                t.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                t.Transition.pResource = r;
+                t.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+                t.Transition.StateBefore = a; t.Transition.StateAfter = b;
+                cl->ResourceBarrier(1, &t);
+            };
+            bar(shared_r10_.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            bar(target.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+            cl->CopyResource(target.Get(), shared_r10_.Get());
+            bar(target.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
+            bar(shared_r10_.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
+            sink = target;
+            return;
+        }
+        if (!pso || !sinkA_ || !sinkB_) { return; }
         // 双 sink 默认启用（提前 convert 需要它）；MGPU_DUAL_COLOUR_OFF=1 回退单 sink。
         const bool dual = !mgpu::env_flag_value(std::getenv("MGPU_DUAL_COLOUR_OFF"), false);
         Microsoft::WRL::ComPtr<ID3D12Resource>& target =
