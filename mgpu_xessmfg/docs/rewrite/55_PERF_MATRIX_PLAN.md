@@ -587,3 +587,7 @@ UI 方案统一为“生产端 P/H 差分 → UI 支撑域 sparse R10 码流 →
   批 39.8/s、**out 117.24（out_in 119.1）**、k=3、period 25.22ms、`pres_exec 15.4–16.0ms`（k=3 interp=2）、
   `conv 0.71ms`、`hud` 0.6–2.5ms、`dr 5.6ms`、pairmiss=0、0 设备移除。说明显示卡 GPU 在 k=3 下仍有
   ~5–6ms 余量（batch 18–19ms vs 25ms 周期），X5（prep/exec 重叠）对 k=3/4K144 有价值；当前默认仍 k 自动=2。
+- **X1b（已落地，提交 80e4c346）**：`fr_decode10_final.cso`（`UIFMT_R10 + FINAL_COMPOSE`）把稀疏 patch 解码 +
+  LUT 映射 + HUDless 重建合成单 pass（槽 raw -> hud.out），非 LUT 重建帧（默认每 4 帧重建）直接走它；
+  省掉 ui_local 中间 R10 的 33MB 写读 + 一个 pass（实测 10_fr_direct_patch：0 移除、pairmiss=0、out 114.9/118.0；
+  `hud` 受 GPU 争用尖峰影响波动 0.5–1.0ms，均值收益 ~0.1ms 级）。
