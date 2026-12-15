@@ -13,6 +13,7 @@
 #include "mgpu/runtime/host_ctx.h"
 #include "mgpu/runtime/perf_stage.h"   // 55 §4：perf_stage.csv（GPU 分段导出）
 #include "mgpu/runtime/pair_rate.h"   // MissGate：miss 按"每个新颜色一次"计
+#include "mgpu/fg/fr_codec_bridge_win.h"   // X1b: fr_decode_ui_final
 
 namespace mgpu::host {
 
@@ -583,7 +584,23 @@ StageResult stage_prepare(LoopState& lc) {
             h.ring.ui_valid(h.mv_slot) && h.colour.sink != nullptr) {
             ID3D12Resource* patch = h.ring.ui(h.mv_slot);
             if (patch != nullptr && h.ring.stream_codec(mgpu::fg::xm::kStreamUi)) {
-                if (!h.ui_local) {
+                // ★ X1b：非 LUT 重建帧走“解码 + LUT 映射 + 重建”融合单 pass（共享槽 -> hud.out）
+                static uint32_t s_ui_frame = 0u;
+                static int s_ui_every = -1;
+                if (s_ui_every < 0) {
+                    int v = 4;
+                    if (const char* e = std::getenv("MGPU_LUT_EVERY")) { v = std::atoi(e); }
+                    s_ui_every = (v < 1) ? 1 : ((v > 8) ? 8 : v);
+                }
+                const bool ui_build = ((s_ui_frame++ % static_cast<uint32_t>(s_ui_every)) == 0u);
+                if (!ui_build && h.lut.cur_lut_res() != nullptr &&
+                    mgpu::fg::fr_decode_ui_final(h.prep_list[pi].Get(), h.dev.Get(), patch,
+                                                 h.colour.sink.Get(), h.lut.cur_lut_res(),
+                                                 h.hud.out.Get(), h.W, h.H)) {
+                    hud_ok = true;
+                    patch = nullptr;
+                }
+                if (patch != nullptr && !h.ui_local) {
                     D3D12_RESOURCE_DESC ud{};
                     ud.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
                     ud.Width = h.W; ud.Height = h.H;
@@ -601,14 +618,14 @@ StageResult stage_prepare(LoopState& lc) {
                         &hp, D3D12_HEAP_FLAG_NONE, &ud, D3D12_RESOURCE_STATE_COMMON,
                         nullptr, IID_PPV_ARGS(&h.ui_local));
                 }
-                if (h.ui_local != nullptr &&
+                if (patch != nullptr && h.ui_local != nullptr &&
                     decode_codec_slot(h, h.prep_list[pi].Get(), patch,
                                       h.ui_local.Get(), h.W, h.H)) {
                     patch = h.ui_local.Get();
                     // ★ X1：LUT apply + hudless_reconstruct 融合成一个 pass，直接写 hud.out。
-                    //   失败（如 LUT 关闭/探测 stage<=2）→ 回退旧的两段路径（apply + hud.record）。
+                    //   ui_build 帧强制重建 LUT（供后续 X1b 融合解码帧复用）。
                     if (h.lut.apply(h.dev.Get(), h.prep_list[pi].Get(), h.colour.sink.Get(),
-                                    patch, h.W, h.H, h.hud.out.Get()) != nullptr) {
+                                    patch, h.W, h.H, h.hud.out.Get(), ui_build) != nullptr) {
                         hud_ok = true;
                         patch = nullptr;
                     } else if (ID3D12Resource* mapped = h.lut.apply(

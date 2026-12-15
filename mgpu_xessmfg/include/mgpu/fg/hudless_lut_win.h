@@ -192,10 +192,12 @@ struct HudlessLut {
     // 返回映射后的 patch（R10，输出尺寸）；任何一步失败 -> nullptr（退回原始 patch）。
     // ★ X1：final_target 非空时走融合 pass（Present + Patch + LUT -> target，直接写 hud.out），
     //   省掉 apply 中间 R10 写读 + hudless_reconstruct 第二个 pass；返回 target（失败仍 nullptr）。
+    // ★ X1b：给融合解码 pass 用的当前 LUT 资源 / 是否已有可用 LUT
+    ID3D12Resource* cur_lut_res() const { return (lut[0] != nullptr) ? lut[cur].Get() : nullptr; }
     ID3D12Resource* apply(ID3D12Device* d12, ID3D12GraphicsCommandList* cl,
                           ID3D12Resource* present, ID3D12Resource* patch,
                           uint32_t width, uint32_t height,
-                          ID3D12Resource* final_target = nullptr) {
+                          ID3D12Resource* final_target = nullptr, bool force_build = false) {
         // 诊断开关：MGPU_HUDLESS_LUT=0 完全跳过 LUT（只验稀疏码流/其它链路）
         {
             static const bool on = []() {
@@ -320,7 +322,7 @@ struct HudlessLut {
             if (const char* e = std::getenv("MGPU_LUT_EVERY")) { v = std::atoi(e); }
             s_every = (v < 1) ? 1 : ((v > 8) ? 8 : v);
         }
-        const bool rebuild = ((s_frame++ % static_cast<uint32_t>(s_every)) == 0u);
+        const bool rebuild = force_build || ((s_frame++ % static_cast<uint32_t>(s_every)) == 0u);
         if (!rebuild) {
             // 跳过 build/fill：融合路径直接用上一张 LUT 做 final
             if (final_target != nullptr) { return run_final(final_target); }

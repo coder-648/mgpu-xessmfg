@@ -49,6 +49,12 @@ cbuffer Params : register(b0)
 #if UIFMT_R10
 Texture2D<float4>   SrcTex4 : register(t0);   // Encode source (R10G10B10A2_UNORM)
 RWTexture2D<float4> DstTex4 : register(u0);   // Decode output (local UI texture)
+#ifdef FINAL_COMPOSE
+// ★ X1b：解码 + LUT 映射 + HUDless 重建融合（t1=WGC present, t2=LUT）
+Texture2D<float4>  PresentTex : register(t1);
+Texture3D<float4>  LutTex     : register(t2);
+SamplerState       Lin        : register(s0);
+#endif
 #elif UIFMT_RGBA8
 Texture2D<float4>   SrcTex4 : register(t0);   // Encode source (R8G8B8A8_UNORM)
 RWTexture2D<float4> DstTex4 : register(u0);   // Decode output (local UI texture)
@@ -105,11 +111,26 @@ uint ldPix(uint y, uint x) {
     const uint a = (uint)round(v.a * 3.0);
     return (r & 1023u) | ((g & 1023u) << 10) | ((b & 1023u) << 20) | ((a & 3u) << 30);
 }
+#ifdef FINAL_COMPOSE
+void stPix(uint y, uint x, uint v) {
+    const uint a = (v >> 30) & 3u;
+    float4 pv = PresentTex.Load(int3((int)x, (int)y, 0));
+    float3 outc = pv.rgb;
+    if (a != 0u) {
+        const float3 rgb = float3(
+            (float)(v & 1023u) / 1023.0, (float)((v >> 10) & 1023u) / 1023.0,
+            (float)((v >> 20) & 1023u) / 1023.0);
+        outc = LutTex.SampleLevel(Lin, saturate(rgb), 0.0).rgb;
+    }
+    DstTex4[int2((int)x, (int)y)] = float4(saturate(outc), 1.0);
+}
+#else
 void stPix(uint y, uint x, uint v) {
     DstTex4[int2((int)x, (int)y)] = float4(
         (float)(v & 1023u) / 1023.0, (float)((v >> 10) & 1023u) / 1023.0,
         (float)((v >> 20) & 1023u) / 1023.0, (float)((v >> 30) & 3u) / 3.0);
 }
+#endif
 #elif UIFMT_RGBA8
 uint ldPix(uint y, uint x) {
     const float4 v = saturate(SrcTex4.Load(int3((int)x, (int)y, 0)));

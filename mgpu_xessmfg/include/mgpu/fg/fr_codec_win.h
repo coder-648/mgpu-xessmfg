@@ -53,8 +53,10 @@ struct FrCodecGpu {
     bool depth_fp16_ready = false;
     bool depth_fp16 = false;
     // ★ 2026-12-14（B：UI patch sparse）：R10(alpha=支撑) 变体（UIFMT_R10 + UI_ALPHA_SPARSE）。
-    Microsoft::WRL::ComPtr<ID3D12PipelineState> enc_ui, dec_ui;
+    Microsoft::WRL::ComPtr<ID3D12PipelineState> enc_ui, dec_ui, dec_ui_final;
+    Microsoft::WRL::ComPtr<ID3D12RootSignature> rs_decf;
     bool ui_ready = false;
+    bool ui_final_ready = false;
     // 每个 stage 槽的 D3D12 资源状态（packed 路径自己维护：0=COMMON 1=COPY_DEST 2=UAV 3=COPY_SOURCE）
     uint32_t wire_state[16] = {};
     // ★ 2026-12-14：真实 coded 字节统计（1 Hz 读回 TileLen 求 Σlen，lock_frame 同款）
@@ -112,6 +114,10 @@ struct FrCodecGpu {
     // ★ B：UI patch 直写共享槽（R10 + alpha sparse）与 R10 解码。
     bool encode_ui_direct(ID3D12GraphicsCommandList* cl, ID3D12Resource* srcTex, uint32_t srcState,
                           ID3D12Resource* slotBuf, uint32_t w, uint32_t h);
+    // ★ X1b：UI 解码 + LUT 映射 + HUDless 重建融合单 pass
+    bool decode_ui_final(ID3D12GraphicsCommandList* cl, ID3D12Resource* slotBuf,
+                         ID3D12Resource* present, ID3D12Resource* lut3d,
+                         ID3D12Resource* dstTex, uint32_t w, uint32_t h);
     // ★ 2026-12-14：真实 coded 字节（1Hz 读回 TileLen）。cl 可空（只取上次结果）。
     void tilelen_tick(ID3D12GraphicsCommandList* cl, int stream);
     uint64_t coded_bytes(bool isDepth) const { return tl_last_bytes[isDepth ? 1 : 0]; }
@@ -248,16 +254,50 @@ inline bool rs_dec(ID3D12Device* dev, ID3D12RootSignature** out) {
                                               reinterpret_cast<void**>(out)));
 }
 
+// ★ X1b：UI 解码融合（t0 raw slot / t1 present / t2 LUT / u0 hud.out）+ 静态线性采样器
+inline bool rs_decf(ID3D12Device* dev, ID3D12RootSignature** out) {
+    D3D12_DESCRIPTOR_RANGE r[4]{};
+    r[0].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV; r[0].NumDescriptors = 1; r[0].BaseShaderRegister = 0;
+    r[1].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV; r[1].NumDescriptors = 1; r[1].BaseShaderRegister = 1;
+    r[2].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV; r[2].NumDescriptors = 1; r[2].BaseShaderRegister = 2;
+    r[3].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV; r[3].NumDescriptors = 1; r[3].BaseShaderRegister = 0;
+    D3D12_ROOT_PARAMETER p[5]{};
+    p[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+    p[0].Constants.Num32BitValues = 6; p[0].Constants.ShaderRegister = 0;
+    p[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+    for (int i = 0; i < 4; ++i) {
+        p[i + 1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+        p[i + 1].DescriptorTable.NumDescriptorRanges = 1;
+        p[i + 1].DescriptorTable.pDescriptorRanges = &r[i];
+        p[i + 1].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+    }
+    D3D12_STATIC_SAMPLER_DESC ss{};
+    ss.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
+    ss.AddressU = ss.AddressV = ss.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+    ss.ShaderRegister = 0; ss.RegisterSpace = 0;
+    ss.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+    ss.MaxLOD = D3D12_FLOAT32_MAX;
+    D3D12_ROOT_SIGNATURE_DESC d{};
+    d.NumParameters = 5; d.pParameters = p;
+    d.NumStaticSamplers = 1; d.pStaticSamplers = &ss;
+    Microsoft::WRL::ComPtr<ID3DBlob> blob, e;
+    if (FAILED(D3D12SerializeRootSignature(&d, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &e))) { return false; }
+    return SUCCEEDED(dev->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(),
+                                              __uuidof(ID3D12RootSignature),
+                                              reinterpret_cast<void**>(out)));
+}
+
 inline bool make_pso(ID3D12Device* dev, ID3D12RootSignature* rs, const std::string& src,
                      const char* entry, bool depth, ID3D12PipelineState** out, std::string* err,
-                     bool fp16 = false, bool ui = false) {
-    D3D_SHADER_MACRO m[5]{};
+                     bool fp16 = false, bool ui = false, bool final_comp = false) {
+    D3D_SHADER_MACRO m[6]{};
     const bool packed = (entry != nullptr && std::string(entry).find("Packed") != std::string::npos);
     uint32_t mi = 0u;
     if (depth) { m[mi].Name = "DEPTH32"; m[mi].Definition = "1"; ++mi; }
     if (fp16)  { m[mi].Name = "DEPTH_FP16"; m[mi].Definition = "1"; ++mi; }
     if (ui)    { m[mi].Name = "UIFMT_R10"; m[mi].Definition = "1"; ++mi;
                  if (entry != nullptr && entry[0] == 'E') { m[mi].Name = "UI_ALPHA_SPARSE"; m[mi].Definition = "1"; ++mi; } }
+    if (final_comp) { m[mi].Name = "FINAL_COMPOSE"; m[mi].Definition = "1"; ++mi; }
     if (packed) { m[mi].Name = "PACKED_WIRE"; m[mi].Definition = "1"; ++mi; }
     Microsoft::WRL::ComPtr<ID3DBlob> cs, e;
     // ★★ 2026-12-13（**发布路径零动态编译**，与仓库其它 shader 一致）：
@@ -273,7 +313,7 @@ inline bool make_pso(ID3D12Device* dev, ID3D12RootSignature* rs, const std::stri
         const char* nm = enc ? (ui ? "fr_encode10"
                                    : packed ? (depth ? (fp16 ? "fr_encodep32f16" : "fr_encodep32") : "fr_encodep")
                                             : (depth ? (fp16 ? "fr_encode32f16" : "fr_encode32") : "fr_encode"))
-                             : (ui ? "fr_decode10"
+                             : (ui ? (final_comp ? "fr_decode10_final" : "fr_decode10")
                                    : packed ? (depth ? "fr_decodep32" : "fr_decodep")
                                             : (depth ? "fr_decode32" : "fr_decode"));
         void* data = nullptr;
@@ -381,7 +421,8 @@ inline bool FrCodecGpu::init(ID3D12Device* d, const std::string& hlsl, std::stri
     if (d == nullptr || hlsl.empty()) { return false; }
     dev = d;
     if (!fr_detail::rs_enc(dev.Get(), rs_enc.GetAddressOf()) ||
-        !fr_detail::rs_dec(dev.Get(), rs_dec.GetAddressOf())) {
+        !fr_detail::rs_dec(dev.Get(), rs_dec.GetAddressOf()) ||
+        !fr_detail::rs_decf(dev.Get(), rs_decf.GetAddressOf())) {
         if (err != nullptr) { *err = "root signature"; }
         return false;
     }
@@ -407,6 +448,9 @@ inline bool FrCodecGpu::init(ID3D12Device* d, const std::string& hlsl, std::stri
     ui_ready =
         fr_detail::make_pso(dev.Get(), rs_enc.Get(), hlsl, "Encode", false, enc_ui.GetAddressOf(), nullptr, false, true) &&
         fr_detail::make_pso(dev.Get(), rs_dec.Get(), hlsl, "Decode", false, dec_ui.GetAddressOf(), nullptr, false, true);
+    ui_final_ready = ui_ready &&
+        fr_detail::make_pso(dev.Get(), rs_decf.Get(), hlsl, "Decode", false,
+                            dec_ui_final.GetAddressOf(), nullptr, false, true, true);
     D3D12_DESCRIPTOR_HEAP_DESC hd{};
     hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
     hd.NumDescriptors = 5u * kRing;
@@ -575,6 +619,101 @@ inline bool FrCodecGpu::encode(ID3D12GraphicsCommandList* cl, ID3D12Resource* sr
     b2.Transition.StateBefore = srv_state;   // ★ 与上面一致（DSV 资源带 DEPTH_READ）
     b2.Transition.StateAfter = static_cast<D3D12_RESOURCE_STATES>(srcState);
     cl->ResourceBarrier(1, &b2);
+    return true;
+}
+
+// ★ X1b：UI 解码 + LUT + HUDless 重建融合单 pass（t0 槽 / t1 present / t2 LUT -> hud.out）
+inline bool FrCodecGpu::decode_ui_final(ID3D12GraphicsCommandList* cl, ID3D12Resource* slotBuf,
+                                        ID3D12Resource* present, ID3D12Resource* lut3d,
+                                        ID3D12Resource* dstTex, uint32_t w, uint32_t h) {
+    if (!ready || !ui_final_ready || cl == nullptr || slotBuf == nullptr ||
+        present == nullptr || lut3d == nullptr || dstTex == nullptr) { return false; }
+    fr_detail::dred_marker(cl, 0x2301ull);
+    const uint32_t rg = ring++;
+    const uint32_t slot = rg % kRing;
+    const UINT inc = dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    D3D12_CPU_DESCRIPTOR_HANDLE cpu = heap->GetCPUDescriptorHandleForHeapStart();
+    cpu.ptr += static_cast<size_t>(slot) * 5u * inc;
+    D3D12_GPU_DESCRIPTOR_HANDLE gpu = heap->GetGPUDescriptorHandleForHeapStart();
+    gpu.ptr += static_cast<UINT64>(slot) * 5u * inc;
+    // [0] t0 raw slot
+    {
+        D3D12_SHADER_RESOURCE_VIEW_DESC v{};
+        v.Format = DXGI_FORMAT_R32_TYPELESS;
+        v.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+        v.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        v.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_RAW;
+        v.Buffer.NumElements = static_cast<UINT>(slotBuf->GetDesc().Width / 4ull);
+        dev->CreateShaderResourceView(slotBuf, &v, cpu);
+    }
+    // [1] u0 dst
+    {
+        D3D12_CPU_DESCRIPTOR_HANDLE d = cpu; d.ptr += inc;
+        D3D12_UNORDERED_ACCESS_VIEW_DESC v{};
+        const DXGI_FORMAT f = dstTex->GetDesc().Format;
+        v.Format = (f != DXGI_FORMAT_UNKNOWN) ? f : DXGI_FORMAT_R10G10B10A2_UNORM;
+        v.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+        dev->CreateUnorderedAccessView(dstTex, nullptr, &v, d);
+    }
+    // [2] t1 present
+    {
+        D3D12_CPU_DESCRIPTOR_HANDLE d = cpu; d.ptr += 2u * inc;
+        D3D12_SHADER_RESOURCE_VIEW_DESC v{};
+        const DXGI_FORMAT f = present->GetDesc().Format;
+        v.Format = (f != DXGI_FORMAT_UNKNOWN) ? f : DXGI_FORMAT_R10G10B10A2_UNORM;
+        v.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+        v.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        v.Texture2D.MipLevels = 1;
+        dev->CreateShaderResourceView(present, &v, d);
+    }
+    // [3] t2 LUT 3D
+    {
+        D3D12_CPU_DESCRIPTOR_HANDLE d = cpu; d.ptr += 3u * inc;
+        D3D12_SHADER_RESOURCE_VIEW_DESC v{};
+        v.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+        v.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE3D;
+        v.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        v.Texture3D.MipLevels = 1;
+        dev->CreateShaderResourceView(lut3d, &v, d);
+    }
+    auto bar = [&](ID3D12Resource* r, D3D12_RESOURCE_STATES a, D3D12_RESOURCE_STATES b) {
+        if (r == nullptr || a == b) { return; }
+        D3D12_RESOURCE_BARRIER t{};
+        t.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        t.Transition.pResource = r;
+        t.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+        t.Transition.StateBefore = a;
+        t.Transition.StateAfter = b;
+        cl->ResourceBarrier(1, &t);
+    };
+    const D3D12_RESOURCE_STATES srv = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    bar(slotBuf, D3D12_RESOURCE_STATE_COMMON, srv);
+    bar(present, D3D12_RESOURCE_STATE_COMMON, srv);
+    bar(lut3d, D3D12_RESOURCE_STATE_COMMON, srv);
+    bar(dstTex, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    ID3D12DescriptorHeap* heaps[1] = { heap.Get() };
+    cl->SetDescriptorHeaps(1, heaps);
+    cl->SetComputeRootSignature(rs_decf.Get());
+    cl->SetPipelineState(dec_ui_final.Get());
+    const uint32_t cb[6] = { w, h, 1u, tiles_x(w), tiles_y(h), kSlotWords };
+    cl->SetComputeRoot32BitConstants(0, 6, cb, 0);
+    D3D12_GPU_DESCRIPTOR_HANDLE h0 = gpu, h1 = gpu, h2 = gpu, h3 = gpu;
+    h1.ptr += inc; h2.ptr += 2u * inc; h3.ptr += 3u * inc;
+    cl->SetComputeRootDescriptorTable(1, h0);   // t0 raw slot
+    cl->SetComputeRootDescriptorTable(2, h2);   // t1 present
+    cl->SetComputeRootDescriptorTable(3, h3);   // t2 LUT 3D
+    cl->SetComputeRootDescriptorTable(4, h1);   // u0 dst
+    cl->Dispatch(static_cast<UINT>(tiles(w, h)), 1u, 1u);
+    {
+        D3D12_RESOURCE_BARRIER ub{};
+        ub.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+        ub.UAV.pResource = dstTex;
+        cl->ResourceBarrier(1, &ub);
+    }
+    bar(slotBuf, srv, D3D12_RESOURCE_STATE_COMMON);
+    bar(present, srv, D3D12_RESOURCE_STATE_COMMON);
+    bar(lut3d, srv, D3D12_RESOURCE_STATE_COMMON);
+    bar(dstTex, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON);
     return true;
 }
 

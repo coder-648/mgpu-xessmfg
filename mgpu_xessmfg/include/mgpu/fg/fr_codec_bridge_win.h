@@ -187,6 +187,16 @@ inline bool fr_decode_ui(ID3D12GraphicsCommandList* cl, ID3D12Device* dev, ID3D1
     return fr_codec().decode(cl, slot, dst, w, h, false, false, true);
 }
 
+// ★ X1b：UI 解码 + LUT + HUDless 重建融合单 pass（槽 raw -> hud.out）
+inline bool fr_decode_ui_final(ID3D12GraphicsCommandList* cl, ID3D12Device* dev, ID3D12Resource* slot,
+                               ID3D12Resource* present, ID3D12Resource* lut3d,
+                               ID3D12Resource* dst, uint32_t w, uint32_t h) {
+    if (!(fr_enabled(0) || fr_enabled(1))) { return false; }
+    if (!fr_ready(dev)) { return false; }
+    std::lock_guard<std::mutex> gk(fr_lock());
+    return fr_codec().decode_ui_final(cl, slot, present, lut3d, dst, w, h);
+}
+
 inline bool fr_encode(ID3D12GraphicsCommandList* cl, ID3D12Device* dev, ID3D12Resource* src,
                       uint32_t state, ID3D12Resource* slot, uint32_t w, uint32_t h, bool depth,
                       bool final_copy = true) {   // final_copy=false：只写私有 staging（生产端交给 COPY 引擎）
