@@ -115,3 +115,13 @@ python bench\perf\run_matrix_win.py --duration 44 --warmup 4
 - 每项开始会 `rm -rf` 该 run 目录，避免上一轮 CSV 追加污染；
 - 矩阵里 `raw` 与 `MGPU_FR_CODEC` 不要同时设：计划规范化会把非 codec 流的
   impl 归零（54 §15.2），混着测等于测错位路径。
+
+## 8. 2077 真机实验（4K DLAA / 100% MV+Depth / UI sparse / 重场景 / 自动档）
+
+- 详细步骤与判据：`docs/rewrite/56_ROUND_SUMMARY_2026-12-15_AND_2077_PLAN.md` §4。
+- 底座脚本：`tools/perf/win/prod_2077.bat`（游戏进程 env）、`tools/perf/win/cons_2077.bat`（`mgpu_vrr_host.exe` 消费端）；
+  两个脚本也会出现在 `E:\mgpu_trackb_test\` 根目录。
+- 一键流程：`02_deploy.bat` 部署 → `prod_2077.bat` 启动 2077（4K DLAA、FG ON、重场景存档）→ `cons_2077.bat` 启动消费端 →
+  日志/CSV 落在 `E:\mgpu_trackb_test\logs\game2077\`。
+- 关键判据：`[perf]` 的 `out≈k×in`、`starve=0`、`pairmiss=0`、`drainfail=0`、0 设备移除；`[fr] coded mv/depth/ui` 与
+  lane `5/5/5` 一致；UI 无明显接缝/拖影。
