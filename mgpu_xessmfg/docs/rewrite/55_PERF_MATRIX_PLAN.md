@@ -597,3 +597,6 @@ UI 方案统一为“生产端 P/H 差分 → UI 支撑域 sparse R10 码流 →
   **每槽一个**；MV/DP/UI 三条流都从同一个 slot 的发布里取（UI 环按 `slot % ui_slots` 复用，发布 flags 带
   `kFrameHasUi` 才有效）。所以"单槽单 fence + header frame_key"无需再改 layout/协议；剩余差异只是 UI 4 槽环与
   MV 16 槽环的索引复用（当前在飞 2–3 帧，覆盖安全，`pairmiss=0`）。结论：X4 视为已满足，不做协议重构。
+- **X1/X1b 后 44s 定版（10_fr_direct_patch，k=2）**：窗口 out = 115.27 / 118.91 / 118.99 / 117.43，末三窗中位
+  **118.91**，out_in 119.9；batch 59.8/s、in 59.5–60.0、present 10.26–10.30ms、prep 0.15ms；pairmiss=0、
+  0 设备移除；coded mv 10.66MB / depth 8.54MB / ui 0.14MB 每帧。
