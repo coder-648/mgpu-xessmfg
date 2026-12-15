@@ -609,3 +609,7 @@ UI 方案统一为“生产端 P/H 差分 → UI 支撑域 sparse R10 码流 →
 
 实测 `10_fr_direct_patch` 15s：`dr 5.4ms → 0.83ms`、**`drainfail 598 → 0`**、`out_in 120.0`（精确顶满 60×2）、
 out 116.9、period 16.67ms、pairmiss=0、0 设备移除。
+
+- **双 drain 修复后 44s 定版（10_fr_direct_patch，k=2）**：窗口 out = 115.98 / 119.99 / 120.00 / 119.62，
+  末三窗中位 **119.99/s**（≈60×2 上限 100%，out_in 119.9）；`drainfail=0`（四窗全 0）、`pairmiss=0`、`dr=1.1–2.3ms`、
+  period 16.68ms、0 设备移除；coded mv 10.66 / depth 8.54 / ui 0.14 MB/帧。
