@@ -583,3 +583,7 @@ UI 方案统一为“生产端 P/H 差分 → UI 支撑域 sparse R10 码流 →
   必须写进 bat）。worker 确实运行（take avg≈6ms），out 116.4/118.1、0 移除、pairmiss=0；比单线程
   （115.5/119.9）无帧率收益且 out_in 略低（worker 周期 16.9ms），**保持默认 0**。
 - 结论：4K/100%/60×2 已顶到 `k × 源帧率`；剩余优化价值在 k=3/更高刷新与稳定性（X4 Frame Bundle、X5 prep/exec 重叠）。
+- **X5 前置：k=3 余量实测（2026-12-15）**：cons_base 临时强制 `MGPU_HOST_FG_K=3` 跑 `10_fr_direct_patch` 15s：
+  批 39.8/s、**out 117.24（out_in 119.1）**、k=3、period 25.22ms、`pres_exec 15.4–16.0ms`（k=3 interp=2）、
+  `conv 0.71ms`、`hud` 0.6–2.5ms、`dr 5.6ms`、pairmiss=0、0 设备移除。说明显示卡 GPU 在 k=3 下仍有
+  ~5–6ms 余量（batch 18–19ms vs 25ms 周期），X5（prep/exec 重叠）对 k=3/4K144 有价值；当前默认仍 k 自动=2。
