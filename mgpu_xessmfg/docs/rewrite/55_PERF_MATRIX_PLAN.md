@@ -591,3 +591,9 @@ UI 方案统一为“生产端 P/H 差分 → UI 支撑域 sparse R10 码流 →
   LUT 映射 + HUDless 重建合成单 pass（槽 raw -> hud.out），非 LUT 重建帧（默认每 4 帧重建）直接走它；
   省掉 ui_local 中间 R10 的 33MB 写读 + 一个 pass（实测 10_fr_direct_patch：0 移除、pairmiss=0、out 114.9/118.0；
   `hud` 受 GPU 争用尖峰影响波动 0.5–1.0ms，均值收益 ~0.1ms 级）。
+
+- **X4 Frame Bundle 核查（2026-12-15）**：当前 v1/v2 共享协议已经具备 bundle 语义：`XmFrameShared frames[slot]`
+  每槽一份元数据（含 `frame_key`、flags、相机），跨卡 fence 是 `fence_forward[slot]` / `frames[slot].published`
+  **每槽一个**；MV/DP/UI 三条流都从同一个 slot 的发布里取（UI 环按 `slot % ui_slots` 复用，发布 flags 带
+  `kFrameHasUi` 才有效）。所以"单槽单 fence + header frame_key"无需再改 layout/协议；剩余差异只是 UI 4 槽环与
+  MV 16 槽环的索引复用（当前在飞 2–3 帧，覆盖安全，`pairmiss=0`）。结论：X4 视为已满足，不做协议重构。
