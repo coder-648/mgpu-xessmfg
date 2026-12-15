@@ -34,6 +34,10 @@ StageResult stage_capture(LoopState& lc) {
     // R3（§6.3.2 第 3 项）：k / fg1x 由主线程发布成**一个原子字**，这里只读一次。
     //   未开 MGPU_PF_THREAD 时 pf_k()/pf_fg1x() 直接读 HostCtx ⇒ 逐字节等价于重构前。
     const uint32_t wg_k    = h.pf_k();
+    // ★ 2026-12-15：重复守卫已经 drain_game() 拿到新颜色后，后面不能再 drain 一次——
+    //   第二次拿不到帧会在 drain_game 内部重试 3×Sleep(1)（~3ms/帧）且 drainfail 每帧 +1
+    //   （44s 实测 acq=599/drainfail=598、dr 5.4ms 就是它）。记录 pre_drained_col。
+    bool pre_drained_col = false;
     // ★ 2026-12-11（对齐 lock_frame `lp.duplicate`）：同一帧身份被 WGC **重复交付**
     //   （菜单/暂停/游戏不刷新）时不要当成新帧 Present —— 那会让"颜色"和 MV 的配对
     //   整体错位一拍，正是重影的来源之一。lock_frame 的做法就是直接丢这一帧。
@@ -47,7 +51,7 @@ StageResult stage_capture(LoopState& lc) {
         const double td0 = now_ms();
         const bool gc = drain_game(h);
         h.loop_sum_drain += (now_ms() - td0);
-        (void)gc;   // 这里只是判重前补一次 drain，不算 WGC 失败（drainfail 指标保持干净）
+        pre_drained_col = gc;   // 已经 drain 过：后面不再 drain 第二次（且不算 drainfail）
         if (h.cap_fid != 0u && h.cap_fid == h.pair_last_fid && h.pair_last_fid != 0u) {
             ++h.n_pair_dup;
             return StageResult::Skip;
@@ -385,8 +389,8 @@ StageResult stage_capture(LoopState& lc) {
         //   k=1 / 菜单直通：只有新颜色才 present（按颜色到达率=游戏原生帧率，不再按 CPU 循环
         //   速率重复陈旧颜色 → 消 over-present）；FG：acquire 成功即有新 MV → present。
         const double tdrain = now_ms();
-        const bool got_col = drain_game(h);
-        h.loop_sum_drain += (now_ms() - tdrain);
+        const bool got_col = pre_drained_col ? true : drain_game(h);
+        if (!pre_drained_col) { h.loop_sum_drain += (now_ms() - tdrain); }
         if (!got_col) { ++h.n_drain_fail; }
         if (got_col) { have_content = true; }
         if (!have_content) {

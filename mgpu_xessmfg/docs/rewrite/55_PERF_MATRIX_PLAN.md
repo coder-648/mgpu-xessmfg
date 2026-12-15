@@ -600,3 +600,12 @@ UI 方案统一为“生产端 P/H 差分 → UI 支撑域 sparse R10 码流 →
 - **X1/X1b 后 44s 定版（10_fr_direct_patch，k=2）**：窗口 out = 115.27 / 118.91 / 118.99 / 117.43，末三窗中位
   **118.91**，out_in 119.9；batch 59.8/s、in 59.5–60.0、present 10.26–10.30ms、prep 0.15ms；pairmiss=0、
   0 设备移除；coded mv 10.66MB / depth 8.54MB / ui 0.14MB 每帧。
+
+### 8.13 双 drain 修复（2026-12-15）
+
+44s 定版里 `acq=599 / drainfail=598`、`dr=5.4ms`：`stage_capture` 的重复颜色守卫已经 `drain_game()`
+拿到新颜色后，后面又 drain 了一次——第二次无帧会在 `drain_game` 内重试 3×Sleep(1)（~3ms/帧）并让
+`drainfail` 每帧 +1。修复：记录 `pre_drained_col`，守卫已取到新颜色则后续不再 drain、不计 drainfail。
+
+实测 `10_fr_direct_patch` 15s：`dr 5.4ms → 0.83ms`、**`drainfail 598 → 0`**、`out_in 120.0`（精确顶满 60×2）、
+out 116.9、period 16.67ms、pairmiss=0、0 设备移除。
