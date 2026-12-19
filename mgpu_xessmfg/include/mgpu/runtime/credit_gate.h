@@ -28,10 +28,14 @@ namespace mgpu::fg {
 
 // §26.5：in_flight_max = clamp(1 + ceil(link / (k * vblank)), 2, 6)
 inline constexpr uint32_t kCreditInflightMin = 2u;
-inline constexpr uint32_t kCreditInflightMax = 6u;
+inline constexpr uint32_t kCreditInflightMax = 3u;   // ★ 51：v4 是 1 帧交接，6 批=200ms 领先量与低延迟冲突
 // 初始链路延迟估计（pub -> presented 的往返）：35ms -> k=2 时 4、k=3 时 3（§26.5）
 inline constexpr uint32_t kCreditLinkInitUs   = 35000u;
 // §26.9 超时矩阵：生产者 credit 等待 50ms 后丢帧继续
+// ★ 50ms = 1.5 批。**不要**把它降到 1 批以下（2026-12-10 真机试过 12ms）：
+//   credit 的"合法等待"本身就是一批（33ms，等消费者 ack），12ms 会把正常等待
+//   当成异常 -> 每帧都超时 -> 丢帧（实测 in 掉到 23.7、out_decl 冲到 135）。
+//   50ms 只在消费端真的卡住时才触发，是正确的安全阀。
 inline constexpr uint64_t kCreditWaitTimeoutUs = 50000ull;
 // 链路延迟 EMA 权重（1/8 ≈ 125ms@60Hz，足够慢到不被单帧抖动带偏）
 inline constexpr uint32_t kCreditLinkEmaShift = 3u;

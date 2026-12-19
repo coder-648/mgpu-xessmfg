@@ -10,6 +10,8 @@
 //  这些函数**不拥有**任何一段的所有权（alloc/list 在 present、prep 在 pipeline）。
 // ============================================================================
 #include "mgpu/runtime/host_ctx.h"
+#include "mgpu/runtime/colour_source.h"   // ★ 2026-12-16 颜色流协议（stream）
+#include "mgpu/transport/pair_protocol.h"
 #include <cstdlib>
 #include <thread>
 
@@ -36,7 +38,8 @@ void host_publish_plan(HostCtx& h) {
             std::fflush(stdout);
             return;
         }
-        std::printf("[host] plan: %s\n", pb);
+        char psb[96]; mgpu_pair_proto::format_spec(h.tp_plan.pair, psb, sizeof(psb));
+        std::printf("[host] plan: %s %s\n", pb, psb);
         std::fflush(stdout);
     }
     if (h.tp_plan_gen == 0ull) {
@@ -53,17 +56,23 @@ void host_publish_plan(HostCtx& h) {
             h.sync->tp_s_flags[i] = h.tp_plan.s[i].flags;
         }
         h.sync->tp_plan_crc   = h.tp_plan.crc;
+        h.sync->tp_pair_version = h.tp_plan.pair.version;
+        h.sync->tp_pair_proto   = h.tp_plan.pair.protocol;
+        h.sync->tp_pair_flags   = h.tp_plan.pair.flags;
+        h.sync->tp_pair_miss    = h.tp_plan.pair.miss_policy;
         h.sync->tp_plan_state = mgpu::fg::xm::kTpStatePending;
         h.sync->tp_plan_gen   = 0u;
         MemoryBarrier();
         const uint64_t pid = static_cast<uint64_t>(GetCurrentProcessId());
         h.sync->tp_plan_req = (pid << 32) | h.tp_plan_gen;
         std::printf("[host] plan -> producer: mv(proto=%u impl=%u pct=%u slots=%u) "
-                    "dp(proto=%u impl=%u) ui(proto=%u impl=%u)\n",
+                    "dp(proto=%u impl=%u) ui(proto=%u impl=%u) colour(proto=%u slots=%u)\n",
                     h.tp_plan.s[0].protocol, h.tp_plan.s[0].impl,
                     h.tp_plan.s[0].pct, h.tp_plan.s[0].slots,
                     h.tp_plan.s[1].protocol, h.tp_plan.s[1].impl,
-                    h.tp_plan.s[2].protocol, h.tp_plan.s[2].impl);
+                    h.tp_plan.s[2].protocol, h.tp_plan.s[2].impl,
+                    h.tp_plan.s[mgpu::fg::xm::kStreamColour].protocol,
+                    h.tp_plan.s[mgpu::fg::xm::kStreamColour].slots);
         std::fflush(stdout);
     } else if (!h.tp_plan_logged && h.sync->tp_plan_ack == h.sync->tp_plan_req) {
         h.tp_plan_logged = true;
@@ -201,48 +210,10 @@ bool tag_res(mgpu::fg::XessFgBackend& fg, ID3D12CommandList* list, uint32_t pid,
 //   返回 true = 本轮到过帧；false = 没有新帧（VRR 语义：不 present，面板保持上一帧）。
 // 默认参数在头文件里（host_ctx.h）：这里**不能**再写 `= 4u`（C2572 重定义默认实参）。
 bool drain_game(HostCtx& h, uint32_t max_frames) {
-    bool any = false;
-    mgpu::fg::FrameArrival fa{};
-    // ★ 2026-12-12 性能：一次 `next_latest`（内部抽干帧池、**只拷最新一帧**）。
-    //   原来是循环最多 4 次 `next()`，每次一整张 4K `CopyResource` —— `loop: dr`
-    //   峰值 8~9ms 全在这里，而 k≥2 的批其实只要 1 帧颜色。
-    //   `max_frames` 不再影响次数（保留签名兼容）；内部抽帧上限由 next_latest 自己控制。
+    // ★ 2026-12-18：颜色来源抽象 —— WGC/stream 各自实现 IColourSource::acquire；
+    //   这里只是保留给旧调用点的薄转发（WGC 流水线 / 诊断用）。
     (void)max_frames;
-    // ★★ 2026-12-13（**结构性验证**）：`MGPU_WGC_NOFAST=1` 时不"抽干取最新"，
-    //   每批只取 1 帧 —— 相位漂移时不再丢中间帧。
-    //   背景（§7.42）：`next_latest` 抽干会丢掉多出来的那帧 ⇒ drainfail 4.6/s、in 36.4 < pub 40。
-    static const bool nofast = [] {
-        const char* e = std::getenv("MGPU_WGC_NOFAST");
-        return e != nullptr && e[0] == '1';
-    }();
-    // ★ NOFAST 也走 next_latest —— 不抽干由 next_latest 内部处理（保持延迟 marker，
-    //   避免旧 emit 的同步 Map）。见 wgc_capture_win.cpp 的 lagmark 分支。
-    (void)nofast;
-    bool got1 = h.cap.next_latest(fa);
-    // ★★ 2026-12-13（**drainfail 的最后一块**）：颜色帧到达与批节奏同频（k=3 时都是 25ms），
-    //   相位抖动 1-2ms 就会让 next_latest 空手 ⇒ drainfail 2-3.5/s ⇒ out 从 120 掉到 103-112。
-    //   worker 有 30% 余量，这里**短重试**（最多 3ms，每次 1ms）吸收抖动；
-    //   注意：drain_game 在 worker 里调用（不持任何锁），Sleep 是安全的。
-    if (!got1) {
-        static const bool retry_on = [] {
-            const char* e = std::getenv("MGPU_WGC_RETRY");
-            return (e == nullptr) || (e[0] != '0');
-        }();
-        if (retry_on) {
-            for (int i = 0; i < 3 && !got1; ++i) {
-                Sleep(1);
-                got1 = h.cap.next_latest(fa);
-            }
-        }
-    }
-    if (got1 && fa.native != nullptr &&
-        h.colour.update(static_cast<ID3D11Texture2D*>(fa.native))) {
-        any = true;
-        h.cap_fid    = fa.frame_id;      // marker：颜色这一帧的身份
-        h.cap_qpc_ms = fa.qpc_ms;
-        ++h.cap_frames;
-    }
-    return any;
+    return (h.colour_source != nullptr) ? h.colour_source->acquire(h) : false;
 }
 
 void barrier_to(HostCtx& h, uint32_t idx, D3D12_RESOURCE_STATES after) {

@@ -180,6 +180,18 @@ add_executable(mgpu_k_planner_tests test_k_planner.cpp)
 target_link_libraries(mgpu_k_planner_tests PRIVATE mgpu_core)
 add_test(NAME mgpu_k_planner_tests COMMAND mgpu_k_planner_tests)
 
+# 能力上限估计（k_capacity.h）：用 work/wait/period 三元组在**节流下**反推
+# 渲染卡真实上限（nat），并给出"能降/该升"的判据与 Infeasible 边界。
+add_executable(mgpu_k_capacity_tests test_k_capacity.cpp)
+target_link_libraries(mgpu_k_capacity_tests PRIVATE mgpu_core)
+add_test(NAME mgpu_k_capacity_tests COMMAND mgpu_k_capacity_tests)
+
+# 配对率统计口径（pair_rate.h）：miss 按"每个新颜色一次"计 + 滚动窗口，
+# 修 2026-12-12 真机的 "misses=27397/秒" 与 "cum 永久钉死" 两个口径问题。
+add_executable(mgpu_pair_rate_tests test_pair_rate.cpp)
+target_link_libraries(mgpu_pair_rate_tests PRIVATE mgpu_core)
+add_test(NAME mgpu_pair_rate_tests COMMAND mgpu_pair_rate_tests)
+
 # 块 34：抖动缓冲时钟（flip_buffer_clock.h）——率/相位/目标缓冲 + 反自锁（纯核）
 # 用例与 MFG-Unlocker V1.7.1 的 flip_queue_tests 对应；纯核、Linux 可跑。
 add_executable(mgpu_flip_buffer_clock_tests test_flip_buffer_clock.cpp)
@@ -209,3 +221,23 @@ add_test(NAME mgpu_flip_batch_tests COMMAND mgpu_flip_batch_tests)
 add_executable(mgpu_k_gear_sw_tests test_k_gear_sw.cpp)
 target_link_libraries(mgpu_k_gear_sw_tests PRIVATE mgpu_core)
 add_test(NAME mgpu_k_gear_sw_tests COMMAND mgpu_k_gear_sw_tests)
+
+# 块 35：深度 1 交接（prep_slot.h）—— Free→Filled→Consuming→Free + quit 不丢槽
+add_executable(mgpu_pf_slot_tests test_pf_slot.cpp)
+target_link_libraries(mgpu_pf_slot_tests PRIVATE mgpu_core)
+add_test(NAME mgpu_pf_slot_tests COMMAND mgpu_pf_slot_tests)
+
+# v4 V1：名义 vblank 的相位锁定（vblank_pll.h）—— 迟到跳格 / 慢速 PLL / 坏样本夹紧
+add_executable(mgpu_vblank_pll_tests test_vblank_pll.cpp)
+target_link_libraries(mgpu_vblank_pll_tests PRIVATE mgpu_core)
+add_test(NAME mgpu_vblank_pll_tests COMMAND mgpu_vblank_pll_tests)
+
+# v4 V2：vsync 带 k 环（k_band_vsync.h）—— k·in ∈ [0.92C, C]，滞回 + dwell + 饱和
+add_executable(mgpu_k_band_vsync_tests test_k_band_vsync.cpp)
+target_link_libraries(mgpu_k_band_vsync_tests PRIVATE mgpu_core)
+add_test(NAME mgpu_k_band_vsync_tests COMMAND mgpu_k_band_vsync_tests)
+# 2026-12-16：配对协议版本化（pair_protocol.h；v1/v2 并行 + TransportPlan 集成）
+add_executable(mgpu_pair_protocol_tests test_pair_protocol.cpp)
+target_link_libraries(mgpu_pair_protocol_tests PRIVATE mgpu_core)
+add_test(NAME mgpu_pair_protocol_tests COMMAND mgpu_pair_protocol_tests)
+

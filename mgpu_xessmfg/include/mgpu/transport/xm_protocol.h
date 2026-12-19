@@ -67,6 +67,9 @@ inline constexpr uint32_t kFrameResetHistory  = 1u << 6;
 inline constexpr uint32_t kFrameMvInvertX     = 1u << 7;
 inline constexpr uint32_t kFrameMvInvertY     = 1u << 8;
 inline constexpr uint32_t kFrameHasUi         = 1u << 9;   // producer 真的提供了 UI/patch
+// ★ 2026-12-19（stream 颜色协议）：本 publication **只有颜色**（菜单/FG off）：
+//   槽里没有 MV/DP/UI（producer 未记录/未编码），消费端按 1X 直通呈现（跳过 MV 解码/tag）。
+inline constexpr uint32_t kFrameColourOnly    = 1u << 10;
 
 inline constexpr uint64_t align64k(uint64_t v) { return (v + 65535ull) & ~65535ull; }
 
@@ -110,6 +113,14 @@ struct XmFrameShared {
     float    camera_fwd[3]{};
     float    clip_to_prev_clip[16]{};              // 上一帧 clip 矩阵（DLSSG.ClipToPrevClip）
     float    prev_clip_to_clip[16]{};              // 上一帧 -> 本帧
+    // ★ 2026-12-19（逐流帧号/码流长度）：区分 colour(present) 与 mv/dp(record) 的来源帧；
+    //   producer 填：rec_key_mv/dp = Evaluate 的 f->seq；pres_key = 本次 Present 计数；
+    //   coded_len[3] = 各流有效码流字节（0=未知，dump 按容量）。
+    uint64_t rec_key_mv = 0;
+    uint64_t rec_key_dp = 0;
+    uint64_t pres_key = 0;
+    uint32_t coded_len[3] = { 0u, 0u, 0u };
+    uint32_t _pad_v5 = 0;
 };
 
 struct XmControl {
@@ -153,6 +164,18 @@ struct XmControl {
     uint32_t unsupported = 0;
     uint32_t unsupported_reason = 0;
     uint32_t degraded = 0;
+    // ---- 配对协议运行时状态（v1/v2 并行；追加在末尾，已有字段偏移不变）----
+    //   consumer 选择并写入 pair_proto_ver/proto/flags（effective）；
+    //   producer 写 pair_proto_caps；consumer 更新 pair_watermark_* 供 v2 生产者限发。
+    uint32_t pair_proto_ver = 0;       // PairProtocolSpec.version（0 = 尚未协商）
+    uint32_t pair_proto = 0;           // effective protocol id（1=v1,2=v2）
+    uint32_t pair_flags = 0;
+    uint32_t pair_proto_caps = 0;      // producer 能力位（kPairCap*）
+    uint64_t pair_watermark_key = 0;   // consumer 最近成功使用/重锚的完整 frame_key
+    uint32_t pair_watermark_seq12 = 0;
+    uint32_t pair_watermark_ms12 = 0;
+    uint64_t pair_stat_miss = 0;       // consumer 侧统计（诊断/对齐）
+    uint64_t pair_stat_reanchor = 0;
 };
 
 // ---------------------------------------------------------------- canonical 判定

@@ -1,0 +1,23 @@
+@echo off
+rem ============================================================================
+rem  03k: game side -- PIN the credit window (inflight=6) to break the feedback
+rem
+rem  Root cause found in code (credit_gate.h::limit):
+rem      limit = credit_inflight_for(link_us_, k, refresh)      <-- derived from MEASURED latency
+rem  but link_us_ = publish -> ack = chain depth + queueing + Present blocking,
+rem  which GROWS with the window. So: window up -> more in flight -> longer link ->
+rem  bigger window ... and when the link jitters the window jitters with it.
+rem  Measured: link=90009us (=2.7 batches), lead pinned at limit, wait_avg=23ms/frame.
+rem
+rem  inflight=6 makes the window a CONSTANT (ring is 16 slots, safe).
+rem  Expect: credit waits ~0, supply paced only by the limiter grid (33333us)
+rem          -> in min >= 29.5, flipD-pDx >0 seconds near zero.
+rem
+rem  A/B: same consumer (96g_v4_final.bat) vs 03f (inflight=auto=2).
+rem ============================================================================
+setlocal EnableExtensions
+set "MGPU_CREDIT=1"
+set "MGPU_PACE_HEADROOM=0"
+set "MGPU_INFLIGHT=6"
+echo [03k] CREDIT=1 HEADROOM=0 INFLIGHT=6 (pinned window; watch credit wait_avg -> ~0)
+call "%~dp003_run_game.bat"

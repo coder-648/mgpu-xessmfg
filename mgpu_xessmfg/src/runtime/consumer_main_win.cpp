@@ -41,6 +41,7 @@
 #include "mgpu/transport/xm_protocol.h"
 #include "mgpu/core/env_flag.h"              // MGPU_PACE 按值解析（20.3）
 #include "mgpu/fg/colour_bridge_win.h"
+#include "mgpu/fg/fr_codec_win.h"          // fr_detail::dred_report()（设备移除时点名）
 #include "mgpu/fg/hudless_reconstruct_win.h"
 #include "mgpu/transport/wgc_capture.h"
 #include "mgpu/fg/xess_fg_backend.h"
@@ -1254,8 +1255,8 @@ int main(int, char**) {
         (void)ring.copy_to_local(slot, prep_list[i].Get());
         // 上采样也在准备队列里做（旧版 --upsample 也在同一 list）。
         {
-            ID3D12Resource* mv_l = ring.mv_local();
-            ID3D12Resource* dp_l = ring.depth_local();
+            ID3D12Resource* mv_l = ring.mv_local_at(slot);   // ★ 每槽一份
+            ID3D12Resource* dp_l = ring.depth_local_at(slot);
             if (mv_l != nullptr && dp_l != nullptr) {
                 const D3D12_RESOURCE_DESC md = mv_l->GetDesc();
                 if (md.Width != W || md.Height != H) {
@@ -1539,6 +1540,7 @@ int main(int, char**) {
         // P3-7：设备移除 -> 立刻硬退出（不产出垃圾数据）。
         if (d12 != nullptr && d12->GetDeviceRemovedReason() != S_OK) {
             std::printf("[fault] device removed -> exit\n");
+            mgpu::fg::fr_detail::dred_report(d12.Get());
             std::fflush(stdout);
             break;
         }
@@ -1714,6 +1716,10 @@ int main(int, char**) {
             // 必须回 1X 用 WGC 真实帧继续出画，否则叠加窗口停在最后一帧 = “卡死”。
             const bool no_pub_1x = (t - last_pub_ms) > 250.0;
             bool want_1x = force_1x || gate_1x || no_pub_1x;
+            // v4 canonical（13 §13.8）：本会话不是"100% 码流 + patch"形态 -> 停在 1X。
+            //   原因已在 XmConsumer::init 打印（UNSUPPORTED），这里只做行为收口：
+            //   绝不静默降级到纹理槽/降采样。
+            if (ring.unsupported()) { want_1x = true; }
             // MEASURE 必须与 1X 完全同形态：不 tag、不插帧、不限帧；
             // 只有 RUN 且非 1X 才开启 FG。
             const int fsm_state_now = (sync != nullptr)
@@ -1981,7 +1987,13 @@ int main(int, char**) {
                 } else if (fg_frame && !reuse_frame && ring.ui_valid(last_slot)) {
                     // 只有 producer 真的提供了 UI（kFrameHasUi）才重建 HUDless；
                     // 否则 UI 槽是未写入的垃圾，喂给 hudless_rec 会毁掉插值。
-                    if (ID3D12Resource* patch = ring.ui(last_slot)) {
+                    // v4：patch 是**无损码流**，必须先解码到本地 R10 纹理（输出尺寸）。
+                    ID3D12Resource* patch = ring.ui(last_slot);
+                    if (patch != nullptr && ring.stream_codec(xm::kStreamUi)) {
+                        patch = ring.decode_patch(last_slot, tag_list.Get())
+                                    ? ring.patch_local() : nullptr;
+                    }
+                    if (patch != nullptr) {
                         hudless_rec.record(tag_list.Get(), d12.Get(), colour.sink.Get(), patch);
                         if (hudless_rec.out) { hud_tag = hudless_rec.out.Get(); hudless_ok = true; }
                     }
@@ -2016,12 +2028,12 @@ int main(int, char**) {
                     {
                         D3D12_RESOURCE_BARRIER lb[2]{};
                         lb[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-                        lb[0].Transition.pResource = ring.mv_local();
+                        lb[0].Transition.pResource = ring.mv_local_at(last_slot);
                         lb[0].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
                         lb[0].Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
                         lb[0].Transition.StateAfter = D3D12_RESOURCE_STATE_COMMON;
                         lb[1] = lb[0];
-                        lb[1].Transition.pResource = ring.depth_local();
+                        lb[1].Transition.pResource = ring.depth_local_at(last_slot);
                         tag_list->ResourceBarrier(2, lb);
                     }
                     }   // !reuse_frame
@@ -2032,8 +2044,8 @@ int main(int, char**) {
                                   XEFG_SWAPCHAIN_RES_HUDLESS_COLOR, D3D12_RESOURCE_STATE_COMMON)
                         : true;
                     // 输出尺寸 != 渲染尺寸时先把 MV/Depth 重采样（XeFG 要求三者同尺寸）
-                    ID3D12Resource* mv_tag  = ring.mv_local();
-                    ID3D12Resource* dep_tag = ring.depth_local();
+                    ID3D12Resource* mv_tag  = ring.mv_local_at(last_slot);
+                    ID3D12Resource* dep_tag = ring.depth_local_at(last_slot);
                     if (cur_up_idx != 0xFFFFFFFFu) {
                         mgpu::fg::MvDepthUpscale& u = (cur_up_idx == 0u) ? upscale : upscale_alt;
                         if (u.ready()) { mv_tag = u.mv(); dep_tag = u.dep(); }

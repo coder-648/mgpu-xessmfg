@@ -203,7 +203,7 @@ if not exist obj mkdir obj
 cl /nologo /std:c++17 /EHsc /O2 /MD /W3 /utf-8 /permissive- ^
   /D_CRT_SECURE_NO_WARNINGS /DNOMINMAX /I"%~dp0." ^
   "%~dp0producer.cpp" /Fe:xess_mfg_producer.dll /Fo:obj\ ^
-  /link /DLL /MAP:xess_mfg_producer.map d3d12.lib dxgi.lib
+  /link /DLL /MAP:xess_mfg_producer.map d3d12.lib dxgi.lib winmm.lib
 if errorlevel 1 exit /b 1
 exit /b 0
 BAT

@@ -50,6 +50,7 @@
 | 插值画面撕裂/重叠 | MV 符号/单位错 | `semantics` + 现场开关；优先用实测 |
 | XeFG 拒绝 tag | MV/depth 尺寸不一致 | joint upsample；同尺寸断言 |
 | 运动中拖影 | MV 是低分辨率/已 dilate | 重建到正确 grid；必要时光流 |
+| **运动中边缘回拉/双影（平坦区正常）** | 把 **dilated** MV **加权平均**着缩小 ⇒ 边缘得到「半前景半背景」的不存在速度 | `MGPU_MV_PICK=1`（前景取：完整 footprint 里取与参考深度同一表面的 texel，不平均）。原理与 A/B 步骤见 `43_FLOW_AUDIT.md` §27 |
 | 完全静止/黑 | MV 死字段仍被喂 | `MV_SUSPECT`/`MvUsable=0` → 光流 |
 | 帧间抖动 | 每帧 MV scale 不一致 | scale 随帧记录（`FrameShared.mv_scale_*`） |
 

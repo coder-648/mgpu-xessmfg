@@ -1,0 +1,23 @@
+@echo off
+rem ============================================================================
+rem  03g: ISOLATION STEP B -- our DLLs loaded but doing NOTHING
+rem
+rem  Question it answers: is the *injection itself* (8 interposer hooks + the
+rem  per-frame tag marshalling in sl_proxy) costing frame time, before any FG
+rem  work, any copy and any UI patch happens?
+rem
+rem  Run WITHOUT the consumer. Record from RTSS after ~60s in the same scene:
+rem      fps  /  GPU utilization  /  frame time
+rem  Compare with A (06_restore.bat -> stock DLLs):
+rem      B ~= A          -> injection is cheap, go to step C
+rem      B << A          -> the hooks/tag lane are the interference
+rem ============================================================================
+setlocal EnableExtensions
+set "MGPU_ADVERTISE_FG=0"
+set "MGPU_RECORD_COPY=0"
+set "MGPU_UI_PATCH=0"
+set "MGPU_PACE=0"
+set "MGPU_CREDIT=0"
+echo [B] ADVERTISE_FG=0 RECORD_COPY=0 UI_PATCH=0 PACE=0 CREDIT=0
+echo [B] no consumer. record RTSS fps / GPU util / frame time (~60s, same scene)
+call "%~dp003_run_game.bat"

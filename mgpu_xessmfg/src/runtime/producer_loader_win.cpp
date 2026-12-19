@@ -139,6 +139,15 @@ void ProducerLoader::present(void* queue) {
     }
 }
 
+// ★ v7：Present 前在最终后缓冲盖 marker（dxgi_hook_win.cpp 的 Present 钩子调用）。
+void ProducerLoader::present_marker(void* swapchain) {
+    auto* api = static_cast<MgpuProducerApi*>(api_);
+    if (api != nullptr && api->version >= 7u && api->present_marker != nullptr &&
+        swapchain != nullptr) {
+        api->present_marker(queue_, swapchain);
+    }
+}
+
 void ProducerLoader::capture_queue(void* queue) {
     if (queue == nullptr || queue == queue_) { return; }
     // 只捕获一次：标题通常只建一条 present 队列；后续实例（多窗口）沿用第一条。

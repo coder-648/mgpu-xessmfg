@@ -16,6 +16,7 @@
 #include "mgpu/fg/codec_win.h"
 #include "mgpu/fg/fr_codec_bridge_win.h"
 #include "mgpu/transport/xm_transport.h"   // 传输协议：流描述里的 lane
+#include "mgpu/transport/shared_fence_wait.h"  // ★ 2026-12-19 P0：跨卡 fence 不用 GetCompletedValue
 
 namespace mgpu::fg {
 
@@ -162,30 +163,22 @@ bool XmConsumer::copy_to_local(uint32_t slot, ID3D12GraphicsCommandList* cl, uin
     //   ★ 只对 raw/旧 codec 生效：fr inline 路径在 decode_to_local 里已有一份同样的等待，
     //     不要在这里重复阻塞主路径。
     ID3D12Fence* wf = fence(slot);
-    if (wf != nullptr && fence_value(slot) != 0ull) {
-        if (wf->GetCompletedValue() < fence_value(slot)) {
-            static const DWORD s_wait_ms = [] {
-                const char* e = std::getenv("MGPU_FR_WAIT_MS");
-                const int v = (e != nullptr) ? std::atoi(e) : 20;
-                return static_cast<DWORD>((v >= 1 && v <= 50) ? v : 20);
-            }();
-            HANDLE wev = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-            bool ready = false;
-            if (wev != nullptr) {
-                (void)wf->SetEventOnCompletion(fence_value(slot), wev);
-                ready = (WaitForSingleObject(wev, s_wait_ms) == WAIT_OBJECT_0);
-                (void)CloseHandle(wev);
+    if (wf != nullptr && fence_value(slot) != 0ull &&
+        !shared_fence_completed(wf, fence_value(slot))) {
+        static const DWORD s_wait_ms = [] {
+            const char* e = std::getenv("MGPU_FR_WAIT_MS");
+            const int v = (e != nullptr) ? std::atoi(e) : 20;
+            return static_cast<DWORD>((v >= 1 && v <= 50) ? v : 20);
+        }();
+        const bool ready = shared_fence_wait(wf, fence_value(slot), s_wait_ms);
+        if (!ready) {
+            static int told_wait = 0;
+            if (told_wait < 5) { ++told_wait;
+                std::printf("[xm] raw/prep wait timeout: slot=%u want=%llu\n",
+                            slot, static_cast<unsigned long long>(fence_value(slot)));
+                std::fflush(stdout);
             }
-            if (!ready) {
-                static int told_wait = 0;
-                if (told_wait < 5) { ++told_wait;
-                    std::printf("[xm] raw/prep wait timeout: slot=%u val=%llu done=%llu\n",
-                                slot, static_cast<unsigned long long>(fence_value(slot)),
-                                static_cast<unsigned long long>(wf->GetCompletedValue()));
-                    std::fflush(stdout);
-                }
-                return false;
-            }
+            return false;
         }
     }
     auto bar = [&](ID3D12Resource* r, D3D12_RESOURCE_STATES a, D3D12_RESOURCE_STATES b) {
@@ -457,20 +450,15 @@ bool XmConsumer::copy_to_local(uint32_t slot, ID3D12GraphicsCommandList* cl, uin
                     (void)QueryPerformanceCounter(&w0);
                     ID3D12Fence* f2 = fence(slot);
                     const uint64_t v2 = fence_value(slot);
-                    if (f2 != nullptr && v2 != 0ull && f2->GetCompletedValue() < v2) {
-                        HANDLE ev2 = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-                        if (ev2 != nullptr) {
-                            // ★ 2026-12-13：预等时长可配。k=3（25ms 批周期）时 20ms 会把 worker
-                            //   拖到 prep=9ms，导致 40×3 失稳；降到 5ms 后等不到就 reuse/1X。
-                            static const DWORD s_wait_ms = [] {
-                                const char* e = std::getenv("MGPU_FR_WAIT_MS");
-                                const int v = (e != nullptr) ? std::atoi(e) : 20;
-                                return static_cast<DWORD>((v >= 1 && v <= 50) ? v : 20);
-                            }();
-                            (void)f2->SetEventOnCompletion(v2, ev2);
-                            ready = (WaitForSingleObject(ev2, s_wait_ms) == WAIT_OBJECT_0);
-                            (void)CloseHandle(ev2);
-                        }
+                    if (f2 != nullptr && v2 != 0ull && !shared_fence_completed(f2, v2)) {
+                        // ★ 2026-12-19 P0：跨卡 fence GetCompletedValue 不可信（fr-dbg 实测
+                        //   done=UINT64_MAX），必须用 event 等待。
+                        static const DWORD s_wait_ms = [] {
+                            const char* e = std::getenv("MGPU_FR_WAIT_MS");
+                            const int v = (e != nullptr) ? std::atoi(e) : 20;
+                            return static_cast<DWORD>((v >= 1 && v <= 50) ? v : 20);
+                        }();
+                        ready = shared_fence_wait(f2, v2, s_wait_ms);
                     }
                     (void)QueryPerformanceCounter(&w1);
                     if (wf.QuadPart > 0) {
@@ -615,6 +603,67 @@ bool XmConsumer::copy_to_local(uint32_t slot, ID3D12GraphicsCommandList* cl, uin
 // ---- v4 canonical：patch 码流 -> 本地 R10 纹理（13 §13.8）----
 //   stream UI 的槽是字节缓冲（稀疏码流），必须先解码成纹理才能参与 HUDless 重建。
 //   v1/v2 的 main 用这个入口；v3/host 有自己的 decode_codec_slot（语义相同）。
+// ★ 2026-12-16（颜色流协议 stream）：共享 raw buffer 槽 -> 本地纹理（256B 行距 footprint）。
+//   与 copy_to_local 的差异：目标是调用方持有的纹理（ColourBridge 的 stream 源），
+//   槽 fence 用同一份有界等待（20ms）；等不到就跳过本帧（上层 1X / skip）。
+bool XmConsumer::copy_colour_to_tex(uint32_t slot, ID3D12Resource* dst_tex,
+                                    ID3D12GraphicsCommandList* cl, bool end_common) {
+    if (cl == nullptr || dst_tex == nullptr || c_ == nullptr || slot >= slots_) { return false; }
+    ID3D12Resource* src = colour_slot(slot);
+    if (src == nullptr) { return false; }
+    const uint32_t cw = colour_width();
+    const uint32_t ch = colour_height();
+    const uint32_t fmt_raw = colour_format();
+    if (cw < 16u || ch < 16u || fmt_raw == 0u) { return false; }
+    ID3D12Fence* wf = fence(slot);
+    if (wf != nullptr && fence_value(slot) != 0ull &&
+        !shared_fence_completed(wf, fence_value(slot))) {
+        static const DWORD s_wait_ms = [] {
+            const char* e = std::getenv("MGPU_FR_WAIT_MS");
+            const int v = (e != nullptr) ? std::atoi(e) : 20;
+            return static_cast<DWORD>((v >= 1 && v <= 50) ? v : 20);
+        }();
+        if (!shared_fence_wait(wf, fence_value(slot), s_wait_ms)) { return false; }
+    }
+    auto bar = [&](ID3D12Resource* r, D3D12_RESOURCE_STATES a, D3D12_RESOURCE_STATES b) {
+        if (r == nullptr || a == b) { return; }
+        D3D12_RESOURCE_BARRIER t{};
+        t.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        t.Transition.pResource = r;
+        t.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+        t.Transition.StateBefore = a; t.Transition.StateAfter = b;
+        cl->ResourceBarrier(1, &t);
+    };
+    bar(src, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    bar(dst_tex, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+    // ★ 2026-12-19：按源真实格式取 bpp（HDR FP16 = 8B/px）；RowPitch 必须 ≥ w*bpp。
+    uint32_t bpp = 4u;
+    switch (static_cast<DXGI_FORMAT>(fmt_raw)) {
+        case DXGI_FORMAT_R16G16B16A16_FLOAT:
+        case DXGI_FORMAT_R16G16B16A16_TYPELESS:
+            bpp = 8u; break;
+        default: bpp = 4u; break;
+    }
+    const uint32_t pitch = (cw * bpp + 255u) & ~255u;
+    D3D12_TEXTURE_COPY_LOCATION sc{};
+    sc.pResource = src; sc.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+    sc.PlacedFootprint.Offset = 0;
+    sc.PlacedFootprint.Footprint.Format = static_cast<DXGI_FORMAT>(fmt_raw);
+    sc.PlacedFootprint.Footprint.Width = cw;
+    sc.PlacedFootprint.Footprint.Height = ch;
+    sc.PlacedFootprint.Footprint.Depth = 1;
+    sc.PlacedFootprint.Footprint.RowPitch = pitch;
+    D3D12_TEXTURE_COPY_LOCATION dc{};
+    dc.pResource = dst_tex; dc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+    dc.SubresourceIndex = 0;
+    cl->CopyTextureRegion(&dc, 0, 0, 0, &sc, nullptr);
+    bar(dst_tex, D3D12_RESOURCE_STATE_COPY_DEST,
+        end_common ? D3D12_RESOURCE_STATE_COMMON
+                   : D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    bar(src, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
+    return true;
+}
+
 bool XmConsumer::decode_patch(uint32_t slot, ID3D12GraphicsCommandList* cl) {
     if (cl == nullptr || c_ == nullptr || dev_ == nullptr || slot >= slots_) { return false; }
     const xm::XmStreamShared& us = c_->streams[xm::kStreamUi];

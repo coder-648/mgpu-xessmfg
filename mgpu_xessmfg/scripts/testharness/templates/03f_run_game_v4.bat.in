@@ -1,0 +1,28 @@
+@echo off
+rem ============================================================================
+rem  03f: v4 GAME-SIDE launcher  (credit=1  +  headroom=0)
+rem
+rem  Two things must be true for "uniform 120Hz absolute grid":
+rem    1) the game must be held at in = C/k (30.000 at k=4, 120Hz)
+rem       -> that is the dual-GPU back-pressure leg MGPU_CREDIT (credit_gate.h)
+rem    2) the target tick must be exactly k*1e6/C = 33333us
+rem       -> requires killing the VRR-era 3.3% headroom (C*(1-C/3600) = 116)
+rem
+rem  Measured 2026-12-10:
+rem    credit=0            -> game free-runs 38~42fps, consumer takes 30, 1 skip/s
+rem    credit=1            -> game pinned to 29.0fps (live=1 lead=2), but the pace
+rem                           limiter then engages with tick=34483us (=1/29) -> 116Hz
+rem    credit=1 + this file-> expect in=30.0, tick=33333us, out=120=C, v4late=0
+rem
+rem  watch: logs\xess_mfg_producer.log  "xm:" (tick/frames) and "credit:" (live/lead)
+rem         logs\vrr_host_v4_credit.log  (in / rpp / v4late), run ab_s6.bat
+rem ============================================================================
+setlocal EnableExtensions
+set "MGPU_CREDIT=1"
+if not defined MGPU_INFLIGHT set "MGPU_INFLIGHT=0"
+set "MGPU_PACE_HEADROOM=0"
+set "KARG=%~1"
+if not "%KARG%"=="" set "MGPU_K=%KARG%"
+echo [v4] MGPU_CREDIT=%MGPU_CREDIT% MGPU_INFLIGHT=%MGPU_INFLIGHT% MGPU_PACE_HEADROOM=0
+echo [v4] expect: producer frames/s ~30, tick=33333us, consumer in=30.0 / v4late=0
+call "%~dp003_run_game.bat"

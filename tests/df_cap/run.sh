@@ -4,4 +4,5 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 python3 tests/df_cap/check_compile.py
+python3 tests/df_cap/check_gear.py
 python3 tests/df_cap/check.py

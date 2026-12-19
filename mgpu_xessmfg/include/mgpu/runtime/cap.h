@@ -19,6 +19,7 @@ struct CapView {
     uint32_t work_p95_us  = 0;
     uint32_t work_mean_us = 0;
     uint32_t wait_p50_us  = 0;
+    uint32_t outside_p50_us = 0;   // ★ 帧外时间 = period − work − wait（k_capacity 用）
     uint32_t work_n       = 0;
     uint32_t samples      = 0;
     uint32_t gen          = 0;
@@ -31,6 +32,7 @@ inline CapView cap_view(const mgpu::DfSync& s) {
     v.work_p95_us  = s.cap.work_p95_us;
     v.work_mean_us = s.cap.work_mean_us;
     v.wait_p50_us  = s.cap.wait_p50_us;
+    v.outside_p50_us = s.cap.outside_p50_us;
     v.work_n       = s.cap.work_n;
     v.samples      = s.cap.samples;
     v.gen          = s.cap.gen;
@@ -54,6 +56,10 @@ inline bool publish_cap(const WorkSampler& ws, mgpu::DfSync& s, uint32_t period_
     s.cap.work_p95_us  = static_cast<uint32_t>(ws.work_p95());
     s.cap.work_mean_us = static_cast<uint32_t>(ws.work_mean());
     s.cap.wait_p50_us  = static_cast<uint32_t>(ws.wait_p50());
+    // ★ 2026-12-13：帧外时间（period − work − wait）。字段一直在协议里，此前从未被写。
+    //   恒等式 work + wait + outside == period 是消费者的自检项；
+    //   `period − wait` = work + outside 给 k_capacity.h 当"去掉我们闸门后的周期"。
+    s.cap.outside_p50_us = static_cast<uint32_t>(ws.outside_p50());
     s.cap.work_n       = ws.samples();
     s.cap.samples      = ws.samples();
     s.cap.period_p50_us = period_p50_us;

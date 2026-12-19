@@ -45,14 +45,27 @@ void trace(const char* line) { mgpu_ngx_trace(line); }
 
 // 与旧内核一致：**默认不广告 DLSS-G**（游戏保持 FG 关闭，画面正常；
 // MV/depth 从 DLSS-SR 的 Evaluate 采）。需要做 FG 实验时才设 MGPU_ADVERTISE_FG=1。
+int  g_advertise = -1;   // -1 = 尚未读 env；0/1 = 当前是否还承诺"支持 FG"
+
 bool advertise_fg() {
-    static int v = -1;
-    if (v < 0) {
+    if (g_advertise < 0) {
         const char* e = std::getenv("MGPU_ADVERTISE_FG");
-        v = (e != nullptr && e[0] != '\0' && e[0] != '0') ? 1 : 0;
+        g_advertise = (e != nullptr && e[0] != '\0' && e[0] != '0') ? 1 : 0;
     }
-    return v == 1;
+    return g_advertise == 1;
 }
+
+// 单向撤回（lock_frame 的 provider_block_fg 同形）：本侧的 FG 由**消费端 XeFG** 做，
+//   游戏进程里什么都不生成 ⇒ 不能承接标题的原生 DLSS-G。撤回之后
+//   GetFeatureRequirements(FG) 会如实返回真核的结果（非 RTX 上=不支持），
+//   标题于是把自己的 FG 关回 1X 呈现。
+void withdraw_fg() {
+    if (g_advertise == 0) { return; }
+    g_advertise = 0;
+    trace("ngx_front: frame generation withdrawn (this side cannot generate; title keeps 1X,"
+          " XeFG does the interpolation)");
+}
+
 
 // 我们自己创建的 FG handle（只有它能走 host；其余 Evaluate 是 DLSS-SR/D，采完转发真核）。
 constexpr int kMaxFgHandles = 64;

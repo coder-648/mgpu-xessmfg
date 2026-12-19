@@ -32,6 +32,7 @@
 #include "mgpu/metrics/telemetry.h"          // P5：生产者 JSONL（acc/head/tick）
 #include "mgpu/core/env_flag.h"              // MGPU_CODEC / MGPU_PACE / MGPU_MARKER 按值解析
 #include "mgpu/runtime/credit_gate.h"        // 26_CONSUMER_V2 §26.5：producer credit
+#include "mgpu/runtime/perf_stage.h"         // ★ 2026-12-16：perf_stage.csv（P/col_cpu）
 #include "mgpu/proto/marker.h"
 #include "mgpu/fg/codec_win.h"
 #include "mgpu/fg/fr_codec_bridge_win.h"   // fr_codec（MGPU_FR_CODEC）
@@ -441,6 +442,7 @@ void MGPU_FG_CALL on_record(const MgpuFgFrame* f, void* /*user*/) {
         g_transport == kTransportCodec &&
         g_ui_patch && g_bisect != 1 && (f->flags & MGPU_FG_FRAME_CMD_OPEN) != 0 &&
         f->cmd_list != nullptr && g_c != nullptr &&
+        g_c->streams[xm::kStreamUi].slots != 0u &&
         g_pending.pw != 0u && g_pending.ph != 0u &&
         g_pending.bb != nullptr && g_pending.dh != nullptr) {
         uint32_t slot = 0;
@@ -483,6 +485,9 @@ void MGPU_FG_CALL on_record(const MgpuFgFrame* f, void* /*user*/) {
     g_meta.output_w = f->output_w ? f->output_w : pw;
     g_meta.output_h = f->output_h ? f->output_h : ph;
     g_meta.frame_key = f->seq; g_meta.qpc_ms = f->frame_qpc_ms;
+    // ★ 2026-12-19：逐流帧号（与 pres_key 同为发布序号域）；必须在 memset 之后写
+    g_meta.rec_key_mv = g_seq;
+    g_meta.rec_key_dp = g_seq;
     // ★★★ 2026-12-12：时间戳配对的命脉。mode 1（自己队列拷贝）下 marker 无法盖进
     //   游戏后缓冲（没有 CMD_OPEN 的 list），所以**只能靠时间戳配对**；
     //   而 `f->frame_qpc_ms` 在真机上恒为 0（游戏没提供）⇒ 消费者 `frames[].qpc_ms`
@@ -493,6 +498,16 @@ void MGPU_FG_CALL on_record(const MgpuFgFrame* f, void* /*user*/) {
     g_meta.jitter_x = f->jitter_x; g_meta.jitter_y = f->jitter_y;
     g_meta.mv_scale_x = f->mv_scale_x ? f->mv_scale_x : 1.0f;
     g_meta.mv_scale_y = f->mv_scale_y ? f->mv_scale_y : 1.0f;
+    {
+        static int told_mvs = 0;
+        if (told_mvs < 2) { ++told_mvs;
+            char mb[160];
+            std::snprintf(mb, sizeof(mb), "record: mv_scale f->=(%.3f,%.3f) g_meta=(%.3f,%.3f)",
+                          static_cast<double>(f->mv_scale_x), static_cast<double>(f->mv_scale_y),
+                          static_cast<double>(g_meta.mv_scale_x), static_cast<double>(g_meta.mv_scale_y));
+            dbg(mb);
+        }
+    }
     g_meta.near_plane = f->camera_near; g_meta.far_plane = f->camera_far;
     g_meta.vfov_rad = f->camera_fov_y;
     g_meta.mv_invalid_value = f->mv_invalid_value;
@@ -573,7 +588,13 @@ void MGPU_FG_CALL on_record(const MgpuFgFrame* f, void* /*user*/) {
         //   后缓冲此刻的真实状态常常不是 COMMON（PRESENT/RENDER_TARGET 等），release 下
         //   没有 validation，驱动要么丢弃要么让状态错配 ⇒ AMD 上表现为队列挂起（TDR）。
         //   同文件里两处拷贝（2224 / 2595）都写了 `&& g_psess_engage`，只有这里漏了。
-        if (g_psess_engage &&
+        const bool cons_alive_mk = (g_sync != nullptr && g_sync->hb_consumer_ms != 0ull &&
+            static_cast<uint64_t>(GetTickCount64()) < g_sync->hb_consumer_ms + 1000ull);
+        // ★ 2026-12-16（颜色流协议 stream）：颜色与 MV/DP 同槽同 fence，颜色身份
+        //   用 frame metadata（g_meta.frame_id 已在上面从 f->seq 写好），**不需要 marker**。
+        //   跳过 marker_stamp 可省掉渲染卡每帧一次 marker 写入 + 全资源 barrier。
+        if (g_psess_engage && cons_alive_mk && mgpu::fg::xm::tx::plan_ready() &&
+            mgpu::fg::xm::tx::colour_tx_allow_marker() &&
             bb != nullptr && f->cmd_list != nullptr && (f->flags & MGPU_FG_FRAME_CMD_OPEN)) {
             const uint32_t st = f->stream[MGPU_FG_STREAM_BACKBUFFER].state;
             const uint32_t state = (st == 0xFFFFFFFFu) ? 0u : st;
@@ -583,6 +604,12 @@ void MGPU_FG_CALL on_record(const MgpuFgFrame* f, void* /*user*/) {
             if (stamped) { ++g_dbg_stamp_ok; ++g_m.marker_ok; } else { ++g_dbg_skip_fmt; ++g_m.marker_skip; }
         }
     }
+
+    // ---- ★ 2026-12-19：stream 颜色流**不再**在 record 时从 DLSS-G BACKBUFFER 拷贝 ----
+    //   真机实测 BACKBUFFER 流是色彩后处理前的场景线性缓冲（偏蓝、缺 tonemap/后处理）；
+    //   颜色改到 **Present 时刻** 从 swapchain 后缓冲取（stream_colour_present_hook），
+    //   与 1X/菜单同一来源（最终画面），且每帧只拷一次（原来 record 每帧触发两次）。
+    //   WGC 模式本块本来就是 no-op（marker 仍由下面 marker 块处理）。
 
     // P8 mode 2（CMD_OPEN）：在**游戏打开的 list** 上记录拷贝。
     // 好处：barrier/拷贝跟随游戏自己的提交顺序，不会跨队列改写游戏资源（黑块的根因）。

@@ -32,7 +32,22 @@ inline MarkerFormat marker_format_from_dxgi(uint32_t dxgi_format) {
     case 87u:  return MarkerFormat::Bgra8Unorm;    // B8G8R8A8_UNORM
     case 28u:  return MarkerFormat::Rgba8Unorm;    // R8G8B8A8_UNORM
     case 24u:  return MarkerFormat::R10G10B10A2;   // R10G10B10A2_UNORM
+    // ★★ 2026-12-12：**TYPELESS 家族**（23=R10G10B10A2_TYPELESS / 11=BGRA8_TYPELESS /
+    //   27=RGBA8_TYPELESS）。注意 10 是 R16G16B16A16_SNORM，不是 R10 的 typeless。
+    case 23u:  return MarkerFormat::R10G10B10A2;   // R10G10B10A2_TYPELESS
+    case 11u:  return MarkerFormat::Bgra8Unorm;    // B8G8R8A8_TYPELESS
+    case 27u:  return MarkerFormat::Rgba8Unorm;    // R8G8B8A8_TYPELESS
     default:   return MarkerFormat::Unsupported;
+    }
+}
+
+// typeless -> 具体格式（UAV/scratch 只能用具体格式）。
+inline uint32_t marker_concrete_dxgi(uint32_t dxgi_format) {
+    switch (dxgi_format) {
+    case 23u: return 24u;   // R10G10B10A2_TYPELESS -> UNORM
+    case 11u: return 87u;   // B8G8R8A8_TYPELESS    -> UNORM
+    case 27u: return 28u;   // R8G8B8A8_TYPELESS    -> UNORM
+    default:  return dxgi_format;
     }
 }
 

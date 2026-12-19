@@ -38,7 +38,8 @@
 #include "mgpu/fg/fr_codec_bridge_win.h"   // fr_codec（MGPU_FR_CODEC）
 #include "mgpu/fg/mv_upscale_win.h"   // §27.17 降尺寸传输用的联合重采样（任意 in/out 尺寸）
 #include "mgpu/fg/shader_cso.h"   // 构建期 CSO（颜色/UI/marker）
-#include "xm_tx_internal.h"       // 传输协议（消费者协商 -> lane/pct/slots）
+#include "xm_tx_internal.h"
+#include "xm_dataset_dump.h"       // 传输协议（消费者协商 -> lane/pct/slots）
 #include "xm_tx_diag.h"           // 基础设施：日志 + 源纹理诊断
 #include "xm_tx_stage.h"          // staging 池（fr/raw 暂存 + 待提交拷贝）
 #include "xm_producer_state.h"      // 共享状态模块（设备/槽/队列/会话/指标）
@@ -118,6 +119,12 @@ bool submit_streams(void* queue_raw, SubmitCtx& ctx) {
         }
         Microsoft::WRL::ComPtr<ID3D12Device> qdev;
         game_q->GetDevice(IID_PPV_ARGS(&qdev));
+        // ★ 2026-12-19：真机数据集 dump —— MV/Depth 在 FG 输入时刻（g_pending）取，同帧号
+        if (mgpu::fg::xm::tx::dataset_dump_enabled() && g_pending.valid) {
+            mgpu::fg::xm::tx::dataset_dump_mvdp(g_dev, game_q, g_pending.mv, g_pending.w, g_pending.h,
+                static_cast<uint32_t>(g_pending.mvf), static_cast<uint32_t>(g_mvs),
+                g_pending.dp, static_cast<uint32_t>(g_pending.df), static_cast<uint32_t>(g_dps), g_seq);
+        }
         if (qdev.Get() != g_dev) {
             static bool warned = false;
             if (!warned) { warned = true; dbg("present: queue device != g_dev -> publish skipped"); }
@@ -556,6 +563,11 @@ bool submit_streams(void* queue_raw, SubmitCtx& ctx) {
                 ++g_m.fail_enc;
             }
         }
+        // ★ 2026-12-16：颜色流（协议 kSpStream）**不在这里**读 backbuffer ——
+        //   在 present 的拷贝队列里读游戏后缓冲会因状态已变（PRESENT）造成非法 barrier
+        //   → 复现台实测 device removed 0x887A002B。颜色拷贝改在 on_record 的
+        //   **游戏 open list** 上录制（xm_record_win.cpp: record_colour_on_title_list），
+        //   与 UI patch 同一安全通路。
         // 55 §4：t2 = DP 段结束
         s_gtp.stamp(list);
         // ---- UI patch（13 §13.8）：P=backbuffer、H=hudless，几何 = 输出尺寸 ----
@@ -632,17 +644,30 @@ bool submit_streams(void* queue_raw, SubmitCtx& ctx) {
             return false;
         }
         list->Close();
-        ID3D12CommandList* ls[1] = { list };
+        // ★ 2026-12-19 FramePacket（整体打包）：若 present 钩子已挂起本帧颜色列表（stream+fr），
+        //   与 MV/DP 列表在**同一队列、同一次 ExecuteCommandLists** 提交 → 单提交/单 fence，
+        //   颜色与 MV/DP 必然同时到达（不再依赖两条队列 + 传递 wait）。
+        ID3D12GraphicsCommandList* col_cl = mgpu::fg::xm::tx::packet_mode_enabled()
+            ? mgpu::fg::xm::tx::packet_take_colour_list() : nullptr;
+        const bool pkt_done = (col_cl != nullptr);
+        ID3D12CommandList* ls[2] = { list, list };
+        UINT nls = 1u;
+        ID3D12CommandQueue* exec_q = g_copyq.Get();
+        if (pkt_done) {
+            ls[0] = col_cl; ls[1] = list; nls = 2u;
+            exec_q = game_q;   // 同队列顺序：颜色列表在前、MV/DP 列表在后，一次提交
+        }
         g_t_sub0_us = qpc_us_now();
-        g_copyq->ExecuteCommandLists(1, ls);
+        exec_q->ExecuteCommandLists(nls, ls);
+        if (pkt_done) { mgpu::fg::xm::tx::packet_release_colour(exec_q); }
         ++g_copy_done_val;
-        (void)g_copyq->Signal(g_copy_done.Get(), g_copy_done_val);
+        (void)exec_q->Signal(g_copy_done.Get(), g_copy_done_val);
         g_m.submit_us_sum += (qpc_us_now() - g_t_sub0_us);
         g_copy_slot_val[cs] = g_copy_done_val;   // ★ P1：本环槽的记账（下次复用它时只等这个值）
         ++g_fv[slot];
         published_val = g_fv[slot];
         // 槽 fence 的 Signal 推迟到元数据写完之后（见 ⑤ / ⑥）
-        sig_q = g_copyq.Get();
+        sig_q = pkt_done ? static_cast<ID3D12CommandQueue*>(queue_raw) : g_copyq.Get();
         sig_f = g_slot[slot].fence.Get();
         // ★★ 2026-12-14（packed wire）：DMA 长度取决于 GPU 算出的 total（word0）。
         //   本帧的 list 已在 g_copyq 执行；等 g_copy_done 后从 16B readback 读 total，
@@ -700,7 +725,7 @@ bool submit_streams(void* queue_raw, SubmitCtx& ctx) {
         //   ★ P1：DMA 也按环槽（与 DIRECT 同一个 cs），只等本槽上次提交。
         // ★ dma_abort 提到块外：本次 DMA 若被放弃，后面必须**禁止发布**该槽。
         bool dma_abort = packed_abort;
-        if (!packed_abort && stage::pending_count() > 0u && g_dma_enabled && stage::dma_copy() &&
+        if (!packed_abort && !pkt_done && stage::pending_count() > 0u && g_dma_enabled && stage::dma_copy() &&
             g_dma_q && g_dma_alloc[cs] && g_dma_list[cs] && g_dma_done) {
             if (g_dma_ev == nullptr) { g_dma_ev = CreateEventW(nullptr, FALSE, FALSE, nullptr); }
             if (g_dma_ev != nullptr && g_dma_slot_val[cs] != 0ull &&
@@ -776,6 +801,7 @@ bool submit_streams(void* queue_raw, SubmitCtx& ctx) {
         }
     } else {
         ++g_m.skip_meta_only;
+        stage::clear_pending();   // ★ 2026-12-19：meta-only 分支不清 pending 会让拷贝名单泄漏
         static bool told = false;
         if (!told) { told = true; dbg("present: copy mode 0 (metadata only, NO GPU work)"); }
     }

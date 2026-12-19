@@ -1,10 +1,20 @@
 // ============================================================================
 //  mgpu_xessmfg / fg / mv_upscale_win.h
 //
-//  MV/Depth 上采样到输出分辨率（P8）。XeFG 要求 MV/Depth/backbuffer 的
-//  resourceSize 相同；游戏渲染 2560x1440、输出 4K 时必须先把这一对重采样。
-//  算法 = 老消费者 shaders/upsample_joint.hlsl（MV 用深度引导的双线性，
-//  depth 取权重最大的真实采样，保住轮廓）。
+//  MV/Depth 上采样到输出分辨率（P8）。
+//
+//  ★★ 2026-12-12 更正（Intel XeSS-FG 开发者指南
+//  `xess_fg_developer_guide_english.md:795-801` 原文）：
+//    "Valid regions must satisfy:
+//       - motion vectors and depth have the same `resourceSize`
+//       - HUD-less, UI, and back buffer have the same `resourceSize`"
+//  也就是说：
+//    · **MV 与 Depth 必须彼此同尺寸**（所以不能"MV 33% + DP 66%"分开设档）；
+//    · 它们**不必**等于后缓冲 —— 指南明确 "Motion vectors can be low-res
+//      (default and recommended)"，并且 "XeSS-FG internally upsamples motion
+//      vectors to the target grid and uses the depth texture to dilate them".
+//  ⇒ 把 MV/DP 放大到输出尺寸是**多余**的（还抵消了降档收益），本类默认不参与，
+//    只在 `MGPU_MV_UPSCALE=1`（A/B / 特殊引擎）时启用。
 // ============================================================================
 #pragma once
 #ifdef _WIN32
@@ -12,9 +22,23 @@
 #include <d3d12.h>
 #include <wrl/client.h>
 #include <cstdio>
+#include <cstdlib>
 #include "mgpu/fg/shader_cso.h"
 
 namespace mgpu::fg {
+
+// MV 下采样方式（shader 的 `Mode`）：
+//   0 = 现行：MV 做深度引导的加权平均（默认，行为与 2026-12-12 之前逐位相同）；
+//   1 = 前景取：在完整 source footprint 内取「深度最接近参考深度」的那一个 texel，
+//       MV/Depth 都不平均 —— 见 shaders/mv_depth_upscale.hlsl 顶部的解释。
+// 打开方式：`MGPU_MV_PICK=1`（producer / consumer 同一次运行内生效，需重启进程）。
+inline uint32_t mv_pick_mode() {
+    static const uint32_t v = [] {
+        const char* e = std::getenv("MGPU_MV_PICK");
+        return (e != nullptr && e[0] == '1') ? 1u : 0u;
+    }();
+    return v;
+}
 
 class MvDepthUpscale {
 public:
@@ -36,7 +60,7 @@ public:
         uav[1].OffsetInDescriptorsFromTableStart = D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND;
         D3D12_ROOT_PARAMETER p[3]{};
         p[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
-        p[0].Constants.Num32BitValues = 7; p[0].Constants.ShaderRegister = 0;
+        p[0].Constants.Num32BitValues = 8; p[0].Constants.ShaderRegister = 0;   // +Mode
         p[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
         p[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
         p[1].DescriptorTable.NumDescriptorRanges = 2; p[1].DescriptorTable.pDescriptorRanges = srv;
@@ -165,8 +189,8 @@ inline void MvDepthUpscale::record(ID3D12GraphicsCommandList* cl, ID3D12Resource
     cl->SetDescriptorHeaps(1, heaps);
     cl->SetComputeRootSignature(rs_.Get());
     cl->SetPipelineState(pso_.Get());
-    const uint32_t c[7] = { dw_, dh_, mw, mh, depw, deph, 200u };
-    cl->SetComputeRoot32BitConstants(0, 7, c, 0);
+    const uint32_t c[8] = { dw_, dh_, mw, mh, depw, deph, 200u, mv_pick_mode() };
+    cl->SetComputeRoot32BitConstants(0, 8, c, 0);
     D3D12_GPU_DESCRIPTOR_HANDLE gpu = heap_->GetGPUDescriptorHandleForHeapStart();
     cl->SetComputeRootDescriptorTable(1, gpu);
     gpu.ptr += inc * 2u;

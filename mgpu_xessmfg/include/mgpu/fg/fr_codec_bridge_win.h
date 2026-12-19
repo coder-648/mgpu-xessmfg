@@ -228,6 +228,49 @@ inline bool fr_packed_ready(ID3D12Device* dev) {
     return fr_codec().packed_ready;
 }
 
+// ★ 2026-12-19（stream 颜色压缩）：R10 full-frame（不稀疏）直写共享槽 / 解码 / coded 统计
+inline bool fr_colour_ready(ID3D12Device* dev) {
+    return fr_ready(dev) && fr_codec().colour_ready;
+}
+inline bool fr_encode_colour_direct(ID3D12GraphicsCommandList* cl, ID3D12Device* dev,
+                                    ID3D12Resource* src, uint32_t state,
+                                    ID3D12Resource* slotBuf, uint32_t w, uint32_t h) {
+    if (!(fr_enabled(0) || fr_enabled(1))) { return false; }
+    if (!fr_ready(dev)) { return false; }
+    std::lock_guard<std::mutex> gk(fr_lock());
+    const bool ok = fr_codec().encode_colour_direct(cl, src, state, slotBuf, w, h);
+    static int told = 0;
+    if (ok && told < 3) { ++told; fr_log_line("[fr] encodeColourDirect %ux%u", w, h); }
+    return ok;
+}
+inline bool fr_decode_colour(ID3D12GraphicsCommandList* cl, ID3D12Device* dev,
+                             ID3D12Resource* slot, ID3D12Resource* dst, uint32_t w, uint32_t h) {
+    if (!(fr_enabled(0) || fr_enabled(1))) { return false; }
+    if (!fr_ready(dev)) { return false; }
+    std::lock_guard<std::mutex> gk(fr_lock());
+    const bool ok = fr_codec().decode(cl, slot, dst, w, h, false, false, true);
+    static int told = 0;
+    if (ok && told < 3) { ++told; fr_log_line("[fr] decodeColour %ux%u", w, h); }
+    return ok;
+}
+inline void fr_tilelen_tick_colour(ID3D12GraphicsCommandList* cl, ID3D12Device* dev) {
+    if (!fr_ready(dev)) { return; }
+    FrCodecGpu& c = fr_codec();
+    static uint64_t last = 0ull;
+    uint64_t b = 0ull;
+    {
+        std::lock_guard<std::mutex> gk(fr_lock());
+        c.tilelen_tick(cl, 2);
+        b = c.coded_ui_bytes();
+        if (b == last || b == 0ull) { return; }
+        last = b;
+    }
+    const double coded = static_cast<double>(b) / 1048576.0;
+    const double raw = static_cast<double>(c.tl_tiles[2]) * 1024.0 / 1048576.0;
+    fr_log_line("[fr] coded colour %.2f MB/frame (raw %.2f, %.2fx)", coded, raw,
+                coded > 0.001 ? raw / coded : 0.0);
+}
+
 inline bool fr_encode_packed(ID3D12GraphicsCommandList* cl, ID3D12Device* dev, ID3D12Resource* src,
                              uint32_t state, ID3D12Resource* stage, uint32_t w, uint32_t h,
                              bool depth, ID3D12Resource* zero16, ID3D12Resource* hdrRb) {

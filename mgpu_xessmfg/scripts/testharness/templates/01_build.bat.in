@@ -38,11 +38,12 @@ if defined CMAKE_ONE_CFG (
 if errorlevel 1 (
   echo [FAIL] build
   echo.
-  echo   if the only error is in src\src\runtime\vrr_host_win.cpp  [P0 VRR host],
-  echo   you can rebuild everything else without it:
+  echo   if the errors are only in the v4 consumer modules
+  echo   [src\src\runtime\host_*_win.cpp / consumer_v4_win.cpp / vrr_host_win.cpp],
+  echo   you can rebuild everything else without them:
   echo     cmake -S "%SRC%" -B "%BUILD%" -DMGPU_BUILD_VRR_HOST=OFF
   echo     cmake --build "%BUILD%" --config Release --parallel
-  echo   then 81_vrr_host.bat / 82_vrr_host_ab.bat are unavailable, v3 is fine.
+  echo   then 96e^/96f^/97 [v4 consumer] are unavailable, consumer v3 is fine.
   echo.
   type "%LOG%" & pause & exit /b 1
 )
@@ -62,7 +63,8 @@ if not exist "%BIN%" mkdir "%BIN%"
 rem NOTE: copy ONLY from Release config dirs. A recursive "for /r %BUILD%" also
 rem finds a stale build\RelWithDebInfo\<same name>.exe, which wins the loop and
 rem silently deploys an OLD binary.
-for %%f in (fakerFG.dll xess_mfg_producer.dll mgpu_consumer.exe mgpu_consumer_v3.exe mgpu_vrr_probe.exe mgpu_vrr_host.exe mgpu_mfg_pacing_check.exe) do (
+rem  v4: mgpu_consumer_v4.exe = v4 入口；mgpu_vrr_host.exe = legacy(A/B) 入口，两个都收。
+for %%f in (fakerFG.dll xess_mfg_producer.dll mgpu_consumer.exe mgpu_consumer_v3.exe mgpu_vrr_probe.exe mgpu_consumer_v4.exe mgpu_vrr_host.exe mgpu_mfg_pacing_check.exe) do (
   if exist "%BUILD%\Release\%%f" copy /y "%BUILD%\Release\%%f" "%BIN%\" >nul
 )
 for %%f in (mgpu_cli.exe mgpu_probe.exe) do (

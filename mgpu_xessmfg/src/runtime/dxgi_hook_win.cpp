@@ -30,6 +30,7 @@
 #include "mgpu/shim/proxy_swapchain.h"   // IPresentHook
 #include "mgpu/fg/xess_fg_backend.h"     // A 方案：XeFG 建链并交给标题
 #include "mgpu/runtime/fg_api.h"
+#include "mgpu/runtime/producer_loader.h"   // ★ v7: present_marker（Present 前盖 marker）
 
 extern "C" void* MGPU_ProducerHook();
 // producer_loader（同 DLL）：把 CreateSwapChainFor* 的 pDevice（= 标题的
@@ -182,25 +183,66 @@ bool should_drop_present() {
     return false;
 }
 
+// ★ 2026-12-11 诊断：Present 到底卡在哪一段。
+//   consumer 一停，游戏会冻结几秒。两种可能必须分开：
+//     (a) 卡在**库/链的 Present 里面**  ⇒ `present took Nms`
+//     (b) 卡在**Present 之前**（渲染/FG Evaluate）⇒ 下一次 Present 的 `gap` 很大
+//   两者处置完全不同，所以只在慢的时候打一行（1s 限频）。
+uint64_t g_present_enter_ms = 0;   // 上一次进入 Present 的时刻
+uint64_t g_slow_log_ms      = 0;
+uint64_t g_slow_present_n   = 0;
+uint64_t g_max_present_ms   = 0;
+
 HRESULT STDMETHODCALLTYPE detour_present(IDXGISwapChain* self, UINT sync, UINT flags) {
     if (self == nullptr) { return E_POINTER; }
     if (should_drop_present()) { return S_OK; }
+    // ★ 2026-12-19（顺序）：先 present_marker —— stream 协议下它是**颜色 present 钩子**：
+    //   · FG-on：要在 api_present 之前看到 g_pending.valid（决定本帧走 record 发布而非
+    //     colour-only），且其拷贝在游戏队列上先于 api_present 的 frame fence signal；
+    //   · 菜单/FG-off（无 record）：由它直接发 colour-only publication（不经过 api_present）。
+    //   WGC 模式：marker 盖章仍发生在真实 Present 之前（同队列，api_present 不碰后缓冲）。
+    mgpu::fg::producer_loader().present_marker(self);
     if (auto* hook = reinterpret_cast<mgpu::fg::IPresentHook*>(MGPU_ProducerHook())) {
         hook->on_before_present(sync, flags);
     }
     UINT s2 = sync;
     UINT f2 = flags;
     if (uncapped_present()) { s2 = 0u; f2 |= DXGI_PRESENT_ALLOW_TEARING; maybe_log_uncapped(); }
+    const uint64_t t0 = GetTickCount64();
+    const uint64_t gap = (g_present_enter_ms != 0u && t0 > g_present_enter_ms)
+                             ? (t0 - g_present_enter_ms) : 0ull;
+    g_present_enter_ms = t0;
+    HRESULT hr2 = E_FAIL;
     if (ScPatch* p = sc_patch_for(*reinterpret_cast<void***>(self))) {
-        if (p->present != nullptr) { return p->present(self, s2, f2); }
+        if (p->present != nullptr) { hr2 = p->present(self, s2, f2); }
     }
-    return E_FAIL;
+    // 慢 Present / 大间隔：一行，1s 限频
+    const uint64_t dt = GetTickCount64() - t0;
+    if (dt > g_max_present_ms) { g_max_present_ms = dt; }
+    if (dt >= 20ull || gap >= 100ull) {
+        ++g_slow_present_n;
+        if (t0 - g_slow_log_ms >= 1000ull) {
+            g_slow_log_ms = t0;
+            char b[224];
+            std::snprintf(b, sizeof(b),
+                          "dxgi: present took %llums (gap %llums) hr=0x%08lX slow_n=%llu max=%llums",
+                          static_cast<unsigned long long>(dt),
+                          static_cast<unsigned long long>(gap),
+                          static_cast<unsigned long>(hr2),
+                          static_cast<unsigned long long>(g_slow_present_n),
+                          static_cast<unsigned long long>(g_max_present_ms));
+            mgpu::fg::fg_log(b);
+        }
+    }
+    return hr2;
 }
 
 HRESULT STDMETHODCALLTYPE detour_present1(IDXGISwapChain* self, UINT sync, UINT flags,
                                           const DXGI_PRESENT_PARAMETERS* params) {
     if (self == nullptr) { return E_POINTER; }
     if (should_drop_present()) { return S_OK; }
+    // ★ 2026-12-19：Present1 同样先 present_marker（stream 颜色 present 钩子），再 api_present。
+    mgpu::fg::producer_loader().present_marker(self);
     if (auto* hook = reinterpret_cast<mgpu::fg::IPresentHook*>(MGPU_ProducerHook())) {
         hook->on_before_present(sync, flags);
     }

@@ -21,7 +21,7 @@
 
 #include <stdint.h>
 
-#define MGPU_PRODUCER_VERSION      6u
+#define MGPU_PRODUCER_VERSION      7u
 #define MGPU_PRODUCER_DLL_NAME     L"xess_mfg_producer.dll"
 #define MGPU_PRODUCER_API_EXPORT   "MgpuProducerGetApi"
 
@@ -86,6 +86,14 @@ typedef struct MgpuProducerApi
     // 这个量对 credit 免疫（节流只让 GPU 在帧间空转），是能力区间的 hi 的来源。
     // 老 producer 没有它（fakerFG 检查 version >= 6），能力区间不发布。
     void (*frame_begin)(void* queue);
+
+    // v7: Present 时 marker 盖章（盖在**最终 presented 后缓冲**上，紧挨真实 Present 之前）。
+    //   为什么需要它：Evaluate / SL tag 时刻录到游戏 open list 上的 marker 会被之后的
+    //   HUD/后处理/拷贝覆盖（真机 CP2077 HDR：`[wgc] marker decode ok=0`、bench 正常）。
+    //   `queue` = 游戏 present 队列；`swapchain` = IDXGISwapChain*（取当前后缓冲）。
+    //   生产者内部在游戏队列上提交一个只画 4×6×6 角块的小 list（PRESENT→RT→PRESENT），
+    //   使用与 record 同一 `g_meta.frame_id/qpc_ms` 的 marker code。失败/未开 marker 时无操作。
+    void (*present_marker)(void* queue, void* swapchain);
 } MgpuProducerApi;
 
 typedef MgpuProducerApi* (MGPU_PRODUCER_CALL* MgpuProducerGetApiFn)(uint32_t min_version,

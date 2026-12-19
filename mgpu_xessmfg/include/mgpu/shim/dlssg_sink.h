@@ -11,12 +11,16 @@ namespace mgpu::fg {
 
 struct DlssgEvalInput {
     void*    command_list = nullptr;   // ID3D12GraphicsCommandList*
-    void*    color        = nullptr;   // ID3D12Resource*（游戏颜色/HUDless）
+    void*    color        = nullptr;   // ID3D12Resource*（含 UI 的最终帧 = ScalingOutputColor）
+    void*    hudless      = nullptr;   // ID3D12Resource*（HUDless，配 color 算 ui-patch）
     void*    depth        = nullptr;
     void*    motion       = nullptr;   // motion vectors
     void*    output       = nullptr;
     float    jitter_x     = 0.0f;
     float    jitter_y     = 0.0f;
+    // sl::Constants::mvecScale * MV 尺寸（lock_frame: CaptureConstants 的同一乘法）
+    float    mv_scale_x   = 1.0f;
+    float    mv_scale_y   = 1.0f;
     uint32_t width        = 0;
     uint32_t height       = 0;
 };

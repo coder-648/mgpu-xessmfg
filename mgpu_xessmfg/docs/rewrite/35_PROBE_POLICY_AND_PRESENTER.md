@@ -233,6 +233,67 @@ struct PrepSlot {                 // 深度 1
 | `ip` 窗口内 max（p90） | 25.4ms | 同 | ≤15ms |
 | 体感 | 偶发顿挫 | 掉帧消失 | 顿挫减少（不消失，见 §2.4） |
 
+#### 4.2.1 R0–R2 落地验收（2026-12-10，真机 96e 基线，两轮各 60s）
+
+环境：Cyberpunk 2077 / RX 6750 GRE / 3840×2160 / `96e` 原样（未加任何新 env），
+`mgpu_vrr_host.exe` = R0+R1+R2 构建（MSVC VS2022 Release，`ctest 54/54`）。
+
+| 指标 | run1 | run2 | 文档基线 | 判定 |
+|---|---|---|---|---|
+| `out_decl` p50 / p5 / p95 | 116.0 / 114.7 / 117.5 | 116.0 / 112.3 / 119.0 | 116.0 | ✅ 一致 |
+| `out_decl` < 105 的窗口 | **0** | 1（min 103.7） | 0（k=3 时 4 个） | ✅ |
+| `in` p50 | 29.0 | 29.0 | 29.0（cap=116/4） | ✅ |
+| `rpp` p50 | **1.000** | 0.990 | 0.99 | ✅ |
+| `present` p50 | 33.9ms | 33.2ms | 33.4ms（= k·T 网格睡眠） | ✅ |
+| `vhist` max p50 | **11.1ms** | 10.8ms | ≈11.5ms | ✅ |
+| `ip` 窗内 max p50 / p90 | 9.3 / 27.8ms | 10.2 / 22.7ms | 10.0 / 25.4ms | ✅ |
+| `ready_to`（58s 累计） | 39 | 14 | 27/30s（≈52/58s） | ✅ 更好或相当 |
+| k 切换次数 | 0（k4×58） | 0（k4×58） | 0（KMIN=KMAX=4） | ✅ |
+| `harv` p50 | 97% | 97% | — | ✅ |
+
+**结论**：R0–R2 是行为不变的（两轮互相接近，且逐项落在 96e 历史上记录的工作点）。
+两次单点长尾（`present` max 183/236ms、`vhist` max 16.5/40.7ms）属于 §2.1/§2.4 已归因的
+**XeFG 输出侧偶发停顿**，与本次重构无关（结构项也消不掉它）。
+
+> 顺带一个对 R3 预期有用的观测：`ready_to` 在**同配置两轮之间就有 39 vs 14 的差距**
+> ⇒ 这个信号的噪声很大，"27→≤5/30s" 的目标在噪声下难以判定，R3 的验收要按
+> **多轮中位**看，而不是单轮。
+
+#### 4.2.2 R3（`MGPU_PF_THREAD=1`）真机验收（2026-12-10，同场景，各 60s）
+
+**功能验收（全部通过）**
+
+| 项 | 结果 |
+|---|---|
+| 起线程 | `[host] PF thread ON: worker=capture+prepare, presenter=main (depth-1)` |
+| 零丢帧 | 三轮 `joined: filled == taken`（1703/1713/1719），`held=0` |
+| 干净退出 | 段结束 `quit → pf_q.close() → join`，无挂死、无 `exit!=0` |
+| 单 pacer | 网格仍在 present 侧（`fsr: ... T=fixed`、`flip meter SW: pace=cpu` 不变） |
+| 画面 | 无花屏/黑屏/`-4`，`k4` 全窗、`out_decl` p50=116.0 |
+
+**性能验收（没有收益 —— 与 §2.4 的预判一致）**
+
+| 指标 | R2 单线程（r3off） | R3 三轮（r3on / on2 / on3） | R3 中位 |
+|---|---|---|---|
+| `out_decl` p50 | 116.0 | 116.0 / 116.0 / 116.0 | 116.0 |
+| `rpp` p50 | 1.000 | 0.980 / 1.000 / 0.990 | 0.990 |
+| `present` p50 | 32.90ms | 33.81 / 34.24 / 34.10 | 34.1ms（+1.2） |
+| `vhist` max p50 | 10.83ms | 11.25 / 10.62 / 10.80 | 10.80ms |
+| `ip` 窗内 max p50 | 9.96ms | 13.48 / 9.47 / 9.80 | **9.80ms（与 R2 同）** |
+| `ready_to` | 25 | 43 / 23 / 29 | **29（与 R2 同，噪声 ±15）** |
+| `out_decl` < 105 窗口 | 1 | 3 / 1 / 0 | ≈1 |
+
+**结论**：R3 在**工程上成立**（深度 1 + 显式所有权 + 单 pacer 做到了零丢帧/干净退出，
+v2 的 5 类结构性 bug 一个没复现），但在 96e 这个工作点上**没有可测收益**：
+
+1. `ip` / `ready_to` / `vhist` 的中位数与单线程相同 —— 因为 §2.1 已归因：长间隔来自
+   `fg.present()` 偶发阻塞（输出侧），**采集侧解耦改变不了它**（§2.4 的原话）。
+2. 首轮 `ip winmax 13.48` 是单轮噪声，后两轮回到 9.5~9.8。
+3. `present` p50 略升 +1.2ms：两个线程同时向两条命令队列提交，驱动侧锁竞争多了一点。
+
+⇒ **`MGPU_PF_THREAD` 默认保持 0**（96e 的注释行也这么写）。R3 的价值是把
+"结构项这条路"**证伪并留档**：不做的理由从此有数据，而不是猜。
+
 ### 4.3 明确不在本项范围
 
 - 消除 XeFG 偶发 30–160ms 停顿（需降负载，非结构）；
@@ -279,12 +340,58 @@ v4 要动的正好是这 1700 行里的两段（capture+prep / present），**�
 
 | 阶段 | 内容 | 验收 |
 |---|---|---|
-| **R0 切片** | 在**同一 TU、同一线程**里把主循环拆成 5 个函数：`stage_capture()` / `stage_prepare()` / `stage_present()` / `stage_pacing()` / `stage_window()`；`main()` 只剩 init + 依次调用 | 日志字段与数值分布不变（diff 形状 + 分布） |
-| **R1 定形** | 引入 `struct PrepSlot`（§3.3），先做"填充→立即消费"（同步），把 present 侧对 `colour.sink` / `up2[idx]` / `mv_seq` / `fg_pid` 的引用**全部改为读 slot 字段**，不再读共享成员 | 同上；`PrepSlot` 字段被 present 侧**全部覆盖**（编译期可加 `[[maybe_unused]]` 审计） |
-| **R2 队列** | `PrepSlot` 换成深度 1 的 ring（mutex+cv），仍**单线程**生产/消费（`push` 后立刻 `pop`） | 同上；无死锁；quit 路径走通 |
-| **R3 线程** | `MGPU_PF_THREAD=1` 时把 `stage_capture/prepare` 放到 worker，`stage_present` 留主线程 | §4.2 真机判据 |
+| **R0 切片** ✅ | 在**同一 TU、同一线程**里把主循环拆成 5 个函数：`stage_pacing()` / `stage_capture()` / `stage_prepare()` / `stage_present()` / `stage_window()`；`main()` 只剩 init + 依次调用 | 日志字段与数值分布不变（diff 形状 + 分布） |
+| **R1 定形** ✅ | 引入 `struct PrepSlot`（§3.3），填充→立即消费（同步），present 侧对 `colour.sink` / `up2[idx]` / `mv_seq` / `prep_val` / `ui_valid` 的引用**全部改为读 slot 字段** | 同上；`PrepSlot` 8 个字段里 7 个被 present 侧读取（`mv_ok` 留给 R2 的呈现侧判定） |
+| **R2 队列** ✅ | `PrepSlot` 换成 `Depth1Handoff<PrepSlot>`（mutex+cv，`include/mgpu/runtime/prep_slot.h`），仍**单线程**生产/消费（`fill` 后立刻 `take`）；`mv_ok` 的处置搬到呈现侧 | 同上；无死锁；quit 路径走通（`SlotRelease` RAII 保证任意 return 都 release） |
+| **R3 线程** ✅ | `MGPU_PF_THREAD=1` 时把 `stage_capture/prepare` 放到 worker，`stage_pacing/present/window` 留主线程 | §4.2 真机判据：**功能全通过**（零丢帧/干净退出/单 pacer），**性能无收益** ⇒ 默认关。见 §4.2.2 |
 
 > R3 里 **`stage_present` 一行逻辑都不用改** —— 这正是 R0–R2 的价值。
+
+#### 6.3.1 落地时相对 §3.5 的三处必要修正（R0–R2 期间完成）
+
+1. **`mv_ok` 的处置从 prep 块尾搬到呈现侧**（`stage_present` 开头、alloc Reset 之前）。
+   原因：深度 1 要求"交了槽就必须被消费掉"，否则缺 MV 的那一帧会把下一批永久挡住
+   （单线程下直接自锁）。位置与原文一致（仍在 alloc Reset 之前），行为逐字节不变。
+   —— 这同时是 R3 需要的位置（ack 属于呈现侧，§3.2）。
+2. **HUDless tag 判据从 `ring.ui_valid(mv_slot)` 改成 `slot.hud_ok`**。
+   原因：`ui_valid` 只说明"生产者给了 UI 支撑域"，不说明"我们这一帧真的重建出了
+   `hud.out`"；`decode_codec_slot` 失败时旧代码仍会 tag **上一帧**的 `hud.out`，
+   正是 §6.4-7 禁止的"喂错数据"。`hud_ok` 严格强于旧判据，失效路径才会出现差异。
+3. **`t_prep0/t_prep1` 升为 `LoopState` 成员**（原来跨 prep/present 两段使用）。
+4. **后缓冲索引 `idx` 的读取从 prep 段搬到呈现段开头**（原来在 prep 的前言里声明、
+   却在呈现段用；两处之间没有 Present，取到的是同一个值）。所有权随之干净：
+   后缓冲/`h.list` 属于呈现侧（§3.2）。
+
+---
+
+### 6.3.2 R3 的跨线程共享面清单（**实测枚举**，R3 开工前必须逐条收口）
+
+> **2026-12-10 状态：8 项全部收口，R3 已落地并真机验证（§4.2.2）。**
+> 落地位置：①`PrepSlot.in_dt_ms`+present push（iv_in 单写者）②`PrepSlot.batch_us/trend_us`
+> ③`HostCtx::pf_pub`（原子字 = k | fg1x<<16，`publish_pf()/pf_k()/pf_fg1x()`）
+> ④`PrepSlot.starve1x` ⑤`HostCtx::pf_up`（准备侧自己推进 up2 奇偶）
+> ⑥双槽交换搬到 `stage_present` 开头 ⑦prefetch 搬到 `stage_prepare` 尾（本批 prep 提交之后）
+> ⑧`frame/cap_frames/n_acq/idle_ticks/n_drain_fail/n_ring_starve/n_mv_fail` → `std::atomic<uint64_t>`。
+
+
+R0–R2 之后，`stage_capture/prepare`（→ worker）与 `stage_pacing/present/window`
+（→ 主线程）之间仍有 **8 处**共享写。**任何一处不收口都不许开 `MGPU_PF_THREAD=1`**：
+
+| # | 共享物 | 谁写 → 谁读 | 处置 |
+|---|---|---|---|
+| 1 | `h.iv_in`（InputIntervalRing） | worker `push` ← 主 `median()/spread()`（6 处决策） | **随槽交接**：capture 把 `dt_ms` 放进 `PrepSlot`，由主线程 `push`（决策与呈现同拍，还顺带消掉一拍延迟） |
+| 2 | `h.meter_batch_us` / `meter_trend_us` | worker 写 ← 主（meter 网格，2 处） | 同上随槽交接（`batch_us` / `trend_us`） |
+| 3 | `h.fg_k` / `h.fg1x` | 主（pacing/window 换档）→ worker 读（6 处：tag_mv / kmin / interp） | 主线程**打包成一个原子字**发布（低 16 位 = k，bit16 = fg1x），worker 只读 |
+| 4 | `h.mv_starve1x` | worker 写 ← 主读（present 的 fake_mv 分支 1 处） | 随槽交接（`PrepSlot.starve1x`） |
+| 5 | `h.flip`（up2 奇偶） | 主写 → worker 读（`up_idx`） | worker 改用**自己的**奇偶计数器；槽已携带 `up_idx`，present 只读槽 ⇒ 两边天然一致 |
+| 6 | `h.alloc/h.list`（present 列表） | **§3.2：仅呈现侧** | 把 `stage_prepare` 开头的"双槽交换 + 等两批前"整块**移到 `stage_present` 开头**（在 mv_ok 判定之前，奇偶不变） |
+| 7 | `h.prep_alloc/prep_list/prep_fence/prep_val` | **§3.2：仅准备侧** | 把 present 里的 **prefetch 块**（`MGPU_HOST_PREFETCH`）整块移进 `stage_prepare` 开头；`nslot` 回到 `h.mv_slot`（worker 自己的） |
+| 8 | 遥测计数 `cap_frames / n_acq / n_drain_fail / n_ring_starve / idle_ticks` | worker 写 ← 主（每秒窗口算速率） | 用 `atomic<uint64_t>`（只做差分/打印，容许读到"上一拍"的值） |
+
+> 这张表就是 §6.4 清单之外、R3 真正的工作量：**8 处 × 每处都要有"谁拥有"的答案**。
+> 第 6/7 条是所有权搬家（可以**先单独落一版**，单线程下行为不变，且能提前验证
+> 奇偶/预热不受影响）；第 1–5/8 条是数据通道。建议顺序：6 → 7（先搬家、单独 A/B）
+> → 1/2/4（随槽交接）→ 3/5/8（原子/自有计数）→ 最后才起线程。
 
 ### 6.4 重构时必须逐条对照的"核心实现清单"（漏一条就出问题）
 

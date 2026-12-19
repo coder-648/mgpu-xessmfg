@@ -176,6 +176,11 @@ if (WIN32)
     # C++/WinRT(WGC) + D3D11 + WinRT 激活
     target_link_libraries(mgpu_win_transport PRIVATE d3d11 dxgi windowsapp runtimeobject)
 
+    # 2026-12-16: P0 bench tool — controllable synthetic window + WGC content oracle
+    add_executable(mgpu_wgc_stress tools/bench_wgc_stress_win.cpp)
+    target_link_libraries(mgpu_wgc_stress PRIVATE mgpu_win_transport d3d11 dxgi d3dcompiler winmm windowsapp runtimeobject user32 gdi32)
+    target_include_directories(mgpu_wgc_stress PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+
     add_library(mgpu_win_fg STATIC
         src/fg/xess_fg_backend_win.cpp
         src/fg/xefg_pacing_win.cpp
@@ -290,13 +295,18 @@ if (WIN32)
         add_library(mgpu_win_host STATIC
             src/runtime/host_util_win.cpp       # 时基/env/窗口过程/输入转发/速率/DWM
             src/runtime/host_common_win.cpp     # 会话心跳/提交/barrier/ack/tag/抓取/诊断
+            src/runtime/host_colour_stream_win.cpp  # ★ 2026-12-18：颜色来源实现二（stream packet）
+            src/runtime/host_dataset_dump_win.cpp  # ★ 2026-12-19：consumer 侧数据集 dump
+            src/runtime/host_colour_wgc_win.cpp     # ★ 2026-12-18：颜色来源实现一（WGC 抓窗，独立）
+            src/runtime/host_colour_source_win.cpp  # ★ 2026-12-18：颜色来源工厂（IColourSource）
             src/runtime/host_pacer_win.cpp      # V1：名义 vblank 锁相 pacer
             src/runtime/host_pacing_win.cpp     # stage_pacing（控制面：FSM/gear/band/pace）
             src/runtime/host_pipeline_win.cpp   # stage_capture + stage_prepare + worker_loop
             src/runtime/host_present_win.cpp    # stage_present（呈现面）
             src/runtime/host_window_win.cpp     # stage_window（遥测面）
             src/runtime/host_init_win.cpp       # host_init_* + host_shutdown
-            src/runtime/own_presenter_win.cpp   # ★ S2 自持呈现（内部 Execute）自检/骨架，2026-12-11
+            src/runtime/own_presenter_win.cpp
+            src/runtime/host_of_fallback_win.cpp   # v2 miss 降级：FFX OF + 深度引导   # ★ S2 自持呈现（内部 Execute）自检/骨架，2026-12-11
             src/runtime/host_run_win.cpp        # host_run()（策略 + 循环骨架 + 收尾）
             src/transport/wgc_capture_win.cpp   # P1：抓游戏窗口
             src/transport/xm_consumer_win.cpp   # P2b：真 MV/Depth（xm 环）
@@ -306,10 +316,13 @@ if (WIN32)
         target_link_libraries(mgpu_win_host PUBLIC mgpu_core mgpu_win_fg)   # P2：XessFgBackend
         target_include_directories(mgpu_win_host PUBLIC
             ${CMAKE_CURRENT_SOURCE_DIR}/include
-            ${CMAKE_CURRENT_SOURCE_DIR}/third_party/xess/inc)
+            ${CMAKE_CURRENT_SOURCE_DIR}/third_party/xess/inc
+            ${CMAKE_CURRENT_SOURCE_DIR}/third_party/ffx/include)
         target_link_libraries(mgpu_win_host PRIVATE
             d3d11 d3d12 d3dcompiler dxgi windowsapp runtimeobject psapi
-            user32 gdi32 dwmapi winmm bcrypt)
+            user32 gdi32 dwmapi winmm bcrypt
+            ${CMAKE_CURRENT_SOURCE_DIR}/third_party/ffx/lib/ffx_opticalflow_x64.lib
+            ${CMAKE_CURRENT_SOURCE_DIR}/third_party/ffx/lib/ffx_backend_dx12_x64.lib)
 
         add_executable(mgpu_consumer_v4 src/runtime/consumer_v4_win.cpp)
         target_link_libraries(mgpu_consumer_v4 PRIVATE mgpu_win_host)
@@ -335,6 +348,8 @@ if (WIN32)
         src/transport/xm_tx_apply_win.cpp
         src/transport/xm_tx_codec_win.cpp
         src/transport/xm_tx_texture_win.cpp
+        src/transport/xm_tx_colour_win.cpp   # ★ 2026-12-16：颜色流传输协议（wgc / stream）
+        src/transport/xm_dataset_dump_win.cpp  # ★ 2026-12-19：真机数据集 dump
         src/transport/xm_tx_resample_win.cpp
         src/fg/shader_cso_win.cpp)
     add_dependencies(mgpu_producer mgpu_shaders)

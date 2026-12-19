@@ -37,6 +37,68 @@ void test_planner() {
     // 面板不同自动变: 高刷 cap232 rmin48 fin80 k1->k3 -> 3*80=240>232 需预限; kmax=232/48=4.8 -> hop=3
     { KStepIn in; in.fin_hz=80; in.k_cur=1; in.k_target=3; in.cap_hz=232; in.rmin_hz=48; in.rmax_hz=240; KStepOut o=plan_k_step(in);
       CHECK_EQ(o.next_k,3u); CHECK(o.input_target_hz>77&&o.input_target_hz<78); }
+    // ★ 2026-12-15 auto_band：FSM k_target=3（mk gated 回落），k_max=4、fin=30
+    //   ⇒ kfit=ceil(120/30)=4，不能按 kt=3 截断（2077 自动 k 4↔3 振荡回归）
+    { KStepIn in; in.auto_band=true; in.fin_hz=30.0; in.k_cur=3; in.k_target=3; in.k_max=4;
+      in.cap_hz=120.0; in.rmax_hz=120.0; KStepOut o=plan_k_step(in);
+      CHECK_EQ(o.next_k,4u); CHECK(o.apply_now); }
+    // ★ 2026-12-16 稳定 120Hz 标准（扣 8% 开销 + 留 5% 余量）：
+    //   fin=40 ⇒ 3×40×0.92=110.4 < 126 ⇒ k=4（边界无余量，不再选 3）
+    { KStepIn in; in.auto_band=true; in.fin_hz=40.0; in.k_cur=3; in.k_target=3; in.k_max=4;
+      in.cap_hz=120.0; in.rmax_hz=120.0; KStepOut o=plan_k_step(in);
+      CHECK_EQ(o.next_k,4u); CHECK(o.apply_now); }
+    //   fin=45 ⇒ 3×45×0.92=124.2 < 126 ⇒ 仍需 k=4
+    { KStepIn in; in.auto_band=true; in.fin_hz=45.0; in.k_cur=4; in.k_target=3; in.k_max=4;
+      in.cap_hz=120.0; in.rmax_hz=120.0; KStepOut o=plan_k_step(in);
+      CHECK_EQ(o.next_k,4u); CHECK(o.apply_now); }
+    //   fin=48 ⇒ 3×48×0.92=132.5 ≥ 126 ⇒ k=3
+    { KStepIn in; in.auto_band=true; in.fin_hz=48.0; in.k_cur=4; in.k_target=3; in.k_max=4;
+      in.cap_hz=120.0; in.rmax_hz=120.0; KStepOut o=plan_k_step(in);
+      CHECK_EQ(o.next_k,3u); CHECK(o.apply_now); }
+    // 未提供 k_max(0) ⇒ 保持旧行为（按 k_target 截断）
+    { KStepIn in; in.auto_band=true; in.fin_hz=30.0; in.k_cur=3; in.k_target=3; in.k_max=0;
+      in.cap_hz=120.0; in.rmax_hz=120.0; KStepOut o=plan_k_step(in);
+      CHECK_EQ(o.next_k,3u); }
+}
+
+void test_k_switch_guard() {
+    // ★ 2026-12-16 稳定 120Hz 标准：eff=fin×(1-8%)；升 k 门槛 k×eff<126（容易），
+    //   降 k 门槛 (k-1)×eff≥132 且需 down_stable_ticks（难）。
+    KSwitchConfig c;
+    c.overhead_ratio = 0.08; c.up_margin = 0.05; c.down_margin = 0.05;
+    c.stable_ticks = 4; c.down_stable_ticks = 8; c.dwell_ms = 1000;
+    KSwitchGuard g(c);
+    int64_t t = 0;
+    g.reset(3u, t);
+    // k=3, fin=47.0 -> eff=43.24, 3*43.24=129.7 ≥ 126 ⇒ 够稳 120，保持 3
+    for (int i = 0; i < 8; ++i) {
+        t += 50;
+        KSwitchResult r = g.update(3u, 4u, 47.0, 120.0, 4u, t);
+        CHECK(!r.changed); CHECK_EQ(r.k, 3u); CHECK(r.hyst_blocked);
+    }
+    // k=3, fin=44.0 -> eff=40.48, 3*40.48=121.4 < 126 ⇒ 连续 4 tick 后升到 4（容易）
+    KSwitchResult r{};
+    for (int i = 0; i < 4; ++i) { t += 50; r = g.update(3u, 4u, 44.0, 120.0, 4u, t); }
+    CHECK(r.changed); CHECK_EQ(r.k, 4u);
+    // 降 k 难：k=4, fin=45.0 -> eff=41.4, 3*41.4=124.2 < 132 ⇒ 保持 4
+    for (int i = 0; i < 10; ++i) { t += 50; r = g.update(4u, 3u, 45.0, 120.0, 4u, t); CHECK(!r.changed); CHECK_EQ(r.k, 4u); CHECK(r.hyst_blocked); }
+    // fin=48.5 -> eff=44.62, 3*44.62=133.9 ≥ 132 ⇒ 满足但需 8 tick + 过 dwell(1000ms)
+    bool saw_dwell = false;
+    int ticks_before_change = 0;
+    for (int i = 0; i < 40; ++i) {
+        t += 50;
+        r = g.update(4u, 3u, 48.5, 120.0, 4u, t);
+        if (!r.changed) { ++ticks_before_change; }
+        if (!r.changed && r.dwell_blocked) { saw_dwell = true; }
+        if (r.changed) { break; }
+    }
+    CHECK(ticks_before_change >= 8);      // 至少 down_stable_ticks=8
+    CHECK(saw_dwell);
+    CHECK(r.changed); CHECK_EQ(r.k, 3u);
+    // 每次只升一档：k=2, plan=4, fin=20 -> eff=18.4, 2*18.4=36.8<126 ⇒ 候选 3 不是 4
+    KSwitchGuard g2(c); g2.reset(2u, 0);
+    for (int i = 0; i < 4; ++i) { r = g2.update(2u, 4u, 20.0, 120.0, 4u, 50 * (i + 1)); }
+    CHECK(r.changed); CHECK_EQ(r.k, 3u);
 }
 
 void test_limiter_uses_lim_k() {
@@ -85,7 +147,15 @@ void test_anti_burst() {
     // 默认(anti_burst 关): 迟到后 next=now（允许恰好一帧追回）
     { RateLimiter l(16666); l.commit(100000); CHECK_EQ(l.next(), 100000ull); }
     // anti_burst 开: 迟到后 next=now+tick（必须等满一 tick，永不快于目标）
-    { RateLimiter l(16666); l.set_anti_burst(true); l.commit(100000); CHECK_EQ(l.next(), 100000ull + 16666ull); }
+    // v4：anti_burst = **保持相位、整格跳过**（第一个晚于 now 的网格槽）
+    { RateLimiter l(16666); l.set_anti_burst(true); l.commit(100000);
+      CHECK_EQ(l.next(), 116662ull); }              // 99996(槽) -> 116662，相位仍 ≡ 0
+    // 相位保持在多次迟到后仍然成立（旧实现会漂到 now+tick）
+    { RateLimiter l(16666); l.set_anti_burst(true);
+      l.commit(0); l.commit(40000);
+      CHECK_EQ(l.next() % 16666ull, 0ull);
+      CHECK_EQ(l.next(), 49998ull);
+      CHECK(l.next() > 40000ull); }
     // 准时(now==next)时两者一致: next+=tick，不触发迟到分支
     { RateLimiter l(16666); l.set_anti_burst(true); l.commit(0); CHECK_EQ(l.next(),16666ull); l.commit(16666); CHECK_EQ(l.next(),33332ull); }
 }
@@ -94,6 +164,7 @@ void test_anti_burst() {
 
 int main() {
     test_planner();
+    test_k_switch_guard();
     test_limiter_uses_lim_k();
     test_meter_out();
     test_meter_period();

@@ -2,6 +2,15 @@
 
 > 约定：**一个脚本只跑一个场景**（单场景脚本各自调用一次 `df__run`，末尾不自动收数据）。
 > 历史套件（df_10/17/41/54/62/63/67/68）是归档记录，不代表当前流程。
+>
+> **0.1.134 口径变化（读历史行时注意）**：
+> - `--df-k-pin` / `--df-no-k-pin` / `--df-k-pin-band=` / `--df-k-round` /
+>   `--df-beat-max` / `--df-quality-min` 已**退役**（仍被识别，只在启动日志里提示）。
+>   `K_k_pin` / `K_k_pin_holds` / `K_k_pin_band` 三个指标字段**已删除**。
+> - k 现在的判据是 `c ≤ k'·vblank/out_min`，`c = max(work_p50, free_period)`
+>   （`K_df_c_ms` / `K_df_k_opt` / `K_df_batch_ms` / `K_df_out_hz` 直接给出中间量）。
+> - 降档验收改成**输出侧**：`df k: down verified k=.. (out=..% of C, batch=..vb, interp=..x)`，
+>   `df shift: timeout ...` 换成 `df shift: exit ...`。
 
 本目录部署在 **游戏 exe 旁边**：`...\Cyberpunk 2077\bin\x64\df_test\`。
 游戏侧文件（`fakerFG.dll` / `dxgi.dll` / `nvngx_dlssg.dll` /
@@ -117,10 +126,7 @@
 | `df_74_limiter50.bat` | **50** | R30-A3a：限帧 50，120 s，探针 8 s（单场景） | 0 换档、content ≈120（40×3）、`K_underfill=0`；出现 `df aimd:` 即为缺陷 |
 | `df_75_limiter55.bat` | **55** | R30-A3b：限帧 55，120 s（**k=3 与 k=4 的取舍点**） | ≤1 次换档；记录最终 k：k=3 → 110（55 基础）/ k=4 → 120（30 基础）；加 `--df-aimd-low=0.90` 可强制 k=3 做对照 |
 | `df_76_limiter59.bat` | **59** | R30-A3c：限帧 59，120 s（k=2 边界下方） | ≤1 次换档、之后 content ≥117、不得 2↔3 循环 |
-| `df_77_sup_legacy.bat` | **60** | R30-A2a：`--df-supervisor=legacy`（对照组），120 s | 记录换档次数与 `bound_by=capability`；作为 df_78 的基线 |
 | `df_78_sup_aimd.bat` | **60** | R30-A2b：默认 AIMD，120 s，同 df_77 路线 | 换档 ≤ df_77；content 均值 ≥ df_77；`bound_by` 只出现 `aimd_up`/`aimd_down` |
-| `df_79_caphold_off.bat` | **50** | R30-A6a：legacy 路径、**无**可达速率钳制（60→20 s 改 50），180 s | 首次升档失败（`trial=2`、`K_f_avail≈50`）、≤2 次尝试、无 3 s 循环 |
-| `df_80_caphold_on.bat` | **50** | R30-A6b：legacy 路径、**有**钳制（同 79 的流程），180 s | 0 trial、0 换档、content 120（40×3） |
 | `df_81_heavy_static.bat` | **关闭** | R42-H1：GPU ≥90% 负载、静止场景，120 s | `K_game_gpu_pct ≥ 90`；0 换档；content ≥0.90·C_eff 占 ≥95%；`K_vb_miss ≤1/10 s`；`K_pace_idle=0` |
 | `df_82_heavy_sweep.bat` | **关闭** | R42-H2：同负载，固定路线让输入率自然漂移（60→40→30→45），180 s | ≤3 次换档且单调；每次换档后 3 s 内 content 回到 ≥0.90·C_eff；`bound_by` 只有 `aimd_*` |
 | `df_83_heavy_spike.bat` | **关闭** | R42-H3：同负载、站定，第 30 s 转向重景 8 s 再转回，120 s | ≤2 次换档（上去 1 次、回来 1 次）；尖峰期间 content <0.90·C_eff ≤3 s；之后不振荡 |
@@ -395,6 +401,14 @@ slip    k=2  0.00 /s (perfect 100.0%, hitch 0.00 /s, 5 s)  -> PASS
 | `df_95_up4k.bat` | 60 s | 是 | 复现：`--up-target output` 强制 4K 重建，预期 DEVICE LOST |
 | `df_95_fixed.bat` | 120 s | 是 | 固定刷新 A/B（`--df-pace=fixed`）：区分“VRR/LFC 闪”与“DWM 合成闪” |
 | `df_96_1x_osd.bat` | 90 s | 是 | 1X 通道 + OSD 直观验收（菜单里应是 `x1 1X OFF`，不是 `x3`） |
+| `df_96_cap.bat` | 120 s | 是 | **v0.1.99 能力区间验收**：`K_cap_*` / I2（busy≤period）/ 探针降扰；跑完用 `df_98` |
+| `df_97_vrrfill.bat` | 120 s | 是 | **v0.1.130 VRR 输出模式**（`--df-out-min=0.85`）：DLAA 应稳在 x3、Quality 应落到 x2；验收按 `k·f ≥ 0.85·C`。场景顺序：DLAA 40 s → Quality 40 s → DLAA 40 s |
+| `df_97_vrrfill_nobp.bat` | 97_vrrfill + `--df-no-bp`（**完全关闭反压**）：用来验证"固定倍率 FG 的基础管线本来就该正常" |
+| `df_97_vrrfill_gate.bat` | 97_vrrfill + `--df-no-bp`：**反压关闭、由消费者侧 slot gate 抽帧**（游戏不被阻塞，用于低负载场景） |
+| `df_97_vrrfill_tag.bat` | 97_vrrfill + `--fg-debug-tag-interp`（给插值帧打角标：用来肉眼判断卡顿帧是插值帧还是基础帧） |
+
+| `df_97_fill120.bat` | 120 s | 是 | **v0.1.130 贴满模式**（`--df-fill-panel`，out_min=1.00）：k 会高一档（DLAA→x4、Quality→x3），用于与 `df_97_vrrfill` 做 A/B |
+| `df_97_cpu45.bat` | 120 s | 是 | **v0.1.134 CPU/限帧绑定判别器**：限帧 45 → `free_period=22.2 ms` → `c=max(w,free)=22.2` → `K_df_k_opt=3`（不是 2）、`K_df_out_hz≈117-120`，且**不该**再出现每 60 s 一次的 `up aborted`/`down-revert`（0.1.133 及以前的 D3 缺陷）。若停在 k=2 而 `K_df_free_ms≈22`，看 `K_cap_free_age_ms` 是否 <2000 |
 | `df_97_fault_drill.bat` | 45 s | 是 | FAULT 演练（`--df-fault-present-ms=50 --df-fault-retry=3000`） |
 | `df_98_verify.bat` | — | 否 | 核对最新一次日志 + metrics + 游戏侧日志，输出 PASS/FAIL |
 

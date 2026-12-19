@@ -1,0 +1,22 @@
+@echo off
+rem ============================================================================
+rem  03n: OPEN-LOOP producer -- no credit, limiter is the ONLY rate authority
+rem
+rem  Why (2026-12-10, docs/rewrite/39 section 13):
+rem    The consumer ratchet limits *how many input frames it adopts*, never the
+rem    producer (measured: producer 38~42fps file consumer adopts 29~30). Output
+rem    cadence therefore comes 100% from Present(sync=1) = the panel.
+rem    Credit was turning that open loop into a closed one: it dragged the producer
+rem    down to the adoption rate, and its window (derived from measured link)
+rem    made latency 200ms at inflight=6 and self-excited at auto.
+rem    So: producer limits by tick = k*1e6/C = 33333us (phase-preserving), consumer
+rem    paces by the panel, k from the band. No credit, no window, no timeout.
+rem
+rem  Requires the phase-preserving RateLimiter::commit() (same build).
+rem  Expect: in min >= 29.8, flip min >= 119.5, flipD-pDx ~ 0, latency ~1 batch.
+rem ============================================================================
+setlocal EnableExtensions
+set "MGPU_CREDIT=0"
+set "MGPU_PACE_HEADROOM=0"
+echo [03n] CREDIT=0 HEADROOM=0 (open loop; limiter tick = k*1e6/C)
+call "%~dp003_run_game.bat"

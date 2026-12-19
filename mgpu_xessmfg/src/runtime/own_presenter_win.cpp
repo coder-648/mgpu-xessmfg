@@ -399,9 +399,13 @@ struct OwnPresenter {
     ID3D12Device* dev = nullptr;
     ID3D12CommandQueue* queue = nullptr;
     unsigned W = 0, H = 0, k = 2;
+    // ★ 2026-12-15（动态 k）：outs 按容量分配（capInterp 张/parity），运行时 set_k 只改 k；
+    //   kExec[parity] 记录该批 Execute 实际用的 k，present 按同 parity 取，避免跨批改 k 竞态。
+    unsigned capInterp = 0;
+    unsigned kExec[2]{ 0u, 0u };
     // ★ 双缓冲（2026-12-11）：worker 的 Execute(N+1) 会在 presenter 还在拷批 N 的输出时
     //   重写它们 ⇒ 拷到下一批的插值帧 ⇒ 重影 + 闪烁。按 realIdx 奇偶分两套。
-    std::vector<ID3D12Resource*> outs[2];   // [parity] × (k-1)
+    std::vector<ID3D12Resource*> outs[2];   // [parity] × capInterp（使用前 interp=k-1 张）
     std::vector<OutputBase> bases;
     bool     havePrev = false;              // 首批没有 previous
     // ★ scratch 真帧（2026-12-11）：**不能**再用"上一个后缓冲"当 previous ——
@@ -430,6 +434,16 @@ struct OwnPresenter {
     ID3D12Resource*          prevDepthRes = nullptr;
     ID3D12Resource*          prevRealRes = nullptr;
     bool                     havePrevBatch = false;
+    bool                     forceSelfPair = false;
+    // ★ 2026-12-15（对齐 lock_frame/OptiScaler）：上一批的帧常量（相机 jitter/矩阵/mv_scale 每帧变）。
+    //   原来 previous/current 用同一份 current 常量 ⇒ 运动/抖动时上一帧的重投影用错相机与 jitter
+    //   ⇒ 边缘伪影。这里保存上一批 current，下一批作为 previous 传回。
+    float                    prevView[16]{};
+    float                    prevProj[16]{};
+    float                    prevJitX = 0.0f, prevJitY = 0.0f;
+    float                    prevMsx = 1.0f, prevMsy = 1.0f;
+    bool                     havePrevConst = false;
+    uint32_t                 prevReset = 0u;
     unsigned                 prevRs = 0;
     // ★ 2026-12-12 诊断：把 Execute 失败分类（A: 无上一批 / B: 有上一批但 MV 是同一张）
     uint64_t                 dbgBatches = 0;
@@ -465,6 +479,7 @@ struct OwnPresenter {
     uint64_t                 gqSamples = 0;
     ID3D12Resource*          diagMv[4]{};
     unsigned uiMode = 4;                    // XeFG UI 模式（4 = BACKBUFFER_HUDLESS）
+    unsigned initFlags = 0u;                // XeFG init flags（bit0=INVERTED_DEPTH）——兜底投影须与之一致
     int64_t  leadNs = 600000;               // MGPU_OWN_LEAD_US（默认 600µs）
     // ★ 单调 vblank 累加器（2026-12-11）：SyncQPCTime 只有 Present 才更新，深链下会滞后，
     //   拿它直接算"下一个 vblank"会算到过去 ⇒ 不再等待 ⇒ 跑到面板前面 ⇒ OVER_SUPPLY/卡顿。
@@ -648,6 +663,23 @@ OwnPresenter* own_presenter_create(ID3D12Device* dev, ID3D12CommandQueue* queue,
     //   这里原来漏了 ⇒ `visibleNodeMask = 0` = "没有可见节点" ⇒ 库对任何资源判
     //   INVALID_ARGUMENT ⇒ Execute 恒 -4（真机：ip(real) node=0/0 vs ip(selftest) node=1/1）。
     ip.flags = 0u;
+    // ★ 2026-12-15（真机边缘伪影）：XeFG init flags 必须与输入语义一致。CP2077 的 depth 是
+    //   **reversed-Z**（旧文档 FG_INPUT_V13_2077：depth=reversed measured），而这里一直写 0
+    //   （forward depth）⇒ 库按 [0=近,1=远] 反投影，遮挡/去重影判定整片错 ⇒ 屏幕/模型边缘伪影。
+    //   用 env 显式设置（bench 合成为 forward depth，保持默认 0）：
+    //     MGPU_OWN_DEPTH_INV=1   -> XEFG_SWAPCHAIN_INIT_FLAG_INVERTED_DEPTH (1<<0)
+    //     MGPU_OWN_NDC_MV=1      -> XEFG_SWAPCHAIN_INIT_FLAG_USE_NDC_VELOCITY (1<<3)
+    //     MGPU_OWN_JITTERED_MV=1 -> XEFG_SWAPCHAIN_INIT_FLAG_JITTERED_MV (1<<4)
+    {
+        unsigned fl = 0u;
+        if (const char* e = std::getenv("MGPU_OWN_DEPTH_INV"))    { if (std::atoi(e) != 0) { fl |= 1u << 0; } }
+        if (const char* e = std::getenv("MGPU_OWN_NDC_MV"))       { if (std::atoi(e) != 0) { fl |= 1u << 3; } }
+        if (const char* e = std::getenv("MGPU_OWN_JITTERED_MV"))  { if (std::atoi(e) != 0) { fl |= 1u << 4; } }
+        ip.flags = fl;
+        p->initFlags = fl;
+        if (fl != 0u) { std::printf("[own] init flags=0x%X (depth_inv=%u ndc_mv=%u jittered_mv=%u)\n",
+                                    fl, (fl & 1u) ? 1u : 0u, (fl & 8u) ? 1u : 0u, (fl & 16u) ? 1u : 0u); }
+    }
     ip.creationNodeMask = 1u;
     ip.visibleNodeMask = 1u;
     ip.maxInterpolatedFrames = mgpu::fg::kXefgCapacity;   // ★ A/B：容量=5，实际张数看 interpolatedFrames
@@ -757,9 +789,17 @@ OwnPresenter* own_presenter_create(ID3D12Device* dev, ID3D12CommandQueue* queue,
         const int v = std::atoi(e);
         if (v >= 0 && v <= 5000) { p->leadNs = static_cast<int64_t>(v) * 1000; }
     }
-    p->outs[0].assign(interp, nullptr);
-    p->outs[1].assign(interp, nullptr);
-    p->bases.assign(interp, OutputBase{0u, 0u});
+    // ★ 2026-12-15（动态 k）：按容量分配 outputs。至少容纳 k=4（自动档 kmax=4）；
+    //   若库回写的 maxInterpolatedFrames 更小则夹到它（不越界）。
+    unsigned cap_interp = (interp > 3u) ? interp : 3u;
+    if (ip.maxInterpolatedFrames >= 1u && cap_interp > ip.maxInterpolatedFrames) {
+        cap_interp = ip.maxInterpolatedFrames;
+    }
+    if (cap_interp < interp) { cap_interp = interp; }
+    p->capInterp = cap_interp;
+    p->outs[0].assign(cap_interp, nullptr);
+    p->outs[1].assign(cap_interp, nullptr);
+    p->bases.assign(cap_interp, OutputBase{0u, 0u});
     // ★ GPU 计时资源（失败就静默跳过，不影响主路径）
     {
         D3D12_QUERY_HEAP_DESC qh{};
@@ -785,7 +825,7 @@ OwnPresenter* own_presenter_create(ID3D12Device* dev, ID3D12CommandQueue* queue,
         }
         std::fflush(stdout);
     }
-    for (unsigned i = 0; i < interp; ++i) {
+    for (unsigned i = 0; i < cap_interp; ++i) {
         for (int q = 0; q < 2; ++q) {
             p->outs[q][i] = MakeTex(dev, width, height, DXGI_FORMAT_R10G10B10A2_UNORM,
                                     D3D12_RESOURCE_STATE_UNORDERED_ACCESS, /*uav=*/true);
@@ -989,6 +1029,7 @@ bool own_presenter_execute(OwnPresenter* p, ID3D12GraphicsCommandList* list,
     if (p == nullptr || list == nullptr) { return false; }
     const unsigned k = p->k;
     const unsigned interp = k - 1u;
+    p->kExec[realIdx & 1u] = k;   // 本批 Execute 的 k（present 按同 parity 取）
     const auto stPs = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
     const auto stSrc = D3D12_RESOURCE_STATE_COPY_SOURCE;
     const unsigned rs = realIdx & 3u;
@@ -1069,7 +1110,9 @@ bool own_presenter_execute(OwnPresenter* p, ID3D12GraphicsCommandList* list,
     //   因为 XeFG 要求 previous/current 是**同一个对**：要么颜色和 MV/Depth 都是两帧，
     //   要么全部同一帧。我们原来只在 MV/Depth 不可用时退回"= 当前"，形成
     //   「颜色两帧 + MV/Depth 同图」的**混搭对** ⇒ Execute 返回 -4 (INVALID_ARGUMENT)。
-    if (prevMv == nullptr || prevDepth == nullptr || prevMv == mv || prevDepth == depth) {
+    bool selfPair = (prevMv == nullptr || prevDepth == nullptr || prevMv == mv || prevDepth == depth);
+    if (p->forceSelfPair) { p->forceSelfPair = false; selfPair = true; }
+    if (selfPair) {
         ep.previous = ep.current;      // 整帧 self-pair（合未配对语义）
     }
     // ★★ 2026-12-12 对齐 MFG-Unlocker `source/native/xess/d3d12_provider.cpp:650-665`（DescribeFrame）：
@@ -1087,11 +1130,28 @@ bool own_presenter_execute(OwnPresenter* p, ID3D12GraphicsCommandList* list,
         float projD[16]{};
         {
             const float aspect = (p->H != 0u) ? (static_cast<float>(p->W) / static_cast<float>(p->H)) : 1.0f;
-            const float nearP = 0.1f, farP = 10000.0f;
-            const float y = 1.0f / std::tan(0.5f * 1.0471976f);   // fov = 60°
+            // ★ 2026-12-15：相机无效时（2077 的 sl::Constants 前两次是占位值）可由 env 覆盖
+            //   兜底投影参数（A/B 定位边缘伪影用）：MGPU_OWN_FOV_DEG（**垂直** FOV，度）/
+            //   MGPU_OWN_NEAR / MGPU_OWN_FAR；默认仍是 60° / 0.1 / 10000。
+            float fovDeg = 60.0f, nearP = 0.1f, farP = 10000.0f;
+            if (const char* e = std::getenv("MGPU_OWN_FOV_DEG")) { const int v = std::atoi(e); if (v >= 20 && v <= 150) { fovDeg = static_cast<float>(v); } }
+            if (const char* e = std::getenv("MGPU_OWN_NEAR"))    { const double v = std::atof(e); if (v > 1e-5 && v < 1.0) { nearP = static_cast<float>(v); } }
+            if (const char* e = std::getenv("MGPU_OWN_FAR"))     { const double v = std::atof(e); if (v > 100.0 && v < 1.0e7) { farP = static_cast<float>(v); } }
+            static bool told_fov = false;
+            if (!told_fov) { told_fov = true;
+                std::printf("[own] fallback projection: fov_v=%.1fdeg near=%.3f far=%.0f aspect=%.3f\n",
+                            static_cast<double>(fovDeg), static_cast<double>(nearP),
+                            static_cast<double>(farP), static_cast<double>(aspect));
+                std::fflush(stdout);
+            }
+            const float y = 1.0f / std::tan(0.5f * fovDeg * 3.14159265f / 180.0f);
             const float x = y / ((aspect > 0.0f) ? aspect : 1.0f);
-            const float depth = farP / (farP - nearP);
-            const float offset = -nearP * depth;
+            // ★ 2026-12-19：兜底投影的 z 方向必须与 XeFG init flag INVERTED_DEPTH 一致
+            //   （之前恒为非反向 Z；真机/复现台 INVERTED_DEPTH=1 时深度反投影整片错 → 边缘伪影）。
+            const bool invDepth = (p->initFlags & 1u) != 0u;
+            float depth = farP / (farP - nearP);
+            float offset = -nearP * depth;
+            if (invDepth) { depth = nearP / (nearP - farP); offset = (nearP * farP) / (farP - nearP); }
             const float m[16] = { x, 0, 0, 0, 0, y, 0, 0, 0, 0, depth, 1, 0, 0, offset, 0 };
             std::memcpy(projD, m, sizeof(m));
         }
@@ -1101,25 +1161,46 @@ bool own_presenter_execute(OwnPresenter* p, ID3D12GraphicsCommandList* list,
         const bool projDegenerate = (kc.projection[0] == 0.0f && kc.projection[5] == 0.0f);
         const float* viewUse = viewDegenerate ? viewI : kc.view;
         const float* projUse = projDegenerate ? projD : kc.projection;
-        for (int i = 0; i < 16; ++i) {
-            ep.previous.viewMatrix[i]       = viewUse[i];
-            ep.previous.projectionMatrix[i] = projUse[i];
-            ep.current.viewMatrix[i]        = viewUse[i];
-            ep.current.projectionMatrix[i]  = projUse[i];
-        }
-        ep.previous.jitterX = kc.jitter_x;
-        ep.previous.jitterY = kc.jitter_y;
-        ep.current.jitterX  = kc.jitter_x;
-        ep.current.jitterY  = kc.jitter_y;
-        // NgxDlssgMotionScale：mvec * target/motion（1:1 传输时就是原值）
+        // ★ 2026-12-19：kc.mv_scale_* 已由 host 归一到输出版（mvecScale×output/render_w）；
+        //   mw/mh 现在是 MV/DP 纹理真实尺寸（MV_SCALE_PCT<100 时小于输出）——
+        //   不能再乘 W/mw（会把位移放大 W/mw 倍，MV 降档时错位）。
         float sx = (kc.mv_scale_x != 0.0f) ? kc.mv_scale_x : 1.0f;
         float sy = (kc.mv_scale_y != 0.0f) ? kc.mv_scale_y : 1.0f;
-        if (mw != 0u) { sx *= static_cast<float>(p->W) / static_cast<float>(mw); }
-        if (mh != 0u) { sy *= static_cast<float>(p->H) / static_cast<float>(mh); }
-        ep.previous.motionVectorScaleX = sx;
-        ep.previous.motionVectorScaleY = sy;
-        ep.current.motionVectorScaleX  = sx;
-        ep.current.motionVectorScaleY  = sy;
+        for (int i = 0; i < 16; ++i) {
+            ep.current.viewMatrix[i]       = viewUse[i];
+            ep.current.projectionMatrix[i] = projUse[i];
+        }
+        ep.current.jitterX = kc.jitter_x;
+        ep.current.jitterY = kc.jitter_y;
+        ep.current.motionVectorScaleX = sx;
+        ep.current.motionVectorScaleY = sy;
+        if (selfPair || !p->havePrevConst) {
+            // 首拍/未配对：previous 与 current 同常量（保持整帧 self-pair 语义）
+            for (int i = 0; i < 16; ++i) {
+                ep.previous.viewMatrix[i]       = viewUse[i];
+                ep.previous.projectionMatrix[i] = projUse[i];
+            }
+            ep.previous.jitterX = kc.jitter_x;
+            ep.previous.jitterY = kc.jitter_y;
+            ep.previous.motionVectorScaleX = sx;
+            ep.previous.motionVectorScaleY = sy;
+        } else {
+            // ★ 上一批的真实常量（相机每帧动 / jitter 每帧变；lock_frame 每帧 TagFrameConstants 由库记住 previous）
+            for (int i = 0; i < 16; ++i) {
+                ep.previous.viewMatrix[i]       = p->prevView[i];
+                ep.previous.projectionMatrix[i] = p->prevProj[i];
+            }
+            ep.previous.jitterX = p->prevJitX;
+            ep.previous.jitterY = p->prevJitY;
+            ep.previous.motionVectorScaleX = p->prevMsx;
+            ep.previous.motionVectorScaleY = p->prevMsy;
+        }
+        // 记住本批常量，供下一批当 previous
+        for (int i = 0; i < 16; ++i) { p->prevView[i] = viewUse[i]; p->prevProj[i] = projUse[i]; }
+        p->prevJitX = kc.jitter_x; p->prevJitY = kc.jitter_y;
+        p->prevMsx = sx; p->prevMsy = sy;
+        p->prevReset = kc.reset_history;
+        p->havePrevConst = true;
         // 诊断：把最终交给库的矩阵首元素印一次（0 = 还是退化）
         {
             static int told_k = 0;
@@ -1143,6 +1224,12 @@ bool own_presenter_execute(OwnPresenter* p, ID3D12GraphicsCommandList* list,
     //   表现就是"另一张（尺寸/内容都不对的）画面叠在上面"。
     //   Track B 的颜色来自 WGC（HUD 已烘在颜色里），没有 H 就应该**关掉合成**。
     ep.uiComposition = 0u;
+    // ★ 2026-12-16：显式清零 UI/HUDless 指针（防止任何情况下把不存在的 hudless/ui 传给库）。
+    //   uiMode=NONE(1) 时两帧的 hudless/ui 必须都是 nullptr、uiComposition=0。
+    ep.current.ui = {};
+    ep.previous.ui = {};
+    ep.current.hudless = {};
+    ep.previous.hudless = {};
     // ★ 2026-12-12：只有本批真的重建出 H（hudCur != nullptr）才给 hudless 并开合成。
     //   （"ui_mode 4 + HUDless 时每张输出都可能变成最近真帧的复制" 的问题记录在
     //     MFG-Unlocker `xess_mod.cpp:738-746`；这里先保持 R27 已验证可用的行为，
@@ -1182,6 +1269,23 @@ bool own_presenter_execute(OwnPresenter* p, ID3D12GraphicsCommandList* list,
     ep.firstOutput        = 0u;
     ep.outputCount        = 0u;
     p->lastExec = ep;                      // ★ 必须在所有字段赋值**之后**
+    {
+        static int told_inp = 0;
+        if (told_inp < 2) { ++told_inp;
+            std::printf("[own] exec inputs: uiMode=%u uiComp=%u | cur ui=%p hud=%p | prev ui=%p hud=%p "
+                        "| cur mv=%p dp=%p bb=%p | outputs=%u\n",
+                        p->uiMode, ep.uiComposition,
+                        static_cast<void*>(ep.current.ui.resource),
+                        static_cast<void*>(ep.current.hudless.resource),
+                        static_cast<void*>(ep.previous.ui.resource),
+                        static_cast<void*>(ep.previous.hudless.resource),
+                        static_cast<void*>(ep.current.motionVectors.resource),
+                        static_cast<void*>(ep.current.depth.resource),
+                        static_cast<void*>(ep.current.backbuffer.resource),
+                        static_cast<unsigned>(ep.interpolatedFrames));
+            std::fflush(stdout);
+        }
+    }
 
     LARGE_INTEGER fq{}, q0{}, q1{};
     QueryPerformanceFrequency(&fq);
@@ -1572,6 +1676,126 @@ void own_presenter_set_diag_mv(OwnPresenter* p, const void* const* texs, unsigne
     }
 }
 
+// ----------------------------------------------------------------------------
+//  ★ 2026-12-19（画面对比工具）：1X/real-only 时把**实际呈现的真帧源**（realTex）读回并存 BMP。
+//    环境变量：MGPU_DUMP_1X_FRAMES=<n>（要 dump 的帧数，0=关；默认关）
+//              MGPU_DUMP_1X_DIR=<目录>（默认当前目录）
+//    文件名：mgpu_1x_0001.bmp ...（BGRA32 自下而上，R10G10B10A2 线性映射到 8bit）
+//    用于 WGC vs stream、以及"是否显示了旧帧/撕裂"的肉眼对比。
+// ----------------------------------------------------------------------------
+namespace {
+struct Dump1xState {
+    bool     inited = false;
+    int      remain = 0;
+    uint64_t seq    = 0;
+    ID3D12Resource* rb = nullptr;
+    unsigned W = 0, H = 0;
+    uint32_t rowPitch = 0;
+    std::string dir;
+};
+Dump1xState g_dump1x{};
+
+void dump1x_record(const OwnPresenter* p, ID3D12GraphicsCommandList* lst, ID3D12Resource* src) {
+    if (p == nullptr || lst == nullptr || src == nullptr) { return; }
+    if (!g_dump1x.inited) {
+        g_dump1x.inited = true;
+        if (const char* e = std::getenv("MGPU_DUMP_1X_FRAMES")) { g_dump1x.remain = std::atoi(e); }
+        if (const char* d = std::getenv("MGPU_DUMP_1X_DIR")) { g_dump1x.dir = d; }
+        if (g_dump1x.remain > 0) {
+            std::printf("[own] 1X dump: frames=%d dir=%s\n", g_dump1x.remain,
+                        g_dump1x.dir.empty() ? "." : g_dump1x.dir.c_str());
+            std::fflush(stdout);
+        }
+    }
+    if (g_dump1x.remain <= 0) { return; }
+    if (g_dump1x.rb == nullptr) {
+        const uint32_t pitch = ((p->W * 4u) + 255u) & ~255u;
+        D3D12_HEAP_PROPERTIES hp{}; hp.Type = D3D12_HEAP_TYPE_READBACK;
+        D3D12_RESOURCE_DESC rd{};
+        rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        rd.Width = static_cast<UINT64>(pitch) * static_cast<UINT64>(p->H);
+        rd.Height = 1; rd.DepthOrArraySize = 1; rd.MipLevels = 1;
+        rd.Format = DXGI_FORMAT_UNKNOWN; rd.SampleDesc.Count = 1;
+        rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        if (FAILED(p->dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd,
+                D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&g_dump1x.rb))) ||
+            g_dump1x.rb == nullptr) {
+            std::printf("[own] 1X dump: readback alloc failed -> off\n");
+            std::fflush(stdout);
+            g_dump1x.remain = 0;
+            return;
+        }
+        g_dump1x.W = p->W; g_dump1x.H = p->H; g_dump1x.rowPitch = pitch;
+    }
+    D3D12_TEXTURE_COPY_LOCATION s{};
+    s.pResource = src;
+    s.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+    s.SubresourceIndex = 0;
+    D3D12_TEXTURE_COPY_LOCATION d{};
+    d.pResource = g_dump1x.rb;
+    d.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+    d.PlacedFootprint.Offset = 0;
+    d.PlacedFootprint.Footprint.Format = DXGI_FORMAT_R10G10B10A2_UNORM;
+    d.PlacedFootprint.Footprint.Width = g_dump1x.W;
+    d.PlacedFootprint.Footprint.Height = g_dump1x.H;
+    d.PlacedFootprint.Footprint.Depth = 1;
+    d.PlacedFootprint.Footprint.RowPitch = g_dump1x.rowPitch;
+    lst->CopyTextureRegion(&d, 0, 0, 0, &s, nullptr);
+}
+
+void dump1x_finish(const OwnPresenter* p, uint64_t fv) {
+    if (g_dump1x.remain <= 0 || g_dump1x.rb == nullptr) { return; }
+    if (p->fence->GetCompletedValue() < fv) {
+        (void)p->fence->SetEventOnCompletion(fv, p->ev);
+        (void)WaitForSingleObject(p->ev, 500u);
+    }
+    if (p->fence->GetCompletedValue() < fv) { return; }
+    void* ptr = nullptr;
+    if (FAILED(g_dump1x.rb->Map(0, nullptr, &ptr)) || ptr == nullptr) { return; }
+    char path[512];
+    const char* dir = g_dump1x.dir.empty() ? "." : g_dump1x.dir.c_str();
+    std::snprintf(path, sizeof(path), "%s\\mgpu_1x_%04llu.bmp", dir,
+                  static_cast<unsigned long long>(++g_dump1x.seq));
+    FILE* f = std::fopen(path, "wb");
+    if (f != nullptr) {
+        const uint32_t w = g_dump1x.W, h = g_dump1x.H;
+        const uint32_t img_bytes = w * h * 4u;
+        uint8_t hdr[54]{};
+        hdr[0] = 'B'; hdr[1] = 'M';
+        const uint32_t fsz = 54u + img_bytes;
+        std::memcpy(hdr + 2, &fsz, 4);
+        const uint32_t off = 54u; std::memcpy(hdr + 10, &off, 4);
+        const uint32_t bi = 40u; std::memcpy(hdr + 14, &bi, 4);
+        std::memcpy(hdr + 18, &w, 4); std::memcpy(hdr + 22, &h, 4);
+        const uint16_t planes = 1u, bpp = 32u;
+        std::memcpy(hdr + 26, &planes, 2); std::memcpy(hdr + 28, &bpp, 2);
+        std::fwrite(hdr, 1, 54, f);
+        const uint8_t* base = static_cast<const uint8_t*>(ptr);
+        std::vector<uint8_t> row(static_cast<size_t>(w) * 4u);
+        for (uint32_t y = 0; y < h; ++y) {        // BMP 自下而上
+            const uint32_t sy = h - 1u - y;
+            const uint32_t* sp = reinterpret_cast<const uint32_t*>(base + static_cast<size_t>(sy) * g_dump1x.rowPitch);
+            uint8_t* dp = row.data();
+            for (uint32_t x = 0; x < w; ++x) {
+                const uint32_t v = sp[x];
+                const uint32_t r10 = v & 0x3FFu, g10 = (v >> 10) & 0x3FFu, b10 = (v >> 20) & 0x3FFu;
+                dp[x * 4u + 0u] = static_cast<uint8_t>((b10 * 255u + 511u) / 1023u);
+                dp[x * 4u + 1u] = static_cast<uint8_t>((g10 * 255u + 511u) / 1023u);
+                dp[x * 4u + 2u] = static_cast<uint8_t>((r10 * 255u + 511u) / 1023u);
+                dp[x * 4u + 3u] = 0xFFu;
+            }
+            std::fwrite(dp, 1, row.size(), f);
+        }
+        std::fclose(f);
+        std::printf("[own] 1X dump: %s (real-only #%llu)\n", path,
+                    static_cast<unsigned long long>(g_dump1x.seq));
+        std::fflush(stdout);
+    }
+    g_dump1x.rb->Unmap(0, nullptr);
+    --g_dump1x.remain;
+}
+}  // namespace
+
 bool own_presenter_present(OwnPresenter* p, IDXGISwapChain* chain,
                            ID3D12Resource* const* bb, unsigned bufs, unsigned realIdx,
                            bool allow_tearing) {
@@ -1582,7 +1806,9 @@ bool own_presenter_present(OwnPresenter* p, IDXGISwapChain* chain,
     }
     (void)allow_tearing;
     // ★ 1X（realOnly）：只呈现真实帧 —— k 临时降为 1，不再拷/呈 k-1 张生成帧。
-    const unsigned k = p->realOnly ? 1u : p->k;
+    // ★ 2026-12-15：按本批 parity 取 Execute 时的 k（动态 k 改档不会跨批串扰）。
+    const unsigned ke = p->kExec[p->lastRealIdx & 1u];
+    const unsigned k = p->realOnly ? 1u : (ke >= 2u ? ke : p->k);
     const unsigned interp = (k > 0u) ? (k - 1u) : 0u;
 
     // ★★ 2026-12-13（B：**批次级限速**，`MGPU_BATCH_CAP`，默认开）
@@ -1695,6 +1921,8 @@ bool own_presenter_present(OwnPresenter* p, IDXGISwapChain* chain,
                 D3D12_RESOURCE_STATE_COPY_SOURCE);
         }
         CopyFull(lst, src, bb[idx], p->W, p->H);
+        const bool dump_this = (is_real && p->realOnly);
+        if (dump_this) { dump1x_record(p, lst, src); }
         Bar(lst, bb[idx], D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT);
         if (is_real) {
             // ★ scratch 用完回 COMMON：record（worker）下次用它时声明的就是 COMMON → COPY_DST。
@@ -1924,6 +2152,7 @@ bool own_presenter_present(OwnPresenter* p, IDXGISwapChain* chain,
             std::fflush(stdout);
             return false;
         }
+        if (dump_this) { dump1x_finish(p, p->fv); }
     }
     {
         static const bool diag_on = [] {
@@ -2011,6 +2240,30 @@ int      own_presenter_last_result(const OwnPresenter* p) { return p ? p->lastRe
 double   own_presenter_last_ms(const OwnPresenter* p)     { return p ? p->lastMs : 0.0; }
 unsigned own_presenter_k(const OwnPresenter* p)           { return p ? p->k : 0u; }
 
+// ★ 2026-12-15：自持呈现只有在 uiMode=AUTO(0)/BACKBUFFER_HUDLESS(4) 时才把 hudless
+//   交给库（见 Execute 里的 uiComposition 判定）。其余模式（NONE=1 等）不看 hudless ⇒
+//   宿主 prep 侧可跳过整条 HUDless 重建（真机实测 hud=2.0~5.5ms/批纯浪费）。
+bool own_presenter_wants_hudless(const OwnPresenter* p) {
+    return p != nullptr && (p->uiMode == 0u || p->uiMode == 4u);
+}
+
+// ★ 2026-12-15（动态 k）：只改下次 Execute/present 的插值张数（不重建 context/资源）。
+//   容量在 create 时按 capInterp 分配（默认至少 3 张 = 支持 k≤4）；超出会被 clamp 到 cap。
+bool own_presenter_set_k(OwnPresenter* p, unsigned k) {
+    if (p == nullptr) { return false; }
+    const unsigned cap_k = (p->capInterp >= 1u) ? (p->capInterp + 1u) : p->k;
+    if (k < 2u) { k = 2u; }
+    const bool clamped = (k > cap_k);
+    if (clamped) { k = cap_k; }
+    if (k != p->k) {
+        std::printf("[own] set_k %u -> %u (interp=%u, cap_k=%u)\n",
+                    p->k, k, k - 1u, cap_k);
+        std::fflush(stdout);
+        p->k = k;
+    }
+    return !clamped;
+}
+
 // ★★ 2026-12-14：1X 只呈现真实帧（低延迟）。只在状态真的变化时打一行日志。
 void own_presenter_set_real_only(OwnPresenter* p, bool on) {
     if (p == nullptr || p->realOnly == on) { return; }
@@ -2019,6 +2272,11 @@ void own_presenter_set_real_only(OwnPresenter* p, bool on) {
                 on ? "REAL-ONLY (single present/frame)" : "FG batch",
                 on ? p->k : 1u, on ? 1u : p->k);
     std::fflush(stdout);
+}
+
+
+void own_presenter_set_force_self_pair(OwnPresenter* p, bool on) {
+    if (p != nullptr) { p->forceSelfPair = on; }
 }
 
 }  // namespace mgpu::host

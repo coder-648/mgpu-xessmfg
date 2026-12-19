@@ -15,7 +15,7 @@
 
 #include <stdint.h>
 
-#define MGPU_PRODUCER_VERSION      5u
+#define MGPU_PRODUCER_VERSION      6u
 #define MGPU_PRODUCER_DLL_NAME     L"xess_mfg_producer.dll"
 #define MGPU_PRODUCER_API_EXPORT   "MgpuProducerGetApi"
 
@@ -73,6 +73,13 @@ typedef struct MgpuProducerApi
     // 这是**追加**字段：老 producer 没有它（fakerFG 检查 version >= 5），消费者
     // 也不会相信一个没人写过的 fg_valid，行为退回 0.1.76。
     void (*set_game_fg)(int enabled);
+
+    // v6: 帧首标记。fakerFG 的 ExecuteCommandLists 观察者在本帧**第一次** ECL 之前调用
+    // 它一次（只提交一条只含 EndQuery 的 mini-list，不改游戏 list、不改参数、不改状态）。
+    // 生产端据此把"每帧 GPU 忙时"括起来：busy = ts_end(Present 后) - ts_begin(帧首)。
+    // 这个量对 credit 免疫（节流只让 GPU 在帧间空转），是能力区间的 hi 的来源。
+    // 老 producer 没有它（fakerFG 检查 version >= 6），能力区间不发布。
+    void (*frame_begin)(void* queue);
 } MgpuProducerApi;
 
 typedef MgpuProducerApi* (MGPU_PRODUCER_CALL* MgpuProducerGetApiFn)(uint32_t min_version,

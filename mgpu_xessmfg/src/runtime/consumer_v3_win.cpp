@@ -1255,6 +1255,8 @@ void thread_present(V2Ctx& c) {
                             ud.Format = DXGI_FORMAT_R10G10B10A2_UNORM;
                             ud.SampleDesc.Count = 1;
                             ud.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+                            // typed 解码写 UAV：缺这个 flag 会在 Execute 时报 INVALID_CALL
+                            ud.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
                             D3D12_HEAP_PROPERTIES hp{}; hp.Type = D3D12_HEAP_TYPE_DEFAULT;
                             hp.CreationNodeMask = 1; hp.VisibleNodeMask = 1;
                             (void)c.dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &ud,

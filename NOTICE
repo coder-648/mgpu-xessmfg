@@ -33,6 +33,33 @@ Copyright (C) 2026 bilibili夕阳虹舞
    src/xefg_unlock.h 里那六个字节补丁的位置与改法出自它（含 "fg_keep_2x_model"
    的做法）。本仓库只沿用了这些**事实性偏移量与改法**，没有拷贝它的代码。
 
+   例外（2026-12-08）：`mgpu_xessmfg/include/mgpu/runtime/flip_buffer_clock.h`
+   **移植**了它的 source/native/xess/sdk_pacing_meter.h（JitterBufferClock /
+   GatePassLead / WaitMargin，即 flip queue 的抖动缓冲时钟），按 MIT 条款在
+   该文件头保留了版权与许可声明；对应单测
+   `mgpu_xessmfg/tests/test_flip_buffer_clock.cpp` 亦按上游
+   tests/xemfg_standalone/flip_queue_tests.cpp 的用例重写。
+
+   同日的 `mgpu_xessmfg/src/fg/flip_queue_win.cpp`（flip queue 闸门：Signal/Wait 排在
+   SDK 的 presentation queue 上 + meter 线程开闸 + 看门狗）与
+   `mgpu_xessmfg/include/mgpu/runtime/flip_batch.h`（批次身份判定）同样**移植自**
+   source/native/xess/sdk_pacing.cpp 的 QueueThread / GateBeforePresent / GateLead，
+   许可与归属同上。分析与取舍见 docs/findings/FLIP_QUEUE_MFG_UNLOCKER.md。
+
+   2026-12-08（路线 A，**不再是移植，而是原样编译上游**）：`mgpu_xessmfg` 新增 CMake 库
+   `mfg_pacing`，把上游 `source/native/xess/sdk_pacing.cpp`（V1.7.3，MIT）**一字不改**
+   编进 `mgpu_consumer` / `mgpu_consumer_v3` / `mgpu_vrr_host`，另链它需要的纯头文件
+   （`sdk_pacing_meter.h` / `latency_pacing.h` / `cadence_stats.h` / `pacing_trace.h` /
+   `pacing_diag.h` / `xess_policy.h` / `overlay_*.h` / `adapter_vendor_kmt.h` /
+   `diagnostic_paths.h` / `latency_probe.h`）。上游缺的 5 个链接符号由我们自己的
+   `mgpu_xessmfg/src/fg/mfg_compat_win.cpp` 提供（日志/模块身份/output 计数），
+   调用点在 `mgpu_xessmfg/src/fg/mfg_pacing_host_win.cpp`。
+   上游源码**不在本仓库内分发**，按 docs/ops/DEPENDENCIES.md 获取
+   （`third_party/MFG-Unlocker-main/`；CMake 变量 `MGPU_MFG_NATIVE_ROOT` 指定）。
+   没有该树时 CMake 只给一条 WARNING，`MGPU_HAVE_MFG_PACING` 不定义，门面编译为空操作，
+   构建与行为回到自研 flip queue。设计与验收见
+   docs/design/ROUTE_A_MFG_NATIVE_COMPAT_PLAN.md 与 docs/findings/ROUTE_A_UPSTREAM.md。
+
 3) JSON for Modern C++ (nlohmann/json) 3.12.0             MIT
    https://github.com/nlohmann/json
    Copyright (C) 2013-2025 Niels Lohmann

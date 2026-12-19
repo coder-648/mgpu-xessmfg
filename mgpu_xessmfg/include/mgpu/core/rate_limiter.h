@@ -39,10 +39,20 @@ public:
     void commit(uint64_t now) {
         if (tick_ == 0) return;
         next_ += tick_;
-        // 迟到（游戏卡顿/抖动后）：默认把相位推到现在(允许恰好一帧追回)；
-        // **anti_burst** 时改成 now+tick —— 迟到后必须等满一个 tick 才放下一帧，
-        // 交付率永不低于 tick(永不快于目标)，消除"卡顿后连发"导致的速率冲高。
-        if (next_ < now) next_ = anti_burst_ ? (now + tick_) : now;
+        // 迟到（游戏卡顿/抖动后）两种策略：
+        //   anti_burst（推荐，v4 默认）：**保持相位、整格跳过** —— next 前进到
+        //     "第一个晚于 now 的网格槽"，相位 (mod tick) 不变。这样绝对网格
+        //     不会被一次迟到冲掉，也不会 burst。
+        //     ★ 2026-12-10：旧实现是 `next = now + tick`，把相位重置到"现在"，
+        //     每次迟到都丢一段相位 ⇒ 生产者与面板的网格缓慢错开 ⇒ 偶发双长间隔。
+        //   否则（anti_burst=false）：追回到 now（允许恰好一帧补回，旧语义）。
+        if (next_ < now) {
+            if (anti_burst_) {
+                next_ += ((now - next_) / tick_ + 1ull) * tick_;
+            } else {
+                next_ = now;
+            }
+        }
     }
 
     // 抗突发：卡顿后不补发(等满一个 tick)。默认关以保持既有精确节拍语义。

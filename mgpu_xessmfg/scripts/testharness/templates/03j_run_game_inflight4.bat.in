@@ -1,0 +1,22 @@
+@echo off
+rem ============================================================================
+rem  03j: game side for the LAST supply-jitter experiment -- credit inflight 2 -> 4
+rem
+rem  Why: with MGPU_INFLIGHT=0 the gate derives inflight from link latency:
+rem      inflight = clamp(1 + ceil(link / (k*vblank)), 2, 6)  ->  link ~1.6ms -> 2
+rem  inflight=2 means the producer must wait for an ack almost every batch, and the
+rem  legitimate wait IS one batch (33ms). Any ack jitter then either waits ~50ms
+rem  (timeout -> frame dropped) or slips -> measured: in dips to 23.7-28.4,
+rem  out_meas to 25.2, flip to 108.6, flipD-pDx up to +25/s.
+rem  inflight=4 gives 2 extra batches of slack: the producer runs ahead and stops
+rem  waiting per batch. Cost: ~2 batches (~66ms) more end-to-end latency.
+rem
+rem  A/B: run the SAME consumer (96g_v4_final.bat) after starting with 03f vs 03j.
+rem  Judge by: in min / out_meas min / flip min / flipD-pDx seconds with >0.
+rem ============================================================================
+setlocal EnableExtensions
+set "MGPU_CREDIT=1"
+set "MGPU_PACE_HEADROOM=0"
+set "MGPU_INFLIGHT=4"
+echo [03j] CREDIT=1 HEADROOM=0 INFLIGHT=4  (expect: in min >= 29.5, out_meas min >= 29.5)
+call "%~dp003_run_game.bat"

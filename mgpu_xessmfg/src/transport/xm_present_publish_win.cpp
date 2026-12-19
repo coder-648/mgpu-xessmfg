@@ -225,6 +225,42 @@ bool publish_frame(uint32_t slot, uint64_t published_val,
         return false;
     }
 
+    // ★ 2026-12-16（配对协议版本化）：生产者按消费者选定的配对协议交互。
+    //   v2（WGC-anchor + watermark）：若本帧 seq 超出消费者水位窗口，不发布（跳过这一帧的 publication，消费者侧 miss 会重锚水位；
+    //   而 marker/序号仍与颜色同步）。v1 不限发（producer_allow_publish 恒 true）。
+    {
+        const uint32_t eff_proto = (g_c != nullptr && g_c->pair_proto != 0u)
+                                       ? g_c->pair_proto : mgpu::fg::xm::tx::pair_spec().protocol;
+        const uint32_t eff_flags = (g_c != nullptr && g_c->pair_proto != 0u)
+                                       ? g_c->pair_flags : mgpu::fg::xm::tx::pair_spec().flags;
+        const mgpu_pair_proto::IPairProtocol* pp = mgpu_pair_proto::find_protocol(eff_proto);
+        if (pp != nullptr && g_c != nullptr) {
+            const uint32_t nsl = (g_c->slots != 0u) ? g_c->slots : 1u;
+            if (!pp->producer_allow_publish(g_seq, g_c->pair_watermark_key, nsl, eff_flags)) {
+                static uint64_t s_gated = 0ull, s_reported = 0ull;
+                ++s_gated;
+                g_pending.valid = false;
+                g_patch_on_title = false;
+                g_rec_slot_valid = false;
+                g_patch_pending = false;
+                // 上进 g_seq：下一帧 marker/publication 序号保持同步（本帧的 publication 被主动丢弃）。
+                ++g_seq;
+                if (s_gated - s_reported >= 60ull) {
+                    s_reported = s_gated;
+                    char b2[176];
+                    std::snprintf(b2, sizeof(b2),
+                                  "present: pair v2 watermark gate -> skip publish (seq=%llu wm=%llu slots=%u gated=%llu)",
+                                  static_cast<unsigned long long>(g_seq - 1ull),
+                                  static_cast<unsigned long long>(g_c->pair_watermark_key),
+                                  nsl, static_cast<unsigned long long>(s_gated));
+                    dbg(b2);
+                }
+                metrics_log_1s(false);
+                return false;
+            }
+        }
+    }
+
     // ⑤ 发布元数据：**先写**（frame_id 在记录时定，qpc_ms 保持 Evaluate 时刻）。
     //    13 §13.8 / 验证版 4725-4727：消费端一旦看到槽 fence 完成，`frames[slot]`
     //    必须已经是这一帧的内容；顺序颠倒会让它读到上一帧的相机/抖动（抖一帧）。
@@ -243,6 +279,7 @@ bool publish_frame(uint32_t slot, uint64_t published_val,
     else                 { g_meta.flags &= ~xm::kFrameHasUi; }
     g_meta.published      = published_val;   // 0 = 本帧没有可读槽（mode 0）
     g_c->frames[slot]     = g_meta;
+    g_last_pub_ms = static_cast<uint64_t>(GetTickCount64());
     g_c->frames_published = g_seq;          // head（12.5 验收：head 单调增长）
     MemoryBarrier();
 

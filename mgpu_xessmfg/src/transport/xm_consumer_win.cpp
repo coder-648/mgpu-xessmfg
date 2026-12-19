@@ -14,6 +14,7 @@
 #include "mgpu/transport/acquire_policy.h"   // 26.12：acquire_next 的纯逻辑策略
 #include "mgpu/transport/xm_session.h"
 #include "mgpu/transport/xm_transport.h"   // ★ 传输协议：流描述里的 lane
+#include "mgpu/transport/shared_fence_wait.h"  // ★ 2026-12-19 P0：跨卡 fence 不用 GetCompletedValue
 
 namespace mgpu::fg {
 
@@ -86,6 +87,9 @@ bool XmConsumer::open_slots() {
     const uint64_t dh_off = c_->streams[xm::kStreamHudless].offset;
     const uint64_t dh_sz = c_->streams[xm::kStreamHudless].slot_size;
     const auto dhf = static_cast<DXGI_FORMAT>(c_->streams[xm::kStreamHudless].format);
+    // ★ 2026-12-16（颜色流协议 stream）：槽位 3（历史 HUDless）承载颜色 raw buffer。
+    const uint32_t col_n = c_->streams[xm::kStreamHudless].slots;
+    if (col_.size() != col_n) { col_.resize(col_n); }
     for (uint32_t s = 0; s < slots_; ++s) {
         if (!mv_[s]) {
             // §27.7 MV 也可能是码流 BUFFER（producer 用 MGPU_CODEC=1 时）
@@ -144,6 +148,19 @@ bool XmConsumer::open_slots() {
             }
         }
         if (dh_sz != 0 && s < dh_n && !dh_[s]) { (void)place(dh_off + static_cast<uint64_t>(s) * dh_sz, dhf, dh_[s]); }
+        // ★ 颜色流槽（raw buffer；跨卡共享堆上的 BUFFER）
+        if (col_n != 0u && s < col_n && !col_[s] && dh_sz != 0ull) {
+            D3D12_RESOURCE_DESC bd{};
+            bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+            bd.Width = dh_sz; bd.Height = 1; bd.DepthOrArraySize = 1; bd.MipLevels = 1;
+            bd.Format = DXGI_FORMAT_UNKNOWN; bd.SampleDesc.Count = 1;
+            bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+            bd.Flags = D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER |
+                       D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+            (void)dev_->CreatePlacedResource(heap_.Get(),
+                dh_off + static_cast<uint64_t>(s) * dh_sz, &bd,
+                D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&col_[s]));
+        }
         if (!fwd_[s] && proc != nullptr) {
             HANDLE src = reinterpret_cast<HANDLE>(static_cast<uintptr_t>(c_->fence_forward[s]));
             HANDLE dup = nullptr;
@@ -196,16 +213,17 @@ bool XmConsumer::init(ID3D12Device* device, const wchar_t* /*name*/) {
     //   `L<n>` 字段逐项比对即可确认协议一致。
     {
         char b[288]; size_t used = 0u;
-        const char* nm[3] = { "mv", "dp", "ui" };
-        for (uint32_t i = 0; i < 3u && used < sizeof(b); ++i) {
+        const char* nm[4] = { "mv", "dp", "ui", "colour" };
+        for (uint32_t i = 0; i < 4u && used < sizeof(b); ++i) {
             const xm::XmStreamShared& ss = c_->streams[i];
             const uint32_t proto = (ss.lane == 1u || ss.lane == 2u || ss.lane == 5u) ? 1u
-                                 : (ss.lane == 3u || ss.lane == 4u) ? 2u : 0u;
+                                 : (ss.lane == 3u || ss.lane == 4u) ? 2u
+                                 : (ss.lane == 6u) ? 4u : 0u;
             const uint32_t impl = (ss.lane == 2u) ? 1u : (ss.lane == 5u ? 2u : 0u);
             const int w = std::snprintf(b + used, sizeof(b) - used,
                                         "%s(p%u i%u %ux%u sl%u L%u)%s", nm[i], proto, impl,
                                         ss.width, ss.height, ss.slots, ss.lane,
-                                        (i + 1u < 3u) ? " " : "");
+                                        (i + 1u < 4u) ? " " : "");
             if (w <= 0) { break; }
             used += static_cast<size_t>(w);
         }
@@ -260,8 +278,57 @@ bool XmConsumer::init(ID3D12Device* device, const wchar_t* /*name*/) {
     return true;
 }
 
+void XmConsumer::pair_select(const mgpu_pair_proto::PairProtocolSpec& spec) {
+    pair_spec_ = spec;
+    if (!mgpu_pair_proto::valid_spec(pair_spec_)) {
+        pair_spec_ = mgpu_pair_proto::default_spec(mgpu_pair_proto::kPairProtoV1);
+    }
+    const uint32_t caps = (c_ != nullptr) ? c_->pair_proto_caps : 0u;
+    // 能力协商：生产者明确声明不支持所选协议时降级到 v1。
+    if (pair_spec_.protocol == mgpu_pair_proto::kPairProtoV2 && caps != 0u &&
+        (caps & mgpu_pair_proto::kPairCapV2) == 0u) {
+        char b[96]; mgpu_pair_proto::format_spec(pair_spec_, b, sizeof(b));
+        std::printf("[pair-proto] producer caps=0x%X lack v2 -> fallback v1 (requested %s)\n",
+                    caps, b);
+        pair_spec_ = mgpu_pair_proto::default_spec(mgpu_pair_proto::kPairProtoV1);
+    }
+    if (c_ != nullptr) {
+        c_->pair_proto_ver = pair_spec_.version;
+        c_->pair_proto     = pair_spec_.protocol;
+        c_->pair_flags     = pair_spec_.flags;
+        c_->pair_watermark_key   = 0ull;
+        c_->pair_watermark_seq12 = 0u;
+        c_->pair_watermark_ms12  = 0u;
+        c_->pair_stat_miss = 0ull;
+        c_->pair_stat_reanchor = 0ull;
+        MemoryBarrier();
+    }
+    char b[96]; mgpu_pair_proto::format_spec(pair_spec_, b, sizeof(b));
+    std::printf("[pair-proto] consumer selected %s caps=0x%X effective_proto=%u\n",
+                b, caps, pair_spec_.protocol);
+    std::fflush(stdout);
+}
+
+void XmConsumer::pair_update_watermark(uint64_t key, uint32_t seq12, uint32_t ms12,
+                                       bool reanchor) {
+    if (c_ == nullptr) { return; }
+    if (reanchor) {
+        ++c_->pair_stat_reanchor;
+    } else if (key != 0ull) {
+        c_->pair_watermark_key = key;
+        c_->pair_watermark_seq12 = seq12;
+        c_->pair_watermark_ms12 = ms12;
+    }
+    if (key != 0ull && reanchor) {
+        c_->pair_watermark_key = key;
+        c_->pair_watermark_seq12 = seq12;
+        c_->pair_watermark_ms12 = ms12;
+    }
+    MemoryBarrier();
+}
+
 void XmConsumer::shutdown() {
-    mv_.clear(); dp_.clear(); fwd_.clear(); ui_.clear(); dh_.clear();
+    mv_.clear(); dp_.clear(); fwd_.clear(); ui_.clear(); dh_.clear(); col_.clear();
     for (int i = 0; i < 4; ++i) { mv_local_[i].Reset(); depth_local_[i].Reset(); }
     if (c_ != nullptr) { UnmapViewOfFile(c_); c_ = nullptr; }
     if (map_ != nullptr) { CloseHandle(map_); map_ = nullptr; }
@@ -301,7 +368,8 @@ bool XmConsumer::acquire(uint32_t& out_slot, uint64_t& out_seq, uint32_t& out_fr
         // 只取“GPU 拷贝已经完成”的槽：published 在 Signal 之后写入，fence 未必完成。
         // 阻塞等待会把 consumer 主循环钉到游戏帧率（实测 heavy 10-22ms）。
         ID3D12Fence* f = (s < fwd_.size()) ? fwd_[s].Get() : nullptr;
-        if (f != nullptr && fr.published != 0ull && f->GetCompletedValue() < fr.published) {
+        if (f != nullptr && fr.published != 0ull &&
+            !shared_fence_completed(f, fr.published)) {
             continue;
         }
         best_key = fr.frame_key; best = s;
@@ -312,6 +380,23 @@ bool XmConsumer::acquire(uint32_t& out_slot, uint64_t& out_seq, uint32_t& out_fr
     return true;
 }
 
+bool XmConsumer::acquire_fifo(uint32_t& out_slot, uint64_t& out_seq, uint32_t& out_frame_id) {
+    if (c_ == nullptr || slots_ == 0) { return false; }
+    if (c_->frames_published == 0ull && last_ != 0ull) { last_ = 0ull; }
+    uint32_t best = 0xFFFFFFFFu; uint64_t best_key = 0ull;
+    for (uint32_t s = 0; s < slots_; ++s) {
+        const xm::XmFrameShared& fr = c_->frames[s];
+        if (fr.published == 0u || fr.frame_key <= last_) { continue; }
+        ID3D12Fence* f = (s < fwd_.size()) ? fwd_[s].Get() : nullptr;
+        if (f != nullptr && fr.published != 0ull &&
+            !shared_fence_completed(f, fr.published)) { continue; }
+        if (best == 0xFFFFFFFFu || fr.frame_key < best_key) { best_key = fr.frame_key; best = s; }
+    }
+    if (best == 0xFFFFFFFFu) { return false; }
+    out_slot = best; out_seq = best_key; out_frame_id = c_->frames[best].frame_id;
+    last_ = best_key;
+    return true;
+}
 bool XmConsumer::acquire_any(uint32_t& out_slot, uint64_t& out_seq, uint32_t& out_frame_id) {
     if (c_ == nullptr || slots_ == 0) { return false; }
     if (c_->frames_published == 0ull && last_ != 0ull) { last_ = 0ull; }
@@ -321,6 +406,10 @@ bool XmConsumer::acquire_any(uint32_t& out_slot, uint64_t& out_seq, uint32_t& ou
         const xm::XmFrameShared& fr = c_->frames[s];
         if (fr.published != 0u && fr.frame_key > max_key_) { max_key_ = fr.frame_key; }
         if (fr.published == 0u || fr.frame_key <= last_) { continue; }
+        {
+            ID3D12Fence* f = (s < fwd_.size()) ? fwd_[s].Get() : nullptr;
+            if (f != nullptr && !shared_fence_completed(f, fr.published)) { continue; }
+        }
         // fifo_：取**最旧的**未消费 publication（key 递增，跳过数 -> 0）；
         // 默认：取最新（v1 行为；延迟最低但会跳过中间帧，26.14-2 禁止）。
         if (best == 0xFFFFFFFFu ||
@@ -337,6 +426,8 @@ bool XmConsumer::acquire_any(uint32_t& out_slot, uint64_t& out_seq, uint32_t& ou
                 const xm::XmFrameShared& fr = c_->frames[s];
                 if (fr.published != 0u && fr.frame_key > max_key_) { max_key_ = fr.frame_key; }
                 if (fr.published != 0u && fr.frame_key != 0ull && fr.frame_key > best_key) {
+                    ID3D12Fence* f = (s < fwd_.size()) ? fwd_[s].Get() : nullptr;
+                    if (f != nullptr && !shared_fence_completed(f, fr.published)) { continue; }
                     best_key = fr.frame_key; best = s;
                 }
             }
@@ -359,7 +450,14 @@ bool XmConsumer::acquire_next(uint32_t& out_slot, uint64_t& out_seq, uint32_t& o
     bool     pres[xm::kMaxSlots]{};
     uint64_t lmax = 0ull;   // 本帧环里现存 key 的最大值（最新发布）
     for (uint32_t s = 0; s < n; ++s) {
-        pres[s] = (c_->frames[s].published != 0u);
+        bool ready = (c_->frames[s].published != 0u);
+        if (ready) {
+            ID3D12Fence* f = (s < fwd_.size()) ? fwd_[s].Get() : nullptr;
+            if (f != nullptr && !shared_fence_completed(f, c_->frames[s].published)) {
+                ready = false;
+            }
+        }
+        pres[s] = ready;
         keys[s] = pres[s] ? c_->frames[s].frame_key : 0ull;
         if (pres[s] && keys[s] > max_key_) { max_key_ = keys[s]; }
         if (pres[s] && keys[s] > lmax) { lmax = keys[s]; }
@@ -425,18 +523,29 @@ PairHit XmConsumer::pair(const PairQuery& q) const {
 }
 
 ID3D12Fence* XmConsumer::fence(uint32_t slot) const { return (slot < fwd_.size()) ? fwd_[slot].Get() : nullptr; }
+
+bool XmConsumer::peek_latest_ready(uint32_t& out_slot) const {
+    if (c_ == nullptr || slots_ == 0u) { return false; }
+    uint32_t best = 0xFFFFFFFFu;
+    uint64_t best_key = 0ull;
+    for (uint32_t s = 0; s < slots_; ++s) {
+        const xm::XmFrameShared& fr = c_->frames[s];
+        if (fr.published == 0ull) { continue; }
+        ID3D12Fence* f = (s < fwd_.size()) ? fwd_[s].Get() : nullptr;
+        if (f != nullptr && !shared_fence_completed(f, fr.published)) { continue; }
+        if (best == 0xFFFFFFFFu || fr.frame_key > best_key) { best_key = fr.frame_key; best = s; }
+    }
+    if (best == 0xFFFFFFFFu) { return false; }
+    out_slot = best;
+    return true;
+}
 uint64_t XmConsumer::fence_value(uint32_t slot) const { return (c_ && slot < slots_) ? c_->frames[slot].published : 0ull; }
 
 bool XmConsumer::wait_ready(uint32_t slot) const {
     ID3D12Fence* f = fence(slot);
     const uint64_t val = fence_value(slot);
     if (f == nullptr || val == 0ull) { return true; }
-    HANDLE ev = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-    if (ev == nullptr) { return true; }
-    f->SetEventOnCompletion(val, ev);
-    WaitForSingleObject(ev, 1000);
-    CloseHandle(ev);
-    return true;
+    return shared_fence_wait(f, val, 1000u);
 }
 
 

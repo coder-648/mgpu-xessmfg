@@ -875,8 +875,15 @@ void thread_present(V2Ctx& c) {
                 c.pres_list->CopyTextureRegion(&dc, 0, 0, 0, &sc, &box);
                 const uint32_t kk_mark = c.k_live.load();
                 if (c.tag_hudless && c.hud.out != nullptr && c.ring.ui_valid(p.slot)) {
-                    if (ID3D12Resource* patch = c.ring.ui(p.slot)) {
-                        c.hud.record(c.pres_list.Get(), c.dev.Get(), static_cast<ID3D12Resource*>(p.sink), patch);
+                    // v4：patch 是无损码流 -> 先解码到本地 R10（输出尺寸），再重建 HUDless。
+                    ID3D12Resource* patch = c.ring.ui(p.slot);
+                    if (patch != nullptr && c.ring.stream_codec(mgpu::fg::xm::kStreamUi)) {
+                        patch = c.ring.decode_patch(p.slot, c.pres_list.Get())
+                                    ? c.ring.patch_local() : nullptr;
+                    }
+                    if (patch != nullptr) {
+                        c.hud.record(c.pres_list.Get(), c.dev.Get(),
+                                     static_cast<ID3D12Resource*>(p.sink), patch);
                     }
                 }
                 if (c.mark_real && c.mark_tex != nullptr && kk_mark != 0u &&

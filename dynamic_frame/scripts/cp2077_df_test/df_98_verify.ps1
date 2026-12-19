@@ -1,4 +1,4 @@
-param([string]$LogPath = '')
+﻿param([string]$LogPath = '')
 
 # ============================================================================
 #  df_98_verify.ps1 - 0.1.80 acceptance checks (no game needed)
@@ -28,8 +28,28 @@ Write-Host ('[verify] log : ' + $LogPath)
 $text = Get-Content -LiteralPath $LogPath -Raw
 
 # ---- 1. version -----------------------------------------------------------
-if ($text -match 'dynamic_frame 0\.1\.8[0-9]') { Ok 'version 0.1.8x' }
-else { Bad 'log is not 0.1.80' }
+if ($text -match 'dynamic_frame 0\.1\.(1[3-9][0-9])') { Ok 'version 0.1.1xx' }
+elseif ($text -match 'dynamic_frame 0\.1\.(8[0-9]|9[0-9]|10[0-9]|11[0-9]|12[0-9])') {
+    Info 'version 0.1.8x-0.1.12x (the 0.1.135 gate/decision log format differs - lines below may be [info] only)'
+}
+else { Bad 'log is not 0.1.80+' }
+
+# ---- 1b. v0.1.135 决策核（K_df_*）-----------------------------------------
+# 0.1.135 起 windows.jsonl 直接给决策中间量；没有它们说明读到的是旧包。
+$mroot = Join-Path $dir 'metrics'
+$wdir = Get-ChildItem -LiteralPath $mroot -Directory -ErrorAction SilentlyContinue |
+        Sort-Object LastWriteTime -Descending | Select-Object -First 1
+if ($wdir) {
+    $win = Join-Path $wdir.FullName 'windows.jsonl'
+    if (Test-Path -LiteralPath $win) {
+        $w = Get-Content -LiteralPath $win -Raw
+        if ($w -match 'K_df_c_ms' -and $w -match 'K_df_batch_ms') { Ok 'windows.jsonl has K_df_* (0.1.135 decision core)' }
+        elseif ($w -match 'K_k_pin') { Bad 'windows.jsonl is pre-0.1.135 (K_k_pin present, K_df_* missing)' }
+        else { Info 'windows.jsonl has no K_df_* (short run?)' }
+        if ($w -match '"K_df_out_min"\s*:\s*0\.85') { Ok 'out_min = 0.85 (VRR mode)' }
+        elseif ($w -match '"K_df_out_min"\s*:\s*1(\.0+)?\b') { Ok 'out_min = 1.00 (fill-panel mode)' }
+    }
+}
 
 # ---- 2. state machine -----------------------------------------------------
 if ($text -match 'df FSM OFF -> ARMED') { Ok 'OFF -> ARMED' }
@@ -121,6 +141,78 @@ else {
             Info ('K_fg_state values seen: ' + ($states -join ','))
             $flags = @(($rows | ForEach-Object { [int]$_.K_fg_flag }) | Sort-Object -Unique)
             Info ('K_fg_flag values seen: ' + ($flags -join ','))
+
+            # ---- v0.1.99: 生产端能力区间 ------------------------------------
+            if ($names -contains 'K_cap_lo_hz') {
+                Ok 'capability metrics present (K_cap_*)'
+                $bad_i2 = 0; $no_sample = 0; $hi_lt_lo = 0
+                foreach ($r in $rows) {
+                    $b = [double]$r.K_cap_busy_ms
+                    $p = [double]$r.K_cap_period_ms
+                    $lo = [double]$r.K_cap_lo_hz
+                    $hi = [double]$r.K_cap_hi_hz
+                    if ($b -le 0 -or $p -le 0 -or $lo -le 0) { $no_sample++ ; continue }
+                    # I2: busy <= period  =>  hi >= lo. 2% tolerance for p50/p90 rounding.
+                    if ($b -gt ($p * 1.02)) { $bad_i2++ }
+                    if ($hi -gt 0 -and $hi -lt ($lo * 0.98)) { $hi_lt_lo++ }
+                }
+                if ($bad_i2 -eq 0) { Ok 'I2 holds: K_cap_busy_ms <= K_cap_period_ms in every window' }
+                else { Bad ('' + $bad_i2 + ' window(s) violate I2 (busy > period) - check the frame-begin timestamps') }
+                if ($hi_lt_lo -eq 0) { Ok 'K_cap_hi_hz >= K_cap_lo_hz in every window' }
+                else { Bad ('' + $hi_lt_lo + ' window(s) report hi < lo') }
+                if ($no_sample -gt 0) {
+                    Info ('' + $no_sample + ' window(s) had no capability samples (startup or ECL hook missing)')
+                }
+                $binds = @(($rows | ForEach-Object { [int]$_.K_cap_bind }) | Sort-Object -Unique)
+                Info ('K_cap_bind values seen: ' + ($binds -join ',') + '  (1=gpu 2=cpu 3=limiter)')
+                $w = @($rows | Where-Object { $_.PSObject.Properties.Name -contains 'K_cap_wait_pct' } |
+                       ForEach-Object { [int]$_.K_cap_wait_pct })
+                if ($w.Count -gt 0) {
+                    $wmax = ($w | Measure-Object -Maximum).Maximum
+                    $wavg = [math]::Round((($w | Measure-Object -Average).Average), 1)
+                    Info ('K_cap_wait_pct avg=' + $wavg + '% max=' + $wmax + '%  (0 = we never throttle)')
+                }
+                $g = @(($rows | ForEach-Object { [int]$_.K_cap_gen }) | Sort-Object -Unique)
+                if ($g.Count -gt 1) { Ok ('K_cap_gen advances (' + $g.Count + ' distinct values)') }
+                else { Bad 'K_cap_gen never changed -> the producer is not updating cap' }
+                # v0.1.104：自由样本环（与 k 无关、无塑形）
+                if ($names -contains 'K_cap_free_hz') {
+                    $fr = @($rows | Where-Object {
+                        $_.PSObject.Properties.Name -contains 'K_cap_free_n' -and
+                        [int]$_.K_cap_free_n -ge 16 -and
+                        [double]$_.K_cap_free_age_ms -ge 0 -and
+                        [double]$_.K_cap_free_age_ms -lt 5000 })
+                    if ($fr.Count -gt 0) { Ok ('free samples available in ' + $fr.Count + '/' + $rows.Count + ' windows') }
+                    else { Info 'no window had >=16 fresh free samples (credit always binding) - probe is the only unshaped source' }
+                } else { Info 'K_cap_free_hz missing -> producer is older than 0.1.104' }
+                # v0.1.116：三个时间戳的恒等式（work + wait + outside == period）
+                if ($names -contains 'K_cap_work_ms') {
+                    $bad_id = 0; $seen = 0
+                    foreach ($r in $rows) {
+                        if (-not ($r.PSObject.Properties.Name -contains 'K_cap_work_ms')) { continue }
+                        $wk = [double]$r.K_cap_work_ms
+                        $wt = [double]$r.K_cap_wait_ms
+                        $ou = [double]$r.K_cap_outside_ms
+                        $pe = [double]$r.K_cap_period_ms
+                        if ($pe -le 0.1 -or ($wk + $wt) -le 0.05) { continue }
+                        $seen++
+                        $sum = $wk + $wt + $ou
+                        if ([math]::Abs($sum - $pe) -gt (0.12 * $pe)) { $bad_id++ }
+                    }
+                    if ($seen -eq 0) { Info 'K_cap_work_ms present but no samples (run shorter than one window?)' }
+                    elseif ($bad_id -eq 0) { Ok ('identity holds: work + wait + outside == period in ' + $seen + ' window(s)') }
+                    else { Bad ('' + $bad_id + '/' + $seen + ' window(s) break work+wait+outside == period') }
+                    $wk = @($rows | Where-Object { $_.PSObject.Properties.Name -contains 'K_cap_work_ms' } |
+                            ForEach-Object { [double]$_.K_cap_work_ms })
+                    if ($wk.Count -gt 0) {
+                        $med = ($wk | Sort-Object)[[int]($wk.Count / 2)]
+                        Info ('K_cap_work_ms median=' + [math]::Round($med, 2) + ' ms -> render-card work_' +
+                              [math]::Round($(if ($med -gt 0.05) { 1000.0 / $med } else { 0 }), 1) + ' Hz')
+                    }
+                }
+            } else {
+                Bad 'no K_cap_* metrics: consumer/producer is not 0.1.99, or the run had no --report/metrics'
+            }
         }
     }
 }
@@ -139,6 +231,14 @@ if (Test-Path -LiteralPath $fgLog) {
     } elseif ($fg -match 'handed the game XeFG.s swap chain') {
         Bad 'fakerFG still REPLACES the title swap chain (old build, or OwnSwapchain=2)'
     } else { Info 'no swap chain decision line in the fakerFG log' }
+    # v0.1.99：能力区间需要帧首时间戳 -> ExecuteCommandLists 观察者。
+    if ($fg -match 'capability hooks - ExecuteCommandLists observer') {
+        Ok 'fakerFG: ECL observer installed (frame-begin GPU timestamps)'
+    } elseif ($fg -match 'cap ECL hook failed') {
+        Bad 'fakerFG: the ExecuteCommandLists hook FAILED - K_cap_hi will be missing (interval falls back to lo)'
+    } else {
+        Info 'no "capability hooks" line in the fakerFG log (old fakerFG build?)'
+    }
 } else { Info ('no ' + $fgLog) }
 # df-gate 是 **producer** 打印的（fakerFG 只负责在 set_options 时调用它的入口）。
 if (Test-Path -LiteralPath $prLog) {

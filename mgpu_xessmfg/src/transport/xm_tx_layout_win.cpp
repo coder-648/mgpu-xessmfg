@@ -351,10 +351,25 @@ bool ensure_slots_impl(uint32_t w, uint32_t h, DXGI_FORMAT mvf, DXGI_FORMAT df,
     // P2-9：几何/槽数由 stream_plan 决定（16 槽、UI 短环、needs_rebuild 可见）。
     xm::LayoutRequest lreq{};
     lreq.transport_slots = slots;
-    lreq.ui_slots = 4;
-    lreq.ui_patch = g_ui_patch;
+    // ★ 2026-12-15（协议驱动）：消费者计划里 ui 流标了 kStreamFlagOff ⇒ 不建 UI 槽、不合成。
+    const bool ui_off_plan = mgpu::fg::xm::tx::plan_ready() &&
+        mgpu::fg::xm::stream_off(mgpu::fg::xm::tx::spec(mgpu::fg::xm::kStreamUi));
+    lreq.ui_slots = ui_off_plan ? 0u : 4u;
+    lreq.ui_patch = g_ui_patch && !ui_off_plan;
     lreq.mv_percent = g_mv_percent;
     lreq.depth_percent = g_depth_percent;
+    // ★ 2026-12-16（颜色流协议）：消费者选了 kSpStream 才建颜色槽（raw buffer）。
+    const bool colour_stream_plan = mgpu::fg::xm::tx::plan_ready() &&
+                                    mgpu::fg::xm::tx::proto_is_colour_stream();
+    uint32_t colour_slots_req = 16u;
+    if (colour_stream_plan) {
+        const auto& cs = mgpu::fg::xm::tx::spec(mgpu::fg::xm::kStreamColour);
+        if (cs.slots >= 2u && cs.slots <= xm::kMaxSlots) {
+            colour_slots_req = cs.slots;
+        }
+    }
+    lreq.colour_enabled = colour_stream_plan;
+    lreq.colour_slots = colour_slots_req;
     lreq.codec_depth = codec_depth;
     g_layout = xm::plan_layout(w, h, lreq);
     if (!g_layout.ok) {
@@ -490,7 +505,19 @@ bool ensure_slots_impl(uint32_t w, uint32_t h, DXGI_FORMAT mvf, DXGI_FORMAT df,
     const uint64_t mv_off = align_up(xm::align64k(xm::kDataStart), al_mv);
     const uint64_t dp_off = align_up(mv_off + slots * mv_slot, al_dp);
     const uint64_t ui_off = align_up(dp_off + slots * dp_slot, al_ui);
-    const uint64_t total   = codec_ui ? (ui_off + ui_slots_eff * ui_slot) : ui_off;
+    const uint64_t ui_end = codec_ui ? (ui_off + ui_slots_eff * ui_slot) : ui_off;
+    // ★ 2026-12-16（颜色流协议）：颜色槽 = raw buffer（按 8B/px 上限预留：HDR FP16 后缓冲）；
+    //   2026-12-19：原来是 4B/px —— CP2077 HDR 下 backbuffer 是 R16G16B16A16_FLOAT(8B/px)，
+    //   4B/px 的槽装不下 ⇒ CopyTextureRegion 越界 ⇒ device removed 0x887A0001。
+    const bool colour_on = colour_stream_plan && g_layout.streams[mgpu::fg::kPlanColour].slots != 0u;
+    const uint32_t col_slots = colour_on ? g_layout.streams[mgpu::fg::kPlanColour].slots : 0u;
+    const bool colour_fr = colour_on && mgpu::fg::xm::tx::colour_stream_is_fr();   // ★ R10 无损码流
+    auto pitch256c = [](uint32_t wpx) { return (wpx * 8u + 255u) & ~255u; };
+    const uint64_t col_slot = !colour_on ? 0ull
+        : (colour_fr ? xm::align64k(mgpu::fg::FrCodecGpu::bytes(g_patch_w, g_patch_h))
+                     : xm::align64k(static_cast<uint64_t>(pitch256c(g_patch_w)) * g_patch_h + 256ull));
+    const uint64_t col_off = align_up(ui_end, 65536ull);
+    const uint64_t total   = colour_on ? (col_off + col_slots * col_slot) : ui_end;
     {
         char ab[160];
         std::snprintf(ab, sizeof(ab), "slots: align mv=%llu dp=%llu ui=%llu slot mv=%llu dp=%llu",
@@ -514,6 +541,8 @@ bool ensure_slots_impl(uint32_t w, uint32_t h, DXGI_FORMAT mvf, DXGI_FORMAT df,
     // ---- 形态声明（13 §13.8）：能力 + 是否降级，先写；magic 最后写 ----
     g_c->codec_required = 1u;
     g_c->degraded = canonical ? 0u : 1u;
+    // ★ 2026-12-16（配对协议版本化）：生产者声明支持的配对协议能力（v1/v2+水位+重锚）。
+    g_c->pair_proto_caps = mgpu_pair_proto::kPairCapAll;
     {
         char lb[160];
         std::snprintf(lb, sizeof(lb), "layout: ctl=%zu frame=%zu puboff=%zu",
@@ -557,12 +586,17 @@ bool ensure_slots_impl(uint32_t w, uint32_t h, DXGI_FORMAT mvf, DXGI_FORMAT df,
     g_c->streams[xm::kStreamUi].codec = codec_ui ? 1u : 0u;
     g_c->streams[xm::kStreamUi].lane =
         mgpu::fg::xm::plan_lane(mgpu::fg::xm::tx::spec(mgpu::fg::xm::kStreamUi));
-    g_c->streams[xm::kStreamHudless].offset = 0;
-
-    g_c->streams[xm::kStreamHudless].slot_size = dh_slot;
-    g_c->streams[xm::kStreamHudless].slot_w = w; g_c->streams[xm::kStreamHudless].slot_h = h;
-    g_c->streams[xm::kStreamHudless].slots = 0; g_c->streams[xm::kStreamHudless].width = w;
-    g_c->streams[xm::kStreamHudless].height = h; g_c->streams[xm::kStreamHudless].format = (uint32_t)DXGI_FORMAT_R10G10B10A2_UNORM;
+    // ★ 2026-12-16（颜色流协议）：控制槽位 3（历史 HUDless）改为承载 **colour 流**。
+    g_c->streams[xm::kStreamHudless].offset = colour_on ? col_off : 0ull;
+    g_c->streams[xm::kStreamHudless].slot_size = colour_on ? col_slot : 0ull;
+    g_c->streams[xm::kStreamHudless].slot_w = g_patch_w; g_c->streams[xm::kStreamHudless].slot_h = g_patch_h;
+    g_c->streams[xm::kStreamHudless].slots = col_slots;
+    g_c->streams[xm::kStreamHudless].width = g_patch_w;
+    g_c->streams[xm::kStreamHudless].height = g_patch_h;
+    g_c->streams[xm::kStreamHudless].format = static_cast<uint32_t>(DXGI_FORMAT_B8G8R8A8_UNORM); // 首帧由 submit 更新为真实 bb 格式
+    g_c->streams[xm::kStreamHudless].codec = colour_on ? (colour_fr ? 1u : 2u) : 0u;   // 1=fr codec / 2=raw
+    g_c->streams[xm::kStreamHudless].lane =
+        mgpu::fg::xm::plan_lane(mgpu::fg::xm::tx::spec(mgpu::fg::xm::kStreamColour));
     // ---- canonical 硬门槛（13 §13.8）----
     //   码流 PSO 起不来 / patch 流没地方放 → **直接声明不支持**。
     //   anchor 也要发布：消费端只有打开数据映射才能读到 reason，否则它只会看到"没帧"。
@@ -577,7 +611,7 @@ bool ensure_slots_impl(uint32_t w, uint32_t h, DXGI_FORMAT mvf, DXGI_FORMAT df,
         //   双卡链路还能省掉 synth+encode+transport+decode+unblend 一整条流。
         //   原来这里无条件要求 patch 槽，`MGPU_UI_PATCH=0` 会让**整个传输**判不支持
         //   （真机症状：slots_state=-1 ⇒ frames[] 元数据全 0 ⇒ 消费者配不上 ⇒ Execute 恒 -4）。
-        if (g_ui_patch && (!ui_on || ui_slots == 0u)) {
+        if (g_ui_patch && !ui_off_plan && (!ui_on || ui_slots == 0u)) {
             declare_unsupported(xm::kXmUnsupportedNoPatch);
             publish_anchor(data_name, w, h, slots);
             return false;
@@ -683,6 +717,22 @@ bool ensure_slots_impl(uint32_t w, uint32_t h, DXGI_FORMAT mvf, DXGI_FORMAT df,
                         &rd, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&g_slot[i].dh)))) {
                     dbg("slots: place hudless fail"); return false;
                 }
+            }
+        }
+        // ★ 2026-12-16（颜色流协议）：颜色短环（i < col_slots）的共享 raw buffer 槽。
+        if (colour_on && i < col_slots) {
+            D3D12_RESOURCE_DESC cbd{};
+            cbd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+            cbd.Width = col_slot; cbd.Height = 1; cbd.DepthOrArraySize = 1; cbd.MipLevels = 1;
+            cbd.Format = DXGI_FORMAT_UNKNOWN; cbd.SampleDesc.Count = 1;
+            cbd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+            cbd.Flags = D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER |
+                        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+            if (FAILED(g_dev->CreatePlacedResource(g_heap.Get(),
+                    g_c->streams[xm::kStreamHudless].offset + static_cast<uint64_t>(i) * col_slot,
+                    &cbd, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&g_slot[i].col)))) {
+                dbg("slots: place colour buf fail");
+                return false;
             }
         }
         g_slot[i].w = w_s; g_slot[i].h = h_s; g_slot[i].mvf = mvf; g_slot[i].df = df;

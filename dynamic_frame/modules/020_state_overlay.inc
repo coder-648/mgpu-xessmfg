@@ -102,6 +102,25 @@ static void restore_game_zorder(const char* why)
 // 盖在游戏的 borderless 全屏窗口上 -> DWM 必须合成 -> 面板离开 independent flip ->
 // 黑闪继续（用户实测：关掉终端就好）。这里在退出前把游戏抬回前台，控制台自然落到它
 // 后面，游戏重新拿到独立 flip。
+// v0.1.123：消费者的 swapchain 建在**游戏窗口**上；它退出后 DXGI 的 flip 所有权
+// 不会自动交回游戏自己的链 -> 画面冻结（游戏还在跑，producer 还在被调用）。
+// 把窗口尺寸抖动 1 px 再复原，会触发游戏的 ResizeBuffers，DXGI 借机重新协商 flip。
+static void hand_back_present_ownership()
+{
+    if (!g_game_wnd || !IsWindow(g_game_wnd)) { return; }
+    RECT r{};
+    if (!GetClientRect(g_game_wnd, &r)) { return; }
+    const int w = static_cast<int>(r.right - r.left);
+    const int h = static_cast<int>(r.bottom - r.top);
+    if (w < 16 || h < 16) { return; }
+    SetWindowPos(g_game_wnd, nullptr, 0, 0, w + 1, h, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+    Sleep(80);
+    SetWindowPos(g_game_wnd, nullptr, 0, 0, w, h, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+    Sleep(80);
+    logf_("[lock] hand-back: nudged the game window (%dx%d) so DXGI re-negotiates the flip\n",
+          w, h);
+}
+
 static void restore_game_foreground(const char* why)
 {
     if (!g_game_wnd || !IsWindow(g_game_wnd)) { return; }
@@ -377,9 +396,6 @@ static uint64_t     g_producer_luid = 0;   // packed Hi<<32 | Lo
 // 013_render_side.inc 用它判断"当前是否在 probe 窗口内"（放开 credit 的那 350 ms），
 // 其中的 L 才是"游戏自由跑满"时的占用 —— 用来区分 GPU 受限 / CPU 受限。
 static ULONGLONG    g_df_probe_until_ms = 0;
-// 最近一次 probe 测到的**自由速率**（Hz）。写进 windows.jsonl 的 `K_probe_free_hz`，
-// 用于离线算"节拍"：beat = |C/k − f_free|（DESIGN_CLEAN_SLATE §2.8）。
-static double       g_df_probe_free_hz = 0.0;
 // R 组的 PDH 采样周期（ms）。默认 250；`--rs-pdh-ms N` 可放大，用于二分"泄漏是否来自
 // PDH 的数组格式化"（2026-11-28 04:50 实测 host 内存 +1.9 MB/s，需要判别来源）。
 static UINT         g_rs_pdh_ms = 250;

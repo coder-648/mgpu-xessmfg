@@ -20,7 +20,7 @@ set "MGPU_HOST_FG_LOG=1"
 set "MGPU_HOST_CHAIN=desc"
 rem 2026-12-13: 0=8d704e096001 (1X->MEASURE->RUN)800c975e56fa5b9a6863
 if not defined MGPU_HOST_FG_K set "MGPU_HOST_FG_K=0"
-set "MGPU_HOST_BUFFERS=12"
+if not defined MGPU_HOST_BUFFERS set "MGPU_HOST_BUFFERS=12"
 set "MGPU_FG_MAXLAT=11"
 set "MGPU_HOST_WAITABLE=1"
 set "MGPU_HOST_TEARING_FLAG=0"
@@ -44,13 +44,15 @@ rem perf: prod marker off -> skip per-frame marker sync-Map (dr 9.4ms -> 0.9ms)
 rem marker read: pair WGC colour with producer frame_id (stamped by prod_base MGPU_MARKER=1);
 rem LAGMARK=1 = copy marker now, Map last frame (no sync-Map stall)
 if not defined MGPU_MARKER_READ set "MGPU_MARKER_READ=1"
-if not defined MGPU_WGC_LAGMARK set "MGPU_WGC_LAGMARK=1"
+rem ★ 2026-12-19：颜色默认回 WGC；LAGMARK=0 低延迟路径（bench 实测少 1 帧：34ms vs 98ms）
+if not defined MGPU_COLOUR_PROTO set "MGPU_COLOUR_PROTO=wgc"
+if not defined MGPU_WGC_LAGMARK set "MGPU_WGC_LAGMARK=0"
 rem perf: SRV straight on the shared colour texture (skip 66MB local CopyResource; validated on bench)
 if not defined MGPU_COLOUR_DIRECT_SRV set "MGPU_COLOUR_DIRECT_SRV=1"
 set "MGPU_FSR_REGULATE=1"
 set "MGPU_HAS_LIMITER=1"
 set "MGPU_CREDIT=1"
-set "MGPU_MFG_PORT=1"
+if not defined MGPU_MFG_PORT set "MGPU_MFG_PORT=1"
 if not defined MGPU_PRESENT_OWNER set "MGPU_PRESENT_OWNER=ours"
 set "MGPU_PRESENT_OWNER_K=4"
 set "MGPU_OWN_COPY_Q=1"

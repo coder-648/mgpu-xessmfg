@@ -7,12 +7,12 @@ if not defined MGPU_LOG_DIR set "MGPU_LOG_DIR=E:\mgpu_trackb_test\logs"
 if not defined MGPU_TRANSPORT set "MGPU_TRANSPORT=codec"
 set "MGPU_CANONICAL_BISECT=0"
 set "MGPU_CODEC=1"
-set "MGPU_UI_PATCH=1"
+if not defined MGPU_UI_PATCH set "MGPU_UI_PATCH=1"
 if not defined MGPU_MARKER set "MGPU_MARKER=1"
 if not defined MGPU_FR_CODEC set "MGPU_FR_CODEC=d"
 set "MGPU_PACE=1"
 set "MGPU_PACE_HEADROOM=0"
-set "MGPU_RECORD_COPY=2"
+if not defined MGPU_RECORD_COPY set "MGPU_RECORD_COPY=2"
 rem 2026-12-13: 允许外部覆盖（跨卡链路对照实验用）
 if not defined MGPU_XM_SLOTS set "MGPU_XM_SLOTS=16"
 set "MGPU_CREDIT=1"
@@ -24,5 +24,5 @@ copy /y "E:\SteamLibrary\steamapps\common\Cyberpunk 2077\bin\x64\xess_mfg_produc
 
 set "N=%~1"
 if "%N%"=="" set "N=1200"
-E:\mgpu_trackb_test\bench\fr_harness.exe --frames %N%
+if defined MGPU_HARNESS_DATA (E:\mgpu_trackb_test\bench\fr_harness.exe --frames %N% --data "%MGPU_HARNESS_DATA%") else (E:\mgpu_trackb_test\bench\fr_harness.exe --frames %N%)
 exit /b 0

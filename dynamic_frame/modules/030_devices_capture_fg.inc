@@ -466,7 +466,19 @@ static bool fg_set_enabled(bool on, const char* why)
 static void fg_set_interp(UINT want, const char* when, bool quiet = false)
 {
     // v0.1.71（R68）：1X 门控期间不允许改 interp（会重新初始化/分配 XeFG 资源）。
-    if (g_df_1x_mode) { return; }
+    if (g_df_1x_mode) {
+        // v0.1.101：拒绝是设计，但**必须留痕** —— 96_cap 里正是这里静默吞掉了
+        // k=2 的决策，之后 FSM 又用 interp_actual+1 恢复，永远回不到 2。
+        static ULONGLONG s_told_1x = 0;
+        static UINT      s_told_want = 0;
+        const ULONGLONG now = GetTickCount64();
+        if (s_told_want != want || s_told_1x == 0 || now - s_told_1x >= 10000ull) {
+            s_told_1x = now; s_told_want = want;
+            logf_("[lock] interp=%u skipped: 1X mode (%s) - kept for the next FSM RUN\n",
+                  want, when);
+        }
+        return;
+    }
     if (want < 1) { want = 1; }
     if (want > g_fg_interp_max) { want = g_fg_interp_max; }
     if (want == g_fg_interp_actual && !g_fg_interp_force) { return; }
@@ -494,6 +506,11 @@ static void fg_set_interp(UINT want, const char* when, bool quiet = false)
     }
     g_df_interp_call_us = static_cast<uint32_t>(dt_us > 0 ? dt_us : 0);
     if (r == XEFG_SWAPCHAIN_RESULT_SUCCESS) { g_fg_interp_actual = want; }
+    else if (quiet) {
+        // v0.1.101：失败也要留痕。96_cap 里 4x→2x 的调用如果失败，之前是完全静默的。
+        logf_("[lock] SetNumInterpolatedFrames(%u) %s FAILED: %s (%d) - XeFG stays at %u\n",
+              want, when, xefg_str(r), static_cast<int>(r), g_fg_interp_actual);
+    }
 }
 
 static void fg_apply_interp(const char* when)

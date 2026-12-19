@@ -618,3 +618,442 @@ out 116.9、period 16.67ms、pairmiss=0、0 设备移除。
   cpu=54–59us/frame`）。帧内 UI synth+sparse encode 的录制 CPU 只有 ~56µs/帧，GPU 也远小于 MV/DP encode；
   若搬 off-frame 需在帧内多拷 P+H 两份 4K（~66MB）并引入快照环/状态管理，ROI 很低 ⇒ **不搬**，
   UI 支撑域继续在游戏 open list 上合成（也保证了 backbuffer 状态安全）。
+
+### 8.14 2077 真机首跑（自动档）与复现台补强（2026-12-15）
+
+**真机首跑结论（4K DLAA / 100% MV+Depth / UI sparse / 自动档，约 175s）**：
+- 游戏原生均值 `in=29.0Hz`（区间 25–32）；`out_decl` 均值 **107.7**（10s 窗 99.7–114.6、中位 108.5）。
+  按 k 分：**k=4 占 73%（out 均值 114.9）、k=3 占 27%（out 均值 89.8）** → 27% 的 k=3 段吃掉约 7fps；
+  其余缺口来自原生 <30fps 时 4×in 本身 <120。
+- 根因链（自动档）：`k_from_measure()`（`k_capacity.h`）在 `wait_p50>1500µs` 时报 `gated` → `mk.ready=false`；
+  `host_pacing_win.cpp` 回落 `kk=co.k`（FSM `k_target=3`，由开局 MEASURE 的 w≈22ms 定下并被 cap 迟滞保持）；
+  `plan_k_step(auto_band)` 算出 `ceil(C/fin)=4` 却被 `if (kfit>kt) kfit=kt` 截成 3 → k 4→3；
+  直到 wait 落回 <1.5ms 才回到 4。175s 内 `[host] ctl RUN -> k=…` 共 **57 次**（29 次 4→3、28 次 3→4），
+  `[host] cap` 同时打印 `Starved … (C=120 k=3 INFEASIBLE)`。
+- `drainfail` 真机 20–25/s（`[perf]` 每 10s 窗 199–254，`dr≈3–6ms`），同时 WGC `dup≈32/s`；复现台旧配置
+  （60fps×k2）为 0 → 怀疑 1:1 取 WGC 颜色帧（k=4 @ 30fps）+ 相位抖动。
+- 正常项：`pair hits≈29.6/s misses=0 rate=100%`、`starve=0`、`pairmiss=0`、0 设备移除、lane 5/5/5、
+  `[fr-job] fail=0`；MV ≈11–12MB/帧、Depth(Fp16) ≈7.7–10.4MB/帧；`b_h=34.3MB` 只是 slot_size 默认值
+  （`fr_encode_ui_direct` 路径未回写 `bytes_h`，非真实 UI 流量）。
+
+**复现台补强**（`tools/fm_fakefg_win.cpp` + `tools/perf/win/run_scenarios_win.py`，见 `tools/perf/README.md` §9）：
+- 新增 `--hz-script`（分段循环原生帧率）、`--hz-jitter`/`--seed`、`--work-frac`/`--work-ms`（在 producer present
+  前 pad 到模拟 render 耗时，使 producer `work_p50≈0.9×帧周期`，对齐 2077 的 13–34ms）、`--gpu-copies`（每帧 N 次
+  4K `CopyResource` 模拟渲染卡重负载）；env 同名（`HARNESS_*`）便于矩阵只传 env；并 `timeBeginPeriod(1)`。
+- 8 个场景：auto_steady_30/40/60、auto_fluc_30_40、auto_fluc_heavy、auto_light_burst、fixed4_fluc_30_40、fixed4_steady_30；
+  每 run 打印 out/k 分布/换档次数/mk_ready/drainfail/lane。
+- 首轮验证：
+  1) **auto_steady_30**（30fps 稳态自动档）：k=4、out=119.4，但 **`drainfail/10s=246`**，复现真机 1:1 drainfail；
+  2) **auto_fluc_30_40**（`40:6000,30:4000` + `work_frac=0.9` + 1ms 定时器，warmup 4s 让 MEASURE 落在 40fps 段）：
+     MEASURE 取到 `w_med=22.5ms` → `k_target=3`；24s 内 **ctl transitions=4、k3 占 68%（out 112.9）/ k4 占 32%（out 123.1）**，
+     成功在复现台复现自动 k 3↔4 振荡（out 均值 117.3 而非 120）。
+  3) 对照 `fixed4_fluc_30_40`：恒 k=4、out≈118.6–120、无换档。
+
+
+**自动 k 修复（2026-12-15，复现台回归通过）**：
+- `include/mgpu/runtime/k_planner.h`：`KStepIn` 新增 `k_max`；auto_band 的 `kfit=ceil(C/fin)` 用
+  `k_max`(库容量 4) 夹紧，不再被 `k_target`(FSM `co.k=3`) 截断。
+- `src/runtime/host_pacing_win.cpp`：`mk.k==0`（限帧器正常回压导致 `k_from_measure` 报 `gated`）时
+  沿用上次有效 `mk.k`（无则保持当前 `fg_k`），不再回落 `co.k`；传入 `pin.k_max=4`。
+- 单测：`mgpu_k_planner_tests` 49 pass/0 fail（新增 auto_band kt=3/k_max=4/fin=30→4 用例）。
+- 复现台回归（30s/项，`work_frac=0.9`）：
+  `auto_fluc_30_40` out **117.3→120.0**、k3 段 68%→4%、ctl transitions **4→1**；
+  `auto_steady_40` 自动选到 **k3/in=39.9/out=119.6**；`auto_steady_30` out=119.4 k4 100%；
+  `auto_light_burst` out=119.8 k4 100%；`auto_fluc_heavy` out=116.1 k4 100%（in 29.2，4×in≈116.7）无换档；
+  `fixed4_fluc_30_40` out=118.8 k4 100% drainfail=0。
+- 仍未解决：`drainfail`（k=4@30fps 约 24/s、k=3@40fps 约 33/s）在复现台可稳定复现，另行排查。
+
+**drainfail 修复（2026-12-15）**：
+- 根因（`MGPU_DRAIN_TRACE=1` 的 `[dtr]` 顺序日志定位）：时间戳配对的 dup 分支
+  （`frame_key <= pair_last_seq`）会先 `drain_game()` 拿到新颜色再 `Sleep(1)+Skip`；
+  下一迭代主路径又调 `drain_game()`，1:1（k=4@30fps）时已无新帧 → 3×`Sleep(1)` 重试、
+  `drainfail++`、`dr≈5ms`（每批白耗 ~3–5ms）。
+- 修复：`HostCtx` 新增 `col_pre_drained`；重复守卫/dup 分支 drain 成功即置位，主路径
+  `had_col = pre_drained_col || h.col_pre_drained` 直接消费并清除，不再重复 drain。
+- 回归：`auto_steady_30` `drainfail 255→0`、`dr 5.1→0.00ms`、`idle 16→22.9ms`、out=119.3；
+  `auto_steady_40`/`auto_fluc_30_40`/`auto_fluc_heavy`/`auto_light_burst` 均 `drainfail=0`、
+  `pairmiss=0`、`starve=0`；`auto_fluc_30_40` out=120.0（k4 95%/k3 5%，transitions=1）；
+  `auto_fluc_heavy` out=116.5（k4 100%，in 29.2≈4×in 116.8）；`auto_light_burst` out=119.9。
+
+**输出指标口径修正 + OwnPresenter k 修复（2026-12-15，RTSS 对照）**：
+- 现象：`auto_steady_30` 日志 `out_decl=120`、`flip=120Hz`，RTSS 却是 **60Hz**、GPU 占用像 30×2。
+- 根因：`PRESENT_OWNER=ours` 的 OwnPresenter k 在 create 固定；自动档创建时 `h.fg_k=1` →
+  旧代码回退 `kk=2`（`[own] live: k=2 interp=1`），`measure->k k=4 ... SET_FAILED`；
+  且 `out_decl=in×k` 为名义值、旧 `out_meas` 为批率（30），均非上屏帧率。
+  （`flip=120Hz rpp=2.00` 实际是 60fps；`flip/rpp` 才是上屏帧率。）
+- 修复：`host_init_win.cpp` own k 取 `MGPU_PRESENT_OWNER_K`（默认 4）并锁 host k（k_auto=false）；
+  own 模式禁用 band/fsr/capAIMD/k-budget 改 k；`host_window_win.cpp` 的 `out_meas` 改为
+  `ΔPresentCount/Δt`（回退 `flip/rpp`），`[perf] out=` 改实测、另列 `decl=`、CSV 加 `out_decl_per_s`。
+- 复测 `auto_steady_30` 40s：`[own] live: k=4 interp=3`、`flip=120Hz rpp=1.00`、稳态
+  `out_real=120.0`（首窗含启动 102，3 窗均值 114/中位 120）、`out_decl=120`、`drainfail=0`、
+  `pres_exec` 21.8ms/批（k=2 时 12.4ms）——现在才是真正的 30×4 输出与 GPU 负载。
+- （已更新：OwnPresenter 现支持动态 k，见下面“OwnPresenter 动态 k”一节。）
+
+**OwnPresenter 动态 k + 波动输入场景（2026-12-15）**：
+- `own_presenter_win.cpp`：outputs 按容量分配（capInterp≥3）；新增 `own_presenter_set_k(p,k)`；
+  `kExec[parity]` 保证 present 用本批 Execute 的 k；`stage_record_own` 每批 Execute 前下发 `h.fg_k`。
+- `host_init_win.cpp`：own 模式自动档恢复 `k_auto`（init k=2，动态 set_k）；固定档用 OWNP_K/FG_K。
+- 复现台新增 `auto_fluc_30_60`、`auto_fluc_30_40_jit` 波动输入场景，汇总打 `own set_k=N`。
+- 验证：`auto_steady_30` `set_k 2->4`、flip 120/rpp1.00、稳态 out_real=120、drainfail=0；
+  `auto_fluc_30_40` `set_k 2->3`→`3->4`（ctl transitions=1）、稳态 out_real=120；
+  `auto_steady_40` k3(in=39.9) set_k 2->3 稳态 119.5；`auto_fluc_30_40_jit` k4 set_k 2->4 稳态 120。
+
+### 8.15 2077 真机第二跑（动态 k / 实测输出）与 marker 配对核查（2026-12-15）
+
+**真机第二跑（约 80s，自动档，port model）**：
+- OwnPresenter 动态 k 生效：`[own] live: k=2` → `set_k 2->3` → `set_k 3->4`；`[own] exec stats ok=2280 fail=0`；
+  `PRESENT_OWNER=ours -> 自建链 + 自持呈现` 确认在走自持呈现。
+- 实测输出（口径已修）：`out_real` 稳态中位 112.6（10s 窗 109–117；首窗启动 92.9），`out_decl` 中位 110.3，
+  `flip≈120Hz rpp≈1.0–1.2`；`in≈25–30`；`drainfail` 0–9/10s（合计 40/80s，原 ~239/10s）；
+  `pairmiss=0/starve=0/0 设备移除`；lane 5/5/5。
+- 模型：`MGPU_MFG_PORT=1` → `model_port_install donor=15,target=16,vendor=4098`（ported true-MFG）；
+  按后续实验结论，**多帧 3x/4x 应使用 port model + 100% MV/Depth**（keep2x 已淘汰；MFG.md §7.4 已加更正）。
+- 伪影核查：本次 **marker 精准配对未启用**（`prod_2077 MGPU_MARKER=0`、`cons_2077 MARKER_READ=0/LAGMARK=0`；
+  `[wgc] marker decode: ok=0 fail=2100`）→ `[pair]` 行的 100% 其实是**时间戳启发式回退路径**的计数。
+  时间戳配对在快速运动/遮挡处可能选错相邻 publication → 是边缘/拖影伪影的候选来源。
+  已将 `prod_2077.bat` 默认 `MGPU_MARKER=1`、`cons_2077.bat` 默认 `MGPU_MARKER_READ=1/MGPU_WGC_LAGMARK=1`；
+  复现台新增 `auto_steady_30_marker`、`auto_fluc_30_40_marker` 场景与 summary `wgc marker decode ok/fail` +
+  `[MARKER DECODE FAIL]`（marker on 但 ok=0）校验。下一跑 A/B：其余不变，只开 marker 对照伪影与 pair 指标。
+- 性能预算分析：2077 跑在 3080Ti（nvidia-smi 92%），**XeFG 插值/呈现/拷贝都在消费端 AMD 6750**；
+  `[own] gpu: exec` 23.3–32.2ms/批（中位 ~27ms），`pres_exec` 中位 26.97ms；live 还多 `hud=3.59ms`
+  （`MGPU_OWN_UI_MODE=1`=NONE 时 OwnPresenter 不消费 hudless，属纯浪费）+ conv/拷贝/present，
+  合计 ~31–35ms vs 33.3ms 预算 → `present` 偶发 36–37ms、批周期漂到 36–46ms、批率 22–28/s → out 108–113；
+  游戏原生在重场景也会掉到 `nat=28–30 (work 33–36ms)`，4×in<120。
+  另：own pacer floor 平均等 5.8ms（8500+ waits/80s），host 进程未调 `timeBeginPeriod(1)`，CPU 忙时抖动更容易吃预算。
+  下一跑 perf A/B：关无用的 UI/HUDless（`prod_2077 MGPU_UI_PATCH=0`、`cons_2077 MGPU_TAG_HUDLESS=0`）
+  预期回收 ~3.6ms 显示卡 GPU；复现台已加 `auto_steady_30_noui` / `keep2x` / `keep2x_noui` 对照场景（先关游戏再跑）。
+
+### 8.16 marker 配对真机失败根因与 v7 Present-time 盖章（2026-12-15）
+
+- **复现台 marker 验证（已补齐）**：`auto_steady_30_marker` / `auto_fluc_30_40_marker`：
+  `[wgc] marker decode ok=592 fail=8` / `ok=591 fail=9`（约 98.7%，fail 集中在启动），稳态
+  `pair hits=30/s misses=0 dup=0 rate=100%`；动态 k `set_k 2->3->4` 正常；`drainfail=0`。
+  `run_scenarios_win.py` 已加 marker 场景与 `wgc marker decode ok/fail` + `[MARKER DECODE FAIL]` 校验。
+- **真机 marker 失效**：prod/cons 默认改 `MGPU_MARKER=1 / MARKER_READ=1 / WGC_LAGMARK=1` 后，
+  2077 日志 `[wgc] marker decode: ok=25 fail=5375`（<0.5%，仅启动瞬间）；`[pair]` 实际仍走时间戳回退。
+  原因：游戏侧 marker 是在 Evaluate / SL tag 的 open list 里画的，2077 之后还有
+  HUD/后处理/拷贝（HDR scRGB），把 4 个 6×6 角块覆盖/破坏；bench 合成路径没有后续 pass 所以正常。
+- **修复（producer API v7）**：新增 `MgpuProducerApi::present_marker(queue, swapchain)`，
+  fakerFG 的 DXGI Present/Present1 detour 在**真实 Present 之前**调用；producer 用游戏 present 队列
+  提交一个只画 4×6×6 角块的小 list（PRESENT→RT→PRESENT）到 `swapchain->GetBuffer(GetCurrentBackBufferIndex())`，
+  marker code 仍用本帧 `g_meta.frame_id/qpc_ms`。这样 marker 是最终画面上最后写入的内容。
+  - 涉及：`third_party/mgpu_contract/mgpu_producer_api.h`(v7)、`producer_loader_win.cpp`、
+    `dxgi_hook_win.cpp`、`xm_producer_win.cpp`；新增日志 `present_marker: stamped on final backbuffer`。
+  - 复现台回归（假 FG 直接调 producer API）：`producer api v7 size=80`、marker decode `ok=293 fail=7` 不变。
+- **待真机复测**：用 v7 fakerFG/producer 重新启动 2077（marker=1），确认 `[wgc] marker decode ok>0`
+  且 `[pair]` 真正走 marker 路径，再看边缘伪影是否与时间戳错配有关。
+
+**8.16.1 真机复测（v7 present_marker，2026-12-15 22:17–22:26）**：
+- 部署确认：`fakerFG.log` → `producer api v7 loaded (from module dir, fg api v4)`；
+  `dxgi: swapchain vtable hooked (Present=1 Present1=1)`；`xess_mfg_producer.log` →
+  `present_marker: stamped on final backbuffer`。
+- **marker 解码 100%**：`[wgc] marker decode: ok=2700 fail=0`（上一跑 time-stamp 回退时 ok=0/25）。
+  `[pair] marker` 稳态 `hits≈29-30/s, misses=0, stale=0, rate=100%`（全程仅 1 次启动/卡顿 miss，
+  `why=ms_win d_ms=125`）。dup 时有（每行 0–39），但 rate 仍 100%。
+  配对路径已从时间戳启发式切到真正的 **colour↔MV marker 精准配对**。
+- 运行指标：`own set_k 2->3->4` 动态 k 正常；k=4 全程 100%；
+  `perf_consumer.csv` 10s 窗口 out_real = 97.4/110.5/118.1/112.0/117.9/116.9/109.5/112.1/114.2；
+  `[host] rate` 88 行：in 中位 29.1、out_meas 中位 **116.6**（out_decl 116.5，口径一致）；
+  `drainfail=0`（仅 70s 窗口有 1 次 + starve=60 的瞬时卡顿）、`pairmiss=0`（除 1 次卡顿）、
+  `own exec stats fail=0`、0 设备移除；lane 5/5/5。
+- 待人工视觉确认：边缘伪影是否随 marker 精准配对改善（若仍存在，下一嫌疑：own uiMode=1
+  下 HUDless/UI 流水线是否影响输入、MV/Depth 的 100% 直传缩放、port 模型 15→16 输入口径）。
+
+### 8.17 2077 真机第三跑：帧率不稳 / 跳帧排查（2026-12-15 22:17–22:26 日志）
+
+- **marker 已 100%**（ok=2700 fail=0，pair rate=100%）。
+- **帧率不稳**：`perf_consumer` out_real 97.4–118.1（中位 112.6），`[host] loop` period 34.45ms 中位 / 最大 45ms；
+  `[own] gpu: exec=27–37ms`（k=4 interp=3）+ `prep hud=2.0–5.5ms` + `conv 0.2–1.5ms` + copy/present；
+  显示卡 RX6750 GRE 单批 GPU 预算 33.3ms 被挤爆 ⇒ `floor late≈9%`（floor w/l≈10000/940）、`ringWait max 15ms`、
+  `present 30.5ms/批` 偶发 45ms。
+- **生产端限帧**：`xm:` 行 `tick=33333 engage=1 dlk=4`，42% 的帧limiter waits 均 7.6ms（Hold 到 30Hz）；
+  游戏 tag lane pub 35–39/s（`nat=39–52`），被 Hold 到 30；因 publish 开销/抖动，实际 `acc_p50=34.3ms`
+  （out 111–117 而非 120），`[host] cap` 报 `HeldAtC out=0.925–0.954`。
+- **浪费已修**：`MGPU_OWN_UI_MODE=1(NONE)` 时 OwnPresenter 不消费 hudless（Execute 只在 uiMode 0/4 传），
+  但宿主 prep 每批仍重建 HUDless（真机 2–5.5ms/批，bench 0.6ms）⇒ 新增 `own_presenter_wants_hudless()`，
+  prep 侧按 uiMode 跳过（bench 验证 `[gpu] prep hud=0.00`）。
+- **跳帧/回放**：日志有 1 次 `ring starve -> 1X present colour` + `repeat last frame` + `slot fence not ready`（70s 窗口
+  `starve=60`），以及 ~9% floor 迟到帧；1X 回落会呈现 WGC 实时颜色（比刚呈现的插值帧旧 1–2 帧）再切回 FG，
+  与"回放之前一两帧"观感一致；另外 prod `MGPU_PACE_HEADROOM=0`（钉 120/k 精确 30Hz）对抖动敏感，
+  建议下次真机 A/B：`MGPU_PACE_HEADROOM=1`（auto 目标 116）对照；并继续观察 `ring starve`/`slot fence not ready` 计数。
+
+**8.17.1 真机验证（修掉 own+NONE 的 HUDless 浪费后，2026-12-15 22:33–22:36）**：
+- `[gpu] prep conv=0.22 dec+up2=0.00 hud=0.00`（原 hud=2.0–5.5ms/批）；
+- `[own] gpu: exec=23.4–29.5ms`（原 27–37ms）；`[own] pacer` **ringWait max=0.00ms**（原 7.9–15.3ms），
+  floor late 528/10919 ≈ 4.8%（原 ≈9%）；
+- `[host] loop period` 中位 **33.48ms**（原 34.45），最大 40.7ms（原 45.4）；
+- `[host] rate`: 98 行全部 k=4；`in` 中位 29.8、**`out_meas` 中位 118.95**（均值 115.1，仅启动首行 29.8 异常），
+  `out_decl` 中位 119.25，`flip=120Hz rpp=1.00–1.01` 稳态；
+- `perf_consumer.csv` 10s：115.1 / 115.1 / 119.3 / 116.2 / 119.5 / 119.7 / 114.4 / 119.4（原 97–118，中位 112.6）；
+  drainfail=1 次（20s 窗口，启动）、pairmiss=1 次（启动 fid=438 ms_win d_ms=125）、starve 仅启动过渡；
+- marker decode ok=2700 fail=0；稳态 `[pair] rate=100%`；0 设备移除；lane 5/5/5。
+
+**8.17.2 真机第二轮（22:39–22:43，hud=0 生效）与 70s 卡顿根因**：
+- marker ok=2100+ fail=0、`hud=0.00`、out_real 115.2–118.4（in 29.3–30.0），`flip=120Hz rpp=1.02`。
+- **周期性卡顿（~70s 一次）**：
+  - 消费端 `[xm] raw/prep wait timeout: slot=7 val=128 done=127`（等槽 fence 20ms 超时）→
+    `MV/Depth copy failed -> skip` → `ring starve -> 1X present colour (k=4)`，同一窗口 `starve=60 drainfail=1 pairmiss=1`、
+    `out=115.2 / in=26.5`，恢复后 `[host] cap: Starved ... INFEASIBLE`。
+  - 生产端同一时刻 `present: credit stall -> skip publish`（credit stall 累计=1，avg wait 11.8ms、link≈100–117ms、inflight=3）。
+  - 1X 回落呈现 WGC 实时颜色，比刚呈现的插值帧旧 1–2 帧 → 就是"突然回放之前一两帧"。
+- **修复（消费端，已构建）**：
+  1. 槽 fence 等待 20ms → 3×20ms=60ms（跨卡传输偶发落后仍能出本批）；
+  2. 仍不就绪时不再立刻切 1X，而是 Skip 重试（最多 6 次≈120ms，保持上一帧在屏上）后才切 1X；
+  3. `mv_starve_run>=60` 循环计数（~2ms）改为**时长 ≥120ms** 才切 1X（原阈值会因瞬间抖动切 1X→回放）。
+  - 另：`MGPU_PACE_HEADROOM=0` 仍钉 30Hz（in 29.3–30、out 117–118）；待 A/B `PACE_HEADROOM=1`（目标 116）。
+- 备注：本轮游戏在消费端被结束/重建时退出（Windows 事件日志无 Application Error 记录；producer 最后一行
+  `fg gate: enabled=0`），两次都发生在约 4–5 分钟会话末尾，需下次真机观察是否与 v7 present_marker 或消费端 teardown 有关。
+
+### 8.18 2077 真机伪影与帧率不稳根因（2026-12-15 深夜）
+
+**边缘/模型伪影（两大输入语义错配）**：
+1. **INVERTED_DEPTH 从未置**：`own_presenter_create` 里 `ip.flags = 0`（forward depth），而 CP2077
+   的 depth 实测是 **reversed-Z**（FG_INPUT_V13_2077.md：depth=reversed(measured)）；
+   XeFG 按 forward depth 做深度反投影/遮挡判定 ⇒ 屏幕与高对比模型边缘大片伪影。
+   已在 `own_presenter_win.cpp` 加 env：`MGPU_OWN_DEPTH_INV=1`（1<<0）、`MGPU_OWN_NDC_MV=1`(1<<3)、
+   `MGPU_OWN_JITTERED_MV=1`(1<<4)，`cons_2077.bat` 默认 `MGPU_OWN_DEPTH_INV=1`（bench 合成 forward 保持 0）。
+2. **相机块一直是零**：真机 `slSetConstants` 走 `sl_arch_win.cpp` inline hook →
+   `mgpu_sl_on_constants` → `on_constants_impl`，而写相机块（`camera_from_vp` → `cam_block()`）只在
+   `sl_proxy_win.cpp` 自己导出的 `slSetConstants` 里（真 interposer 被 hook 后是死代码）⇒
+   `g_cam->valid` 永远 0 ⇒ producer 槽里 view/proj 全 0 ⇒ own presenter 退回"单位 view + 写死 60° FOV"
+   （`[diag3] consts view0=0 proj0=0`）。已把相机块写入搬进 `on_constants_impl`（带合法性校验 +
+   一次性日志 `sl: constants cam fov=.. aspect=.. near=.. far=.. inv=.. vp=.. ok=` 与 mv dilated/jittered）。
+   → 下一跑看 `[diag3] consts` 的 view0/proj0 是否非零、以及 `sl: constants cam` 日志。
+
+**帧率不稳（真实场景 vs 复现台差异）**：
+- 复现台输入是合成 30fps，consumer 侧 ack 快；真机 `credit` 闸门在游戏 Present 线程内
+  **每帧等 ~11.8ms**（`credit: inflight=3 link=100–117ms wait_avg=11790us waits≈34/s`），
+  与限帧器（tick=33333）叠加 ⇒ 游戏帧周期抖动（`acc_p50=34.3ms p90=42ms`）⇒ 约 5–10% 帧迟到、
+  `in=29.3–29.5` 而非 30.0、out 117–118 而非 120；偶发 50ms credit 超时还导致
+  `present: credit stall -> skip publish`（与 70s 的 `slot fence not ready`/`ring starve` 同一事件）。
+- 已在 `prod_2077.bat` 置 `MGPU_CREDIT=0` 做 A/B（v1 行为，16 槽 + marker 配对仍安全），
+  预期 `in→30.0`、out→120、credit wait 消失。
+- 另：`cons_2077.bat` 改 `MGPU_HOST_CLICK_THROUGH=1`（原来 0，全屏覆盖层抢输入，无法操作/关闭游戏）。
+
+### 8.19 对照 lock_frame 的 XeFG 输入 + 协议驱动资源（2026-12-15 23:15）
+
+**伪影（对照 lock_frame/faker_fg/{proxy_streamline.cpp,backend_xefg.cpp}）**：
+1. **motionVectorScale 恒为 1.0（重 bug）**：`make_xefg_constants(cam)` 的相机默认 mvec_scale=1.0（非 0），
+   而 `host_present_win.cpp` 只在本字段 `==0` 时才用 `frame_meta` ⇒ producer 按 lock_frame 规则算好的
+   `mv_scale(=mvecScale*MV分辨率)` 被丢掉，交给 XeFG 的是 1.0（MV 是归一化速度 ⇒ 缩放错几千倍，
+   插值几乎不跟随运动）。已改为**帧元数据优先**（fm.mv_scale>0 直接覆盖、jitter 用 fm）。
+   另在 `sl_proxy` 对 mvecScale 做保护：|mvecScale|≤4 视为归一化乘分辨率，>4 视为已是像素原样传。
+2. **相机 block**：照 lock_frame `fill_camera_from_constants`+`tag_frame_constants` 移植进
+   `sl_proxy_win.cpp:on_constants_impl`：
+   - `cameraFOV` > 3 视为**度**（CP2077 75/60）转弧度；
+   - near/far/fov/aspect 从 `cameraViewToClip` 反推（行主序，c=m10≈0→far=∞；zn=d/|e|；
+     vfov=2atan(1/|m5|)；aspect=|m5|/|m0|）；
+   - 投影按 LH + `depthInverted` 交换 near/far + far=∞ 用极限形式（m10=1,m11=1,m14=-zn）；
+   - view 由 cameraRight/Up/Fwd/Pos 构造（pos=0 退单位阵）；
+   - 周期日志 `sl: constants cam#N … derived=… mvec=…`。
+3. depth_inverted 已由 `MGPU_OWN_DEPTH_INV=1` 生效；`mv jittered/dilated=0`（2077 声明）。
+
+**协议驱动（消费者决定资源/处理；退出回独立态）**：
+- `xm_transport.h` 新增 `kStreamFlagOff=1`；`plan_from_env` 支持 `MGPU_UI_OFF=1`。
+- `host_run_win.cpp`：`PRESENT_OWNER=ours` 且 `MGPU_OWN_UI_MODE` 非 0/4（即 NONE/不重建 HUDless）时，
+  自动在计划里给 ui 流置 `kStreamFlagOff` 并 `plan_seal()` 重算 CRC（首版漏 seal 被 producer `REJECT crc`，已修）。
+- producer：`xm_tx_layout_win.cpp` 按 `stream_off(ui)` 建 0 个 ui 槽、`lreq.ui_patch=false`；
+  `xm_record_win.cpp` 的 title-list UI synth/encode 仅当 `streams[kStreamUi].slots!=0` 才做；
+  `xm_present_streams` 原有门已含 slots!=0。
+- marker：`api_present_marker` 增加 `plan_ready()` + 消费者心跳 ≤1s 才盖；record 侧 marker 同样加心跳+plan 门
+  ⇒ 消费者退出 1s 后生产者不再对游戏后缓冲/队列插任何 pass（独立运行态）。
+- `prod_2077.bat`：`MGPU_UI_PATCH=1`（由协议关 ui）、`MGPU_CREDIT=0`、`MARKER=1`；
+  `cons_2077.bat`：`MGPU_OWN_UI_MODE=1`、`MGPU_OWN_DEPTH_INV=1`、`CLICK_THROUGH=1`。
+- 复现台回归：`auto_steady_30` plan 变成 `ui(… f1 …)` 且 producer 接受（`[tx] applied plan`），
+  k=4 100%、drainfail=0/pairmiss=0/starve=0、dev_removed=0。
+
+**8.19.1 真机验证（相机 + ui-off 协议，23:19–23:24）**：
+- **相机已真实**：`sl: constants cam#8400 fov=0.8902 aspect=1.7778 near=0.0200 far=16777.2 inv=1 derived=1 ok=1
+  mvec=1.000/1.000 jit=… | mv dilated=0 jittered=0 camMotion=1 | vp=1.179/2.096/-0.000/0.020`；
+  `[diag3] consts … view0=-0.364 proj0=1.179 proj5=2.096`（之前全 0）。相机推导自 cameraViewToClip（
+  CP2077 的 fov=75°/60° 是度；near/far 由矩阵反推）。
+- **ui-off 协议生效**：`[host] plan … ui(… f1 L5)`，producer plan accepted；
+  生产端节奏彻底变稳：`acc_p50=33.326ms acc_p90=33.540ms dmax=34.026ms`（之前 42/56ms），
+  `[host] cap: HeldAtC Hold … wait=15–16ms in=29–30 | nat=55–60 work=17ms`（游戏原生回到 55–60fps，
+  被限帧器稳稳压到 30Hz）。
+- **消费端仍有 2.5% 缺口**：consumer `in` 中位 29.2、out_meas 中位 116.8（min 100.5），
+  `[host] loop period` 中位 34.22ms > 33.33 —— 因为 `cons_2077.bat` 是 **MGPU_PF_THREAD=0**（单线程
+  capture+prepare+present 全在主线程，prep 0.23 + submit 2.45 + dr 1.53 没和 25ms 呈现网格重叠 ⇒
+  每批超 ~0.9ms 掉一个 vblank）。已改 `MGPU_PF_THREAD=1`（worker 线程并行 capture/prepare）。
+- **mv_scale 仍是 1.0**：host 已改为帧元数据优先，但 `[diag3] fm.mv_scale=(1,1)`，说明 producer
+  写进槽的 g_meta.mv_scale 本来就是 1。已在 sl_proxy（`sl: publish mv_scale=… (mvec=… mw=…)`）、
+  producer record（`record: mv_scale f->=(…) g_meta=(…)`）、host `[diag3] fm.mv_scale` 三处加一次性诊断，
+  下一跑定位是 `mvec=1×mw 没生效` 还是 `record 没拿到 f->mv_scale`。
+
+**8.19.2 用户核对三项（port 模型 / 自持 Execute / 100% MV-Depth）**：
+- port 模型：consumer 日志 `[xefg-mfg] model_port_install donor_model=15,target_model=16,vendor=4098` +
+  `shader_replacement_set …` + `model_port_applied … edits=167 reconstruction_texture=true` ⇒ 自持呈现确实是 port 15→16。
+- 调度：`own_presenter_execute()` 直接调 `xefgInternal Execute(ctx, list, ExecuteParams{firstOutput=0,
+  outputCount=0, interpolatedFrames=k-1})`（整批一次，内部 API，**不走库的 swapchain Present 调度**）；
+  `[own] exec stats ok=5160/5160 fail=0`、`[own] gpu: exec=28.19ms (k=4 interp=3)`。
+- 100% MV/Depth：plan `mv(p1 i2 pc100) dp(p1 i2 pc100)`，producer `mv=100% depth=100%`，
+  `pw=3840 ph=2160`，槽字节与 100% fr_direct 一致；**但传给 XeFG 的 motionVectorScale=1.0**（应为
+  mvecScale×MV尺寸≈3840/2160）：`[diag3] consts mv_scale=(1.0,1.0)`。这是伪影未改善的首要嫌疑——
+  MV 数据是 100% 原生的，但按 1/3840 缩放后等于“几乎没有运动”。可能根因：2077 某时刻的
+  `mvecScale=(0,0)` 进入 `sl_proxy`（`if(|msx|<=4) msx*=mw` → 0），producer record `f->mv_scale_x ? … : 1.0`
+  ⇒ 1.0。已在 sl_proxy 加 `|msx|<1e-6 → 1.0` 再乘 mw；并在 sl_proxy/producer/host 三处加一次性诊断日志，
+  下一跑确认 `sl: publish mv_scale=3840/2160`、`record: mv_scale f->=(3840,2160)`、`[diag3] fm.mv_scale=(3840,2160)`。
+- `nat=` 指标口径：`cap.h` 的 `hi_hz = 1e6/work_p50_us`（CPU 忙时上界），**不是游戏原生帧率**；
+  限帧器 Hold 时 work≈17ms 得出 ~59，而真实原生 35–45（受 GPU 帧时间决定）。后续不再把它当原生 fps，
+  原生帧率改用 `MGPU_PACE=0` 校准跑或由游戏帧间隔测量。
+- 消费端 PF_THREAD：上轮确认单线程 loop 34.2ms>33.33 掉 2.5%；已改 `cons_2077.bat MGPU_PF_THREAD=1`（23:25 build）。
+
+### 8.20 对齐 lock_frame / OptiScaler 的 DLSSG→XeFG 输入链（2026-12-16 00:05）
+
+对照 `lock_frame/faker_fg/{proxy_streamline.cpp,backend_xefg.cpp}` 逐项审计：
+
+| 输入 | lock_frame/OptiScaler | 我们（own presenter） | 状态 |
+|---|---|---|---|
+| 相机 fov/near/far/aspect | 度→rad；非 UE 从 cameraViewToClip 反推；xefg_constants 同式 | 已移植进 sl_proxy on_constants_impl | ✅（真机 view0=-0.364 proj0=1.179 proj5=2.096） |
+| 投影矩阵 | LH + depthInverted 交换 near/far + far=∞ 极限形式 | 同上 | ✅ |
+| view 矩阵 | cameraRight/Up/Fwd/Pos 构造；无 basis 时保留上次有效值（g_cam_*） | 刚补：basis 持久化（s_basis/s_r…） | ✅（本次构建） |
+| jitter | sl::Constants.jitterOffset 每帧直传 | fm.jitter 优先 + cam 兜底 | ✅ |
+| motionVectorScale | c.mvecScale × MV_width（MvScaleMultiplyResolution=1），verbatim 交给 XeFG | sl_proxy `|mvec|≤4 → ×mw`，mvec=0 保护为 1.0；host 帧元数据优先；own Execute 再 ×W/mw（1:1 时=1） | ✅（下一跑日志确认 3840/2160） |
+| previous/current 帧常量 | 每帧 TagFrameConstants，库自行保存 previous | 刚补：OwnPresenter 保存上一批 view/proj/jitter/mv_scale 作为 previous（原来两者用同一份 current，相机/jitter 每帧变 ⇒ 上一帧重投影错） | ✅（本次构建） |
+| depth 方向 | `c.depthInverted` → INVERTED_DEPTH；CP2077 reversed-Z | `MGPU_OWN_DEPTH_INV=1` → flags=0x1 | ✅ |
+| MV flags | MV_JITTERED/DILATED/3D/RESET/CAMERA 等随帧发布 | 真机 2077：dilated=0 jittered=0；未做 reset 标志传递（见下） | ⚠️ 部分 |
+| depth/MV 资源 | 标题原生资源 verbatim；MV/Depth 尺寸必须一致 | 100% fr_direct 无损（bit-exact fr_codec），3840x2160 两者一致；消费端解码到 R16G16_FLOAT / R32_FLOAT 并以 NON_PIXEL_SR 交给 XeFG | ✅ |
+| HUDless/UI | 默认 TagHudless=0/TagUi=0 ⇒ uiMode AUTO→NONE | own uiMode=NONE、协议关 ui 流（省 10ms 游戏 GPU） | ✅ 与 lock_frame 默认一致 |
+| resetHistory | c.reset → TagFrameConstants.resetHistory | internal Execute API（xefgInternal ExecuteParams/Frame）**没有 resetHistory / frameRenderTime 字段**，无法传；仅 sl_proxy 写入 cam.reset_history 备查 | ⚠️ 能力限制 |
+| frameRenderTime | FG-off 时的原生帧时间 | internal API 无该字段；host 用输入间隔（被限帧到 33.3ms） | ⚠️ 能力限制 |
+
+结论：剩余可见缺口是 motionVectorScale（本轮已修，待日志确认）与 previous/current 常量分离（刚补），
+这两项正是“数据 100% 原生但仍大量边缘伪影”的最可能来源；resetHistory/frameRenderTime 受内部 Execute ABI 限制，
+若后续仍需要只能换回公开 swapchain 常量接口（或重建 context 做 reset）。
+
+**8.20.1 真机验证（PF_THREAD=1 + previous 常量 + 相机 basis，00:08–00:16）**：
+- 相机：`sl: camera view basis=1 reset=0`（2077 给真实相机基向量，view0=-0.237），fov/aspect/near/far 正常；
+- **帧率**：`PF_THREAD=1` 生效后轻载段 `in=30.0 out_decl=119.9–120.1 out_meas=119.9–120.1
+  flip=119.9–120.1Hz rpp=1.00` —— 首次真正贴满 120；后段重载 `exec=28.7ms`（显示卡 6750）
+  → consumer in=28.3–28.9、out=111–115（预算边缘；生产端仍 acc_p50=33.33ms）。
+- **mv_scale 之谜解开**：producer 同一毫秒收到两条 record：
+  `record: mv_scale f->=(3840,2160) g_meta=(3840,2160)`  **来自 SL tag lane（正确）**；
+  `record: mv_scale f->=(1.000,1.000) g_meta=(1.000,1.000)`  **来自 NGX DLSS-G lane（build_input 没读 MvecScale）**。
+  2077 同时走两条 lane 发布，消费端按 marker 配对时有时配到后者 ⇒ XeFG motionVectorScale=1.0 ⇒ 伪影不改善。
+  修复（已构建 `fakerFG.dll 6e6d55fc`，待部署）：
+  - `sl_proxy` 导出 `mgpu_sl_constants_get(jitter/mvecScale 全局)`；
+  - `dlssg_provider build_input` 读取 `NVSDK_NGX_DLSSG_Parameter_MvecScaleX/Y`+`JitterOffsetX/Y`，缺则回退 SL 常数；
+    按 `|mvec|≤4 → ×MV 分辨率`（=sl_proxy 同规则）写 `in.mv_scale_x/y`。
+  - host 侧 `[diag3] fm.mv_scale=(1,1)` 就是配到 NGX lane 的记录；两条 lane 都修正后应恒为 3840/2160。
+
+**8.20.2 真机验证（fill_camera_frame 覆盖修复 + depth 投影符号修复，00:20–00:30）**：
+- `record: mv_scale f->=(3840,2160) g_meta=(3840,2160)`（两条 lane 均 3840）；
+- `[diag3] fm.mv_scale=(3840,2160)`、`[diag3] consts: mv_scale=(3840,2160)`、`[own] consts->lib mvscale=(3840,2160)` ✓
+- `[own] exec inputs: uiMode=1 uiComp=0 | cur ui=0 hud=0 | prev ui=0 hud=0 | cur mv/dp/bb 非空` ✓
+- 帧率：69 行 `[host] rate`：in 中位 **30.0**、out_meas 中位 **120.0**，`perf` 10s 窗口 118.5–120.0（50s 一窗 114.8）；
+  `flip=120.0Hz rpp=1.00`；starve/slot-fence 事件 1 次（启动）。
+- 相机：jitter 正常每帧变、view0 随相机变（-0.006…-0.625），proj0=1.179 proj5=2.096。
+
+### 8.21 延迟基线 + 菜单/崩溃修复（2026-12-16 00:27–00:45）
+
+- **延迟基线与探针**（`[lat]` 1Hz，marker 12-bit ms 为 0 点）：
+  `wgc_cap = 77–82ms`（游戏帧记录→WGC drain 到颜色），`real_at_present = 109–113ms`（→真帧 Present 返回）；
+  `[lat]` 两项差值 ≈31ms = 消费端 prep/Execute + 批内 gen1..gen3 摊开（25ms）+ 呈现排队。
+  当前配置 BUFFERS=12 / LAGMARK=1 / PREFETCH=1 / OWN_MAXLAT=3；`cons_2077.bat` 已改 if-not-defined 便于 A/B。
+- **菜单卡死（1X 态）**：`own presenter` 在 `fg1x/mv_starve1x/!tag_mv` 时 present 虽已 realOnly，但 `stage_record_own` 仍每批调 XeFG Execute（用陈旧 MV/新颜色推进 history，4K×3 插值 28ms/帧，菜单 60fps 时压死显示卡并污染 history）。
+  修复：`stage_record_own` 在 `!sl.tag_mv || h.fg1x || h.mv_starve1x` 时**跳过 Execute**（只保留 worker A 段真帧拷贝）；退出菜单恢复时 XeFG 从上一批 prev 继续（internal API 无 resetHistory，必要时重建 context）。
+- **游戏崩溃（access violation read 0x40，菜单/consumer 断开后）**：2077 菜单直接调 `slDLSSGSetOptions/GetState` 导出符号，我们此前只 hook 了 `slGetFeatureFunction`；剥掉插件后真 interposer 对导出符号行为异常，且 fake_get_state 只写一个字段（status/VRAM/minW 为 0）。
+  修复（对齐 lock_frame）：
+  - `sl_arch_win.cpp` 直接 inline hook `slDLSSGSetOptions/slDLSSGGetState` 导出 → fake 实现；
+  - `hk_sl_gff`：fake player 下未知 DLSS-G 函数返回 `eErrorFeatureMissing`（不再转发给被剥掉的插件，避免返回 eOk 但空指针 → 0x40 崩溃）；
+  - `fake_set_options` 读 mode/frames 并限帧日志；`fake_get_state` 填 status=eOk / VRAM / minWidth / v2 字段。
+- 新构建已部署（fakerFG `…`，host `bin\mgpu_vrr_host.exe` 00:28+ 延迟探针）。
+
+### 8.22 重连崩溃根因（0x40）2026-12-16 00:41
+
+- **现场**：游戏长时间独立运行后，第二次启动 consumer 的同一毫秒 producer 日志：
+  ```
+  [24758671] tx: relayout requested (protocol change)
+  [24758671] slots: init async / slots: using 16 / canonical / layout: ctl=6464 ...
+  [24758671] tx: transport torn down (all stream resources released)
+  ```
+- **根因**：consumer 退出时 host 写 `hb_consumer_ms=1`；新 consumer 的 TransportPlan 在 `on_record` 的 `poll()` 里被应用并开始 `start_slot_init/ensure_slots_impl`；
+  随后同一帧 `api_present` 的“心跳过期”判断只看 `hb_consumer_ms=1` → 判定 >5s stale → **当场 `teardown()` 释放刚建/正在建的
+  槽/映射/堆/staging** → 读写已释放对象（读 0x40）→ 游戏崩溃（REDEngine 报告 access violation read 0x40）。
+- **修复**（producer）：
+  - `xm_tx_apply_win.cpp` 记录 `g_last_apply_ms`（每次 plan 应用/相同也更新），导出 `tx::last_apply_ms()`；
+  - `api_present` 心跳有效值取 `max(hb_consumer_ms, last_apply_ms)`；
+  - teardown 需同时满足：raw hb 过期 >5s、last_apply 过期 >5s、`g_init_pending==0`、`plan_ready()`；
+  - `api_present_marker` 的 hb 门同样用有效心跳（重连瞬间 marker 不会因旧 hb=1 被关掉）。
+- 重新构建/部署：`xess_mfg_producer.dll` 00:44、`fakerFG.dll` 00:36（含菜单/1X 跳过 Execute、slDLSSG 导出 hook、fake_get_state 补全）、host 00:36。
+
+### 8.23 延迟 A/B 与 consumer 退出/重连稳定性（2026-12-16 00:46–01:00）
+
+**延迟 A/B（`[lat]`，消费者热重启，游戏不重启）**：
+
+| 配置 | wgc_cap | real_at_present | 帧率 |
+|---|---|---|---|
+| baseline: LAGMARK=1 BUFS=12 PREFETCH=1 MAXLAT=3 | 77–78ms | 109–111ms | 120.0 |
+| LAGMARK=0 | 50ms | 83ms | 120.0 |
+| LAGMARK=0 + BUFS=6 | **44–46ms** | **77–79ms** | 120.0 |
+| + PREFETCH=0 | 57–65ms | 87–93ms | 117.9（+抖动）|
+| LAGMARK=0 + BUFS=6 + MAXLAT=2 | 49–56ms | 82–87ms | 117.8（+抖动）|
+
+- 结论：`LAGMARK=0`（−27ms） + `BUFFERS=6`（−5ms）是纯收益且保持 120.0；`PREFETCH=0`、`MAXLAT=2` 劣化（回退）。
+- `cons_2077.bat` 默认已改为 `LAGMARK=0 / BUFFERS=6`（其余不变：PREFETCH=1 / MAXLAT=3）。
+- 重连循环（3 次 start→10s→kill→3s）在修 `last_apply_ms` 后通过，Game 存活。
+- **BUFFERS=4 测试期间崩溃**（画面卡住几帧后崩溃）：producer teardown 距 consumer graceful 退出仅 ~170ms——
+  因为上一版 `hb_eff=max(hb,last_apply)` 让 session>5s 时 `hb==1` 立即触发 teardown，而该批跨卡共享资源/拷贝可能仍在 GPU 在飞
+  → device 挂起/移除 → 游戏冻结后崩溃。
+  修复（producer）：`hb==1/0` 立即判死；`g_last_pub_ms` 记录最后一次发布/GPU 提交，**teardown 需 `now > last_pub + 2s`
+  && init 空闲 && hb/app 旧**；`api_present_marker` 同语义（`hb==1` 立即停、新 plan 2s grace）。
+
+**8.23.1 延迟 A/B 的 2×2 重影定位（T1–T4）**：
+
+| 测试 | LAGMARK | BUFFERS | NOCOPY | wgc_cap/real | 快速转视角 |
+|---|---|---|---|---|---|
+| T1 | 0 | 6 | 0 | 55/88 | **重影** |
+| T2 | 1 | 12 | 1 | 84/117 | 干净 |
+| T3 | 0 | 12 | 1 | 44/77 | **重影** |
+| T4 | 1 | 6 | 1 | 80/113 | **干净** |
+
+⇒ 重影来自 **`MGPU_WGC_LAGMARK=0`**（T1/T3 都有、T2/T4 都无）；`BUFFERS=6` 安全（T4 干净）。
+怀疑：非 lagmark 路径 `emit()` 读 marker 后立即 `held.Close()` / 借用纹理只活一个 drain 间隔，消费端 D3D11 转换（SRV 读 WGC 帧 → R10 sink）在 GPU 侧尚未落地就被 WGC 池复用覆盖
+（T1 NOCOPY=0 仍重影：`CopyResource` 是异步的，随后 `held.Close()` 同样过早）。
+- 默认已回退为 `MGPU_WGC_LAGMARK=1`（保留 `MGPU_HOST_BUFFERS=6`）；延迟 ~80/113ms（vs 原始 12-buf+lag1 的 83/117）。
+- 后续若要拿回 LAGMARK=0 的 −27ms：修 `emit()` 的生命周期——`CopyResource` 后保持 WGC frame 到下一次调用
+  （或在环拷后加 GPU 完成同步），让源纹理不在异步拷贝期间回池；再 A/B 验重影与延迟。
+
+### 8.24 配对指标修正 + 延迟指标进入复现台 + WGC lag0 生命周期修复（2026-12-16 01:10）
+
+- **旧 [pair] 指标盲区**：`rate = hits/(hits+misses)` 不计 `ny/stale/dup`，且 **marker 配对失败后 `ring.acquire_next()` 静默拿槽**（fallback）也不计入；重影时仍显示 100%。
+- **新指标 `[pair2] strict`**：
+  - `seq1` = 成功配对的 `frame_key` 恰为 last+1（连续）；`gap` = 跳号配对；
+  - `fallback` = marker 配对失败但 acquire_next 拿到了槽（静默错配，之前完全不可见）；
+  - `strict = seq1/(seq1+gap+fallback+miss)`；每 1 Hz 打印；WGC 重复交付(dup) 不计入（不是新颜色）。
+- **延迟指标上复现台**：`run_scenarios_win.py` 解析 `[lat]`，summary 输出
+  `lat: windows wgc_cap_mean=… real_at_present_mean=…`；新增场景 `pair_lag0` / `pair_lag1_b6` / `pair_lag0_b6`；
+  PURGE 增加 `MGPU_HOST_BUFFERS`。
+- **WGC lagmark=0 重影修复（wgc_capture_win.cpp）**：
+  - 非 lagmark 路径把输出的 WGC frame 多持有**两个 drain 间隔**（新增 `live_prev`，与 lagmark 的 `lm_prev` 对齐）；
+  - `NOCOPY=0` 时也不再 emit 后立刻 `held.Close()`（`CopyResource` 是异步的，源纹理必须活到下一 drain）。
+  ⇒ 消费端 D3D11 转换（SRV 读 WGC 帧 → R10 sink）不会再读到被 WGC 池复用覆盖的半新半旧纹理。
+- 复现台首轮：
+  - `pair_lag1_b6`: `[pair2] strict seq1=30 gap=0 fallback=0 miss=0 -> 100.00%`，`lat wgc_cap=57.2 real=87.7ms`
+  - `pair_lag0`: `strict 100.00%`，`lat wgc_cap=57.5 real=89.4ms`
+  （复现台 harness 窗口按固定 30fps 呈现，WGC 没有真机 120Hz DWM 重复交付，因此 lagmark 的 1 帧~33ms 延迟差在 bench 上量不出来；需真机视觉确认重影修复后切回 LAGMARK=0 拿回 −27ms。）
+
+**8.24.1 复现台延迟指标校准（为什么早先 lag0/lag1 一样）**：
+- 首次 8.24 跑 `pair_lag0` 与 `pair_lag1_b6` 的 `wgc_cap` 都是 57ms，且
+  `run_meta` 里 `MGPU_HOST_BUFFERS=6` 被 bench `cons_base.bat` 的**无条件** `set MGPU_HOST_BUFFERS=12` 覆盖
+  （已改 `if not defined`）。
+- 在 `wgc_capture_win.cpp` 加 `[wgc] init: lagmark=… buffers=…` 与每 300 帧 `[wgc] normal/lagmark emit fid age`
+  并在最新构建（含 WGC 帧生命周期修复）上重跑：
+  - `pair_lag0`: init lagmark=0 → **wgc_cap 36.6ms / real_at_present 67.8ms**，strict 100%
+  - `pair_lag1_b6`: init lagmark=1 → **wgc_cap 59.1ms / real_at_present 91.2ms**，strict 100%
+  ⇒ 复现台已能量出 lagmark 的 ~22–33ms 延迟差（之前那轮两场景实测同一旧路径/旧 host 未区分）。
+- 结论：复现台 `[pair2] strict` + `[lat]` 指标现在能同时覆盖配对质量与延迟；后续优化不依赖真机。
+
+**8.24.2 复现台达标验证（2026-12-16 01:25）**：
+
+| 场景 | strict 配对 | wgc_cap | real_at_present | 稳态 out | drainfail/pairmiss/starve | dev_rm |
+|---|---|---|---|---|---|---|
+| `pair_lag0_b6`（LAG0+bufs6, 20s） | 100.00% (seq1=30, gap/fallback/miss=0) | **24.9ms** | **56.6ms** | **120.0**（连续 18 窗） | 0/0/0 | 0 |
+| `pair_lag1_b6`（LAG1+bufs6, 12s） | 100.00% | 58.6ms | 90.9ms | 120.0 | 0/0/0 | 0 |
+| `auto_steady_30`（marker off 回归） | 100.00% | — | — | 120.0 | 0/0/0 | 0 |
+
+- 复现台已能同时度量并区分：配对质量（`[pair2] strict`）、延迟（`[lat]`）；`LAGMARK=0` 相对 `=1` 省约 **33ms（一整帧）**，
+  与 2077 真机实测一致（44 vs 74–78ms）。
+- `WGC_LAGMARK=0` 的帧生命周期修复后 strict 仍 100%、稳态 120、无 drainfail/starve/dev_removed；
+  `wgc marker decode` 在 marker-on 场景 ok=296 fail=4（启动阶段）。
+- 下一步真机：`LAGMARK=0` 视觉确认重影是否消失（bench 无法看），并补 ESC 菜单验证。

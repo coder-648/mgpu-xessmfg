@@ -63,3 +63,24 @@ Reprojection = inverse(curViewProj) * prevViewProj        // 用当前帧深度�
 | `[XeFG] UIComposition=false` | `--fg-ui none` | 我们没有 UI 纹理，AUTO 会白等 |
 | `[FrameGen] FTInput=2` | `--fg-rt 0` | 喂 `frameRenderTime = 0` |
 | `[XeFG] DebugView` / corner tags | `--fg-debug-tag-interp` / `--fg-debug-only-interp` | 只上插值帧，伪影看得更清楚 |
+
+## 6. “DLSSG 给的是高分辨率 MV，XeFG 怎么办” —— OptiScaler 的答案是“不处理”
+
+2026-12-12 逐行核对（完整证据：`docs/findings/OPTISCALER_XEFG_MV_DEPTH_SIZING.md`）：
+
+- 它**从不重采样 MV/Depth**：`Streamline_Inputs.cpp:409-417` 取 tag/desc 的 extent，
+  `XeFG_Dx12.cpp:218-225` 原样当 `resourceSize` 传出去；`shaders/` 里只有
+  `camera_motion/`（补速度）与 `depth_scale/`（值域），没有 resample/dilate。
+- 对 dilated（display-res）MV 只有**闸门**：不满足 `IsLowResMV()||nativeAA||
+  ForceFGRenderSizeMVs||IgnoreInitChecks` 就直接 `FGEnabled=false`，
+  菜单写 “Requires disabling dilated motion vectors”（`XeFG_Dx12.cpp:593-595`、
+  `menu_common.cpp:5763-5786`）。
+- `[XeFG] HighResMV` 不是“转换开关”，只是把游戏声明（SL `motionVectorsDilated`）
+  透传给库的 init flag。
+- 它与尺寸相关的唯一不变量是 **`mv_scale = mvecScale × 已 tag 的 MV 宽度`**
+  （`Streamline_Inputs.cpp:243-250`）—— 换纹理尺寸时 scale 跟着走。
+
+⇒ 我们需要“低分辨率 MV”时**只能自己缩内容**（官方指南也这么说：低分辨率推荐、
+XeFG 内部 upsample + 用 depth dilate）。缩完之后要核对的量就是 `mv_scale`
+是否与新的 tag 网格一致，别的都不必抄。
+

@@ -18,6 +18,14 @@
 #include <cstring>
 #include <string>
 
+namespace mgpu::fg {
+// ★★ 2026-12-12（对齐 MFG-Unlocker `kMaxGenerated = 5`）：
+//   解锁与 Init 用的是**容量**，不是每批的请求帧数。
+//   每批实际生成几张由 `ExecuteParams::interpolatedFrames` 给。
+//   把容量也补成请求值会让库的输出数组处于边界（真机：output[1]==output[2]）。
+inline constexpr unsigned kXefgCapacity = 5u;
+}
+
 namespace mgpu::fg::xefg_unlock {
 
 struct Site {

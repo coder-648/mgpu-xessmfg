@@ -27,6 +27,11 @@ void  set_host(INgxFrontHost* host);
 bool  install();
 void* real_get_proc(HMODULE m, const char* name);
 bool  installed();
+// 单向撤回"支持 FG"的承诺：一旦本侧决定不承接标题的原生 DLSS-G（我们生成不了
+//   插值帧），就不能再承诺 —— 否则标题每帧都会重试 CreateFeature。
+//   对齐 lock_frame/faker_fg/provider.cpp 的 provider_block_fg()/
+//   nvngx_withdraw_frame_generation()。
+void  withdraw_fg();
 }  // namespace ngx_front
 
 }  // namespace mgpu::fg

@@ -43,7 +43,8 @@
 **通用/复现台**：`MGPU_FR_CODEC=1`、`MGPU_MV_IMPL=fr_direct`、`MGPU_DP_IMPL=fr_direct`、`MGPU_UI_PROTO=codec`、
 `MGPU_UI_IMPL=fr_direct`、`MGPU_MV_SCALE_PCT=100`、`MGPU_DEPTH_FP16=1`、`MGPU_COLOUR_DIRECT_SRV=1`、
 `MGPU_PF_THREAD=0`、`MGPU_COLOUR_D11=0`、`MGPU_LUT_EVERY=4`。
-**已删除/不再使用**：`MGPU_H_MODE`、`MGPU_H_DIV`、`MGPU_H_FUSED`、`MGPU_FR_DELTA`、`MGPU_MARKER_READ`（真实游戏按需 A/B）。
+**已删除/不再使用**：`MGPU_H_MODE`、`MGPU_H_DIV`、`MGPU_H_FUSED`、`MGPU_FR_DELTA`。
+**按需 A/B（默认关）**：`MGPU_MARKER_READ`（`wgc_capture_win.cpp` 实现，真机 `pairmiss` 排查时与生产端 `MGPU_MARKER=1` 成对开启）。
 
 ## 4. CP2077 真机实验方案（4K DLAA / 100% MV+Depth / UI / 重场景 / 自动档）
 
@@ -118,3 +119,14 @@
 - 不要把从 WSL 的 `env VAR=...` 传给 Windows 进程（不生效）；一律写进 bat 或 `set` 后再起进程。
 - 真机若用 `MGPU_FR_CODEC=d` 只开 depth，界面会走 legacy UI/缺 MV fr；本实验固定 `=1` 并显式 `*_IMPL=fr_direct`。
 - 关消费者前让游戏保持在场景内，避免 `pub stall`/credit 误判；`06_restore.bat` 可恢复游戏原文件。
+
+### 4.7 2026-12-15 真机第二跑后的更正（最新口径）
+- **模型**：多帧 3x/4x 当前定版 = `MGPU_MFG_PORT=1` 的 **ported MFG model 15→16 + 100% MV/Depth**（画质最好）；
+  早期文档“keep2x 更好”的结论已过期（`docs/findings/MFG.md` §7.4 已加更正），不要再关 `MGPU_MFG_PORT`。
+- **配对**：`prod_2077` / `cons_2077` 现在默认 `MGPU_MARKER=1` / `MGPU_MARKER_READ=1` / `MGPU_WGC_LAGMARK=1`；
+  第一/二跑实际是 `MARKER=0` 的时间戳回退配对（`[wgc] marker decode ok=0`），不能算 marker 精准配对。
+- **输出口径**：`[perf] out=` / `out_meas` 已改为实测上屏帧率（ΔPresentCount/Δt），名义值看 `out_decl`/`decl=`。
+
+---
+
+> 后续：2026-12-16 的 1X 纯显示/全程 120Hz、k 换档守卫、v1/v2 配对与复现台结果见 [`57_ROUND_SUMMARY_2026-12-16.md`](57_ROUND_SUMMARY_2026-12-16.md)。

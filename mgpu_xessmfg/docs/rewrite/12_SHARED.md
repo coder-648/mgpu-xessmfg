@@ -225,4 +225,14 @@ UI/HUDless 槽在 v1 中保留但默认不启用（与 16 的路线一致）。
 - **P3（consumer 数据面，2026-12-04）**：颜色/HUDless/码流/marker 改**构建期 CSO**；
   marker 4×4 多数票读回；1X 门控（`fg_enabled`）；设备移除/FAULT 退出。
 - **仍待**：P4（控制收口）。
+- **v4 协议（2026-12-11，13 §13.8 canonical）**：
+  - `kVersion = 4`；`XmFrameShared` 补齐完整元数据（output / present_id / pub_seq /
+    frame_time / 相机三轴 / 前后帧 clip 矩阵）；
+  - `XmControl` 新增 `codec_required / unsupported / unsupported_reason / degraded`，
+    配套纯逻辑 `xm::check_canonical()` + `unsupported_text()`（`test_xm_protocol` 锁定）；
+  - **发布顺序**改为"先写 `frames[slot]`、最后 Signal 槽 fence"（验证版 4725-4727）；
+  - 槽几何：MV/depth **100%**、码流字节槽；stream UI 的语义固定为 **hudless patch**，
+    几何 = **输出尺寸**（`ui_synth` / `hudless_reconstruct` 都是绝对像素索引）；
+  - producer/consumer 任何一侧做不到 = **直接告知不支持**（消费者停在 1X），
+    不再静默退回纹理槽/升降采样（降级路径 = `MGPU_TRANSPORT=resample`，默认关）。
 - 旧 `ProducerRuntimeWin` / `MvDepthRing` 只在 `MGPU_LEGACY_MVRING=1` 下参与编译。

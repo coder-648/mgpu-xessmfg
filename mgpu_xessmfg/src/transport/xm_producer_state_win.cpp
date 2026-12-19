@@ -86,7 +86,8 @@ bool g_credit_starve = false;          // 看门狗 2：连续超时（free-run 
 // ---- P2：布局/相机/三时间戳/cap/marker -------------------------------------
 xm::Layout      g_layout{};
 bool            g_ui_patch = true;     // MGPU_UI_PATCH（默认开）
-bool            g_marker_on = false;   // MGPU_MARKER（默认关，P8 标定）
+bool            g_marker_on = false;
+uint64_t        g_last_pub_ms = 0ull;   // MGPU_MARKER（默认关，P8 标定）
 // ★★ 2026-12-12 诊断计数（每 240 帧汇总一行：一次运行就能定位所有早退/跳过）
 uint64_t        g_dbg_rec = 0;
 uint64_t        g_dbg_stamp_ok = 0;

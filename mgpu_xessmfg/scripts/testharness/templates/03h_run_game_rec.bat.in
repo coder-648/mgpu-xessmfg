@@ -1,0 +1,21 @@
+@echo off
+rem ============================================================================
+rem  03h: ISOLATION STEP C -- B + record copies on the game's command list
+rem
+rem  Isolates item #1 of the interference audit: MGPU_RECORD_COPY=2 records
+rem  full-resolution MV/depth/colour copies on the GAME's command list every
+rem  frame (4K: ~33MB per texture). With no consumer nobody reads them.
+rem
+rem  Run WITHOUT the consumer. Record RTSS after ~60s, same scene:
+rem      fps / GPU util / frame time
+rem  C vs B gives the cost of the record copies in ms/frame.
+rem ============================================================================
+setlocal EnableExtensions
+set "MGPU_ADVERTISE_FG=0"
+set "MGPU_RECORD_COPY=2"
+set "MGPU_UI_PATCH=0"
+set "MGPU_PACE=0"
+set "MGPU_CREDIT=0"
+echo [C] ADVERTISE_FG=0 RECORD_COPY=2 UI_PATCH=0 PACE=0 CREDIT=0
+echo [C] no consumer. record RTSS fps / GPU util / frame time (~60s, same scene)
+call "%~dp003_run_game.bat"

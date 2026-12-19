@@ -70,9 +70,12 @@ inline void build_projection(float out[16], float fov_y_rad, float aspect, float
     m[11] = 1.0f;
     m[14] = -(near_z * far_z) / (far_z - near_z);
     if (depth_inverted) {
-        // 反向 Z：近->1, 远->0
+        // 反向 Z：近->1, 远->0（等价于 XMMatrixPerspectiveFovLH 交换 near/far：
+        //   m10 = near/(near-far)；m14 = -far*near/(near-far) = +(near*far)/(far-near)）
+        //   ★ 2026-12-16：原来 m14 写成 (near*far)/(near-far)（符号反了）⇒ z_ndc 在 near 处=-1，
+        //   与 INIT_FLAG_INVERTED_DEPTH 矛盾 ⇒ 深度反投影整片错、边缘伪影。
         m[10] = near_z / (near_z - far_z);
-        m[14] = (near_z * far_z) / (near_z - far_z);
+        m[14] = (near_z * far_z) / (far_z - near_z);
     }
     std::memcpy(out, m, sizeof(m));
 }

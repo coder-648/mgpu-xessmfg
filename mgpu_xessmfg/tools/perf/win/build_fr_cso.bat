@@ -20,6 +20,7 @@ fxc /nologo /T cs_5_0 /E Encode /DDEPTH32=1 /DTILE_DELTA=1 /Fo "%OUT%\fr_encd32.
 fxc /nologo /T cs_5_0 /E Decode /DDEPTH32=1 /DTILE_DELTA=1 /Fo "%OUT%\fr_decd32.cso" "%HLSL%" || exit /b 1
 fxc /nologo /T cs_5_0 /E Encode /DDEPTH32=1 /DDEPTH_FP16=1 /DTILE_DELTA=1 /Fo "%OUT%\fr_encd32f16.cso" "%HLSL%" || exit /b 1
 fxc /nologo /T cs_5_0 /E Encode /DUIFMT_R10=1 /DUI_ALPHA_SPARSE=1 /Fo "%OUT%\fr_encode10.cso" "%HLSL%" || exit /b 1
+fxc /nologo /T cs_5_0 /E Encode /DUIFMT_R10=1 /Fo "%OUT%\fr_encode10o.cso" "%HLSL%" || exit /b 1
 fxc /nologo /T cs_5_0 /E Decode /DUIFMT_R10=1 /Fo "%OUT%\fr_decode10.cso" "%HLSL%" || exit /b 1
 fxc /nologo /T cs_5_0 /E Decode /DUIFMT_R10=1 /DFINAL_COMPOSE=1 /Fo "%OUT%\fr_decode10_final.cso" "%HLSL%" || exit /b 1
 echo [cso] all fr_codec CSOs built

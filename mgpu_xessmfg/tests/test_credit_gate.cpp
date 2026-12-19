@@ -164,7 +164,10 @@ static void test_stall_row() {
     // 常量与 §26.9 的超时矩阵一致
     CHECK(kCreditStallRowMax >= 2u);
     CHECK(kCreditConsumerDeadUs >= 100000ull);
+    // 50ms = 1.5 批：必须**大于**一批（33ms）的合法等待，否则每帧都判超时丢帧。
     CHECK(kCreditWaitTimeoutUs == 50000ull);
+    CHECK(kCreditWaitTimeoutUs > 33000ull);
+    CHECK(kCreditWaitTimeoutUs < kCreditConsumerDeadUs);   // 不能先于"消费端已死"判决
 }
 
 int main() {

@@ -7,6 +7,13 @@
 源码参照是 `lock_frame/`（基础管线）与 `dynamic_frame/`（管线 + 动态控制）；
 新工程**不复制**它们的源码，只复刻逻辑并用测试证明等价。
 
+## 近期交接（按时间）
+
+- [`55_PERF_MATRIX_PLAN.md`](55_PERF_MATRIX_PLAN.md) —— 复现台矩阵与 perf 结论。
+- [`56_ROUND_SUMMARY_2026-12-15_AND_2077_PLAN.md`](56_ROUND_SUMMARY_2026-12-15_AND_2077_PLAN.md) —— 2026-12-15 总结与 CP2077 真机方案。
+- [`57_ROUND_SUMMARY_2026-12-16.md`](57_ROUND_SUMMARY_2026-12-16.md) —— **2026-12-16 本轮总结 + 真机测试交接**（lag0 重影修复、配对 v1/v2 + OF 降级、1X 纯显示/120Hz 全程上限、k 换档守卫、复现台结果与启动步骤）。
+- [`58_WGC_LOWLAT_LANE_SUMMARY_2026-12-19.md`](58_WGC_LOWLAT_LANE_SUMMARY_2026-12-19.md) —— **2026-12-19 WGC 低延迟档 + capture lane 总结**（颜色/MV/DP 指纹验证、残影根因修复、lane/lowlat 默认、真机结果与后续）。
+
 ## 阅读顺序
 
 1. [`00_STRATEGY.md`](00_STRATEGY.md) —— 为什么重写、策略、硬规则、里程碑总览。
@@ -35,7 +42,18 @@
   `34_FSR_LANE_REGULATOR`（FSR-lane 专线：H 固定 → cap=H/k 派生 → 窗口级 k 搜索；
   固定 T 断掉 credit 反馈环，消掉 30×3 棘轮；纯核 `k_gear_sw.h` + 离线单测）→
   `35_PROBE_POLICY_AND_PRESENTER`（下探策略修正：余量+长驻留+逐档退避；以及
-  presenter/interpolation 双线程结构项的可行性判定 —— v2 失败教训与 FSR3 官方对照）。
+  presenter/interpolation 双线程结构项的可行性判定 —— v2 失败教训与 FSR3 官方对照）→
+  `36_JITTER_FLICKER_ANALYSIS`（抖动/闪烁归因：**输出侧网格相位**，与采集侧无关；displaced 4.2%→4.8% 的实验）→
+  `37_CONSUMER_V4_NONVRR`（v4 决策：不再依赖 VRR，把"贴面板翻转"换成"贴名义 vblank"；V0–V3 分步）→
+  `38_HANDOFF_CONSUMER_V4`（交接：输入链 1X（strip+fake player+8 钩子）、tag lane、开关表、落点）→
+  `39_CONSUMER_V4_V0`（第 ② 轮落地 + **六轮真机对照 + §17 v4 定版**：开环 limiter / 面板网格 / k 禁下探 / 关键路径与天花板结论）→
+  `40_CONSUMER_V4_TEST_PLAN`（v4 的唯一测试口径：L0 纯核 / L1 离线 / L2 真机阶梯 S0–S6、判据总表、失败决策树）→
+  `41_OPS_AUDIT_PRESENT_PATH`（**呈现路径操作审计**：30×4 下 producer 33.33ms ✅ / consumer 38.7–39.4ms ❌ 的
+  逐操作账、δ=5.4–6.1ms 的三种机制（Sleep 过冲 / perNs 偏大 / lead < Present 成本）、
+  决定性测量与 M1–M7 改动清单。**下一轮先做 M1（零代码）**）→
+  `42_LOCK_FRAME_PRESENT_REFERENCE`（**以 lock_frame 为基线**：它 4K 40×3（25ms）达标的
+  真实原因是"每批只 Present 1 次 + maxlat=1 + buffers=2 + 帧首等待"；我们 own presenter 的
+  k 次 copy+Present 把 5.8ms 额外开销加在 33.33ms 上 = δ。给出 L1–L6 与零代码 A/B 矩阵 R1–R4）。
 10. [`99_ROADMAP.md`](99_ROADMAP.md) —— 里程碑、验收、本次落地清单与风险回退。
 
 ## 每块文档的固定结构

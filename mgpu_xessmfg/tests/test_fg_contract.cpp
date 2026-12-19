@@ -77,7 +77,7 @@ void test_xm_v1_protocol() {
     using namespace mgpu::fg::xm;
     CHECK_EQ(kMaxSlots, 16u);
     CHECK_EQ(kMaxPools, 4u);
-    CHECK_EQ(kVersion, 3u);   // §27.16 池共享句柄（pool_* 字段）
+    CHECK_EQ(kVersion, 4u);   // §27.16 池共享句柄 + 13 §13.8 canonical 定版
     CHECK_EQ(kStreamMv, 0u);
     CHECK_EQ(kStreamDepth, 1u);
     CHECK_EQ(kStreamUi, 2u);       // 16：xm stream2 = UI/patch

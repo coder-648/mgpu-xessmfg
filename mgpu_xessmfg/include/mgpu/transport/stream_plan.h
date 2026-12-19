@@ -19,11 +19,13 @@
 
 namespace mgpu::fg {
 
-inline constexpr uint32_t kPlanStreams      = 4u;    // MV / depth / UI / HUDless
+inline constexpr uint32_t kPlanStreams      = 4u;    // MV / depth / UI / HUDless(旧) 或 colour(新)
 inline constexpr uint32_t kPlanMv           = 0u;
 inline constexpr uint32_t kPlanDepth        = 1u;
 inline constexpr uint32_t kPlanUi           = 2u;
-inline constexpr uint32_t kPlanHudless      = 3u;
+inline constexpr uint32_t kPlanHudless      = 3u;    // legacy HUDless（已停用）
+// ★ 2026-12-16：第 4 槽位改为 **colour** 流（raw buffer 槽；协议=kSpStream 时启用）。
+inline constexpr uint32_t kPlanColour       = 3u;
 inline constexpr uint32_t kPlanCodecTileW   = 32u;
 inline constexpr uint32_t kPlanCodecTileH   = 8u;
 inline constexpr uint32_t kPlanCodecWords   = 264u;  // 与 lossless_codec 的槽字一致
@@ -55,11 +57,14 @@ struct StreamPlanEntry {
 struct RingRequest {
     uint32_t transport_slots = 16;   // MV/depth
     uint32_t ui_slots        = 8;
-    uint32_t hudless_slots   = 8;
+    uint32_t hudless_slots   = 8;    // legacy（不再使用）
     uint32_t mv_percent      = 100;
     uint32_t depth_percent   = 150;
     bool     ui_enabled      = false;
-    bool     hudless_enabled = false;
+    bool     hudless_enabled = false;   // legacy（与 colour 共用槽位；colour 优先）
+    // ★ 2026-12-16：颜色流（协议=stream 时）的 raw buffer 槽规划。
+    bool     colour_enabled  = false;
+    uint32_t colour_slots    = 16;
     bool     codec_mv        = false;
     bool     codec_depth     = false;
     bool     require_same_content = false;   // 仅当消费端不做重建时才要求
@@ -140,9 +145,12 @@ inline RingPlan plan_ring(uint32_t render_w, uint32_t render_h, const RingReques
     ui.enabled = req.ui_enabled; ui.base_w = render_w; ui.base_h = render_h;
     ui.percent = 100; ui.bpp = 4; ui.slots = req.ui_slots;
 
+    // ★ 2026-12-16：第 4 槽位 = colour 流（raw buffer，4B/px）；旧 HUDless 已停用。
     StreamRequest hud{};
-    hud.enabled = req.hudless_enabled; hud.base_w = render_w; hud.base_h = render_h;
-    hud.percent = 100; hud.bpp = 4; hud.slots = req.hudless_slots;
+    hud.enabled = req.colour_enabled || req.hudless_enabled;
+    hud.base_w = render_w; hud.base_h = render_h;
+    hud.percent = 100; hud.bpp = 4;
+    hud.slots = req.colour_enabled ? req.colour_slots : req.hudless_slots;
 
     StreamPlanEntry e_mv = plan_one(mv, req.transport_slots);
     StreamPlanEntry e_dp = plan_one(dp, req.transport_slots);

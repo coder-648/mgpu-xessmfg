@@ -1,0 +1,51 @@
+DEPLOY 0.1.161 — 采集抖动缓冲（--df-queue 2，恢复 1 批预取）
+================================================================
+
+症状（0.1.160 那轮，k=2、DLAA）
+-------------------------------
+输出在 114~123 之间小幅摆动（这是 VRR 跟随内容，正常），但每隔几秒掉到
+98~105、严重时 91（持续 1 个窗口）。渲染卡侧完全稳定：
+
+    I_game_ms (生产者周期)   p50 16.83   min 15.80  max 17.96   ← 很稳
+    K_cap_period_ms          p50 16.7                          ← credit 网格生效
+    I_jitter_min_ms          8.282 = 恰好 1 个 vblank          ← 量化证据
+    K_df_batch_ms (呈现批)   16.2~17.5 正常，偶发 18.0~21.8    ← 掉帧在这里
+
+定位
+----
+掉帧窗口与"消费侧到帧间隔"一一对应：
+
+    dip 窗口 (batch>17.5, n=44)  I_arrival_ms 17.52
+    正常窗口 (n=90)              I_arrival_ms 16.85
+
+而 P_capture / P_present / P_total 在两类窗口里几乎一样（4.65/4.33、7.15/7.21、
+12.9/12.55）—— 所以不是我们的 XeFG 变慢，也不是 credit 网格失效：
+**是 WGC 到帧在合成节拍上量化（±1 vblank），而 depth=1 没有预取**，
+一帧晚到 1 个 vblank 就把这一批从 2 vb 推到 3 vb（120 -> 100）。
+
+为什么以前"固定倍率非 VRR 稳定"：固定刷新下 presenter 按网格预排，不需要
+"发现新帧"；VRR 下是到达驱动，晚到就是晚出。
+
+修改
+----
+· 97_vrrfill / 97_fill120 / 97_cpu45 / 96_cap 从 `--df-queue 1` 改为 `--df-queue 2`
+  （= 1 批预取；g_df_queue 的编译默认本来就是 2，之前被脚本覆盖成 1）
+· `--df-queue` 允许 1..4；传 1 时打印说明（depth 1 没有抖动缓冲）
+· 清掉脚本里已退役的 `--df-k-pin` / `--df-probe` / `--df-probe-period-ms`
+
+代价：+1 批延迟（≈16.7 ms）。
+
+校验：df_cap 111 / df_beat 191 / df_scripts 1188 → 0 failures
+
+部署
+----
+df_test\dynamic_frame.exe   325f2733bcb04aac591701b89d0b8961   (0.1.161)
+fakerFG.dll / xess_mfg_producer.dll：未变（0.1.160 的那份）
+回滚：df_test\backup_20261203_010256_v01160\
+
+这轮看
+------
+· 日志新增：`df queue: depth 1 has no capture-jitter buffer ...`（只有传 1 时出现）
+· K_df_batch_ms 应稳定在 16.2~17.2，不再出现 18~22
+· K_df_out_hz 112~123，不再掉到 91~105
+· I_arr_drops 应接近 0（掉帧窗口的主要伴随量）

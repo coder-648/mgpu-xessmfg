@@ -8,6 +8,7 @@
 //  legacy = 把 v4 的六项开关关掉，复现 96e，用来做 A/B 基线。
 // ============================================================================
 #include "mgpu/runtime/host_ctx.h"
+#include "mgpu/runtime/dataset_dump.h"
 
 namespace mgpu::host {
 namespace {
@@ -57,6 +58,31 @@ int host_run(const HostRunDesc& desc) {
     // ★★ 2026-12-14（传输计划）：消费者在这里**决定每条流**的协议与参数；
     //   握手时下发，生产者只按计划创建资源。
     h.tp_plan = mgpu::fg::xm::plan_from_env();
+    // ★ 2026-12-16（颜色流协议）：消费者选择的颜色传输协议 -> HostCtx 分派。
+    //   0 = WGC（默认，完全兼容旧路径） / 1 = stream（环内颜色流）。
+    h.colour_proto = (h.tp_plan.s[mgpu::fg::xm::kStreamColour].protocol ==
+                      mgpu::fg::xm::kSpStream) ? 1u : 0u;
+    // ★ 2026-12-18：颜色来源双实现（接口隔离）：按协议构造对应实现，流水线只调 IColourSource。
+    h.colour_source = mgpu::host::make_colour_source(
+        h.colour_proto ? mgpu::host::ColourProto::Stream : mgpu::host::ColourProto::Wgc);
+    h.pair_spec = h.tp_plan.pair;
+    h.pair_proto_id = h.pair_spec.protocol;
+    h.pair_proto_flags = h.pair_spec.flags;
+    h.pair_proto = &mgpu_pair_proto::select_protocol(h.pair_spec);
+    // ★ 2026-12-15（协议驱动/消费者决定资源）：自持呈现 uiMode 不是 AUTO(0)/BACKBUFFER_HUDLESS(4)
+    //   ⇒ 消费者根本不会重建/使用 HUDless ⇒ 计划里明确关掉 ui 流，生产者据此不做
+    //   UI synth/encode（那段跑在游戏自己的 command list 上，真机实测把游戏从 44fps 拉到 28）。
+    {
+        const char* po = std::getenv("MGPU_PRESENT_OWNER");
+        if (po != nullptr && po[0] == 'o' && po[1] == 'u') {
+            int um = 1;
+            if (const char* e = std::getenv("MGPU_OWN_UI_MODE")) { um = std::atoi(e); }
+            if (um != 0 && um != 4) {
+                h.tp_plan.s[mgpu::fg::xm::kStreamUi].flags |= mgpu::fg::xm::kStreamFlagOff;
+                (void)mgpu::fg::xm::plan_seal(h.tp_plan);   // ★ 改过 plan 必须重新封 CRC（否则生产者 REJECT crc）
+            }
+        }
+    }
 
     int rc = host_init_params(p);
     if (rc != 0) { return rc; }
@@ -82,6 +108,14 @@ int host_run(const HostRunDesc& desc) {
     h.k_band_on      = mgpu::env_flag_value(std::getenv("MGPU_K_BAND_VSYNC"), true) &&
                        !h.k_auto;
     h.panel_hz       = (p.vcfg.c_max_hz > 1.0) ? p.vcfg.c_max_hz : 120.0;
+    // ★ 2026-12-19：采集模式（MGPU_CAPTURE_ONLY=1）：consumer 当采集卡 —— 全程 1X/real-only、
+    //   不做 FG 插帧/换档/限帧 pace（stage_pacing 早退）；只收流 + dump + 呈现真帧。
+    if (mgpu::env_flag_value(std::getenv("MGPU_CAPTURE_ONLY"), false)) {
+        h.fg_k = 1; h.fg1x_k = 1; h.fg_target_k = 1;
+        h.fg1x.store(true, std::memory_order_relaxed);
+        std::puts("[host] CAPTURE_ONLY: 1X capture mode (no FG / no pace / no Execute)");
+        std::fflush(stdout);
+    }
     {
         mgpu::runtime::VblankPllConfig pc{};
         pc.period_ns = static_cast<int64_t>(std::llround(1e9 / h.panel_hz));
@@ -172,11 +206,23 @@ int host_run(const HostRunDesc& desc) {
     {
         int d = 1;
         if (const char* e = std::getenv("MGPU_PF_DEPTH")) { d = std::atoi(e); }
-        h.pf_q.set_depth(static_cast<uint32_t>(d < 1 ? 1 : d));
+        if (d < 1) { d = 1; }
+        if (d > 4) { d = 4; }
+        h.pf_depth_base = static_cast<uint32_t>(d);
+        // 棘轮延迟上限默认 = base+1（最多多留 1 批 = 1 个输入帧周期；D 1→2 封顶），
+        //   MGPU_PF_DEPTH_MAX 可显式放宽（≤4，注意 own 环深 4）。
+        int dmax = (d < 2) ? 2 : d;
+        if (const char* e = std::getenv("MGPU_PF_DEPTH_MAX")) { dmax = std::atoi(e); }
+        if (dmax < d) { dmax = d; }
+        if (dmax > 4) { dmax = 4; }
+        h.pf_depth_max = static_cast<uint32_t>(dmax);
+        // ★ 2026-12-19 P1：默认开启节点队列棘轮延迟（可用 MGPU_PF_RATCHET=0 关闭）
+        h.pf_ratchet_on = mgpu::env_flag_value(std::getenv("MGPU_PF_RATCHET"), true);
+        h.pf_q.set_depth(static_cast<uint32_t>(d));
         // 配对开关：`MGPU_PAIR=0` 回到 acquire_next（FIFO）。
         h.pair_on = mgpu::env_flag_value(std::getenv("MGPU_PAIR"), true);
-        std::printf("[host] pf handoff depth = %u (1 = original, 2 = prep one batch ahead)\n",
-                    h.pf_q.depth());
+        std::printf("[host] pf handoff depth = %u (1 = original, 2 = prep one batch ahead) ratchet=%d max=%u\n",
+                    h.pf_q.depth(), h.pf_ratchet_on ? 1 : 0, h.pf_depth_max);
         std::fflush(stdout);
     }
     if (want_pf && !h.game_mode) {
@@ -261,6 +307,8 @@ int host_run(const HostRunDesc& desc) {
         // ★★ 2026-12-13（异常感知）：看门狗。主循环 1.5 s 不推进就打印卡在哪一步 +
         //   设备移除原因 + DRED 面包屑（消费端"设备被打掉"时主线程常直接卡死在 D3D 调用里）。
         host_watchdog_start(h.dev.Get());
+        std::printf("[host] exit hotkey: Ctrl+Alt+Q (global)\n");
+        std::fflush(stdout);
         host_stage("loop");
         while (!quit && now_ms() < t_end) {
             if (InterlockedCompareExchange(&g_ctrl_quit, 0, 0) != 0) { quit = true; }
@@ -269,6 +317,20 @@ int host_run(const HostRunDesc& desc) {
             while (PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE)) {
                 if (m.message == WM_QUIT) { quit = true; }
                 TranslateMessage(&m); DispatchMessageW(&m);
+            }
+            // ★ 2026-12-16（覆盖层热键退出）：overlay 常驻顶层时用户无法切回终端；
+            //   全局轮询 **Ctrl+Alt+Q**（GetAsyncKeyState 不依赖窗口焦点），松手再按才触发。
+            {
+                static bool s_hk_down = false;
+                const bool down = ((GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0) &&
+                                  ((GetAsyncKeyState(VK_MENU) & 0x8000) != 0) &&
+                                  ((GetAsyncKeyState('Q') & 0x8000) != 0);
+                if (down && !s_hk_down) {
+                    std::printf("[host] exit hotkey Ctrl+Alt+Q -> quit\n");
+                    std::fflush(stdout);
+                    quit = true;
+                }
+                s_hk_down = down;
             }
             if (quit) { break; }
 
@@ -337,10 +399,12 @@ int host_run(const HostRunDesc& desc) {
             if (h.present_thread && h.present_worker.joinable()) { h.present_worker.join(); }
             h.pf_q.close();
             if (h.pf_worker.joinable()) { h.pf_worker.join(); }
-            std::printf("[host] PF thread joined: filled=%llu taken=%llu held=%d\n",
+            std::printf("[host] PF thread joined: filled=%llu taken=%llu held=%d ratchet depth=%u up=%u down=%u\n",
                         static_cast<unsigned long long>(h.pf_q.filled()),
                         static_cast<unsigned long long>(h.pf_q.taken()),
-                        h.pf_q.held() ? 1 : 0);
+                        h.pf_q.held() ? 1 : 0, h.pf_q.depth(),
+                        static_cast<unsigned>(h.pf_ratch_up_n),
+                        static_cast<unsigned>(h.pf_ratch_down_n));
             std::fflush(stdout);
         }
         std::printf("[host] segment done rate=%.0f frames=%llu\n", rate,
@@ -354,6 +418,26 @@ int host_run(const HostRunDesc& desc) {
     if (h.sync != nullptr) {
         h.sync->hb_consumer_ms = 1ull;
         MemoryBarrier();
+    }
+    // ★ 2026-12-19：内存缓冲 dump —— 采集结束后等待写盘线程把内存队列全部落盘
+    if (mgpu::host::cdump_enabled()) {
+        mgpu::host::cdump_begin_flush();
+        std::puts("[dumpC] flushing memory buffer to disk ...");
+        int ticks = 0;
+        while (mgpu::host::cdump_busy()) {
+            Sleep(500);
+            if ((++ticks % 20) == 0) {
+                uint64_t ram = 0, wr = 0, dr = 0;
+                mgpu::host::cdump_status(&ram, &wr, &dr);
+                std::printf("[dumpC] flushing ... ram=%lluMB written=%llu drops=%llu\n",
+                            static_cast<unsigned long long>(ram),
+                            static_cast<unsigned long long>(wr),
+                            static_cast<unsigned long long>(dr));
+                std::fflush(stdout);
+            }
+        }
+        std::puts("[dumpC] flush done");
+        std::fflush(stdout);
     }
     std::printf("[host] graceful shutdown: producer notified, wait 300ms\n");
     std::fflush(stdout);

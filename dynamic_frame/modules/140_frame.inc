@@ -284,7 +284,6 @@ static uint32_t g_df_gap_resets      = 0;   // history resets applied because of
 // A10: DLSSG.TargetFrameRate as declared by the title. Intent, not a measurement - it never
 // feeds T (that stays frame_time_ms); it only explains why the output target is or is not
 // reachable, and is printed next to C.
-static uint32_t g_df_intent_hz    = 0;
 
 // 1 when `seq` skips at least one publication after `last`. `last == 0` (session start) never
 // counts as a gap. Pure and host-tested: mgpu_pair::pub_gap (tests/dynamic_frame_gap).
@@ -626,7 +625,6 @@ static void run_frame_ex(ID3D11Texture2D* colour11)
         // A10: the title's declared target rate, carried per publication. Recorded only to
         // explain the controller's decision (intent vs what the panel/C can do).
         if (g_ctl->frames[pair_slot].target_frame_rate > 0) {
-            g_df_intent_hz = g_ctl->frames[pair_slot].target_frame_rate;
         }
         // A8: an interval that spans a hole is 2T, not an input period. Do not feed it to the
         // rate estimator; forget the baseline so the NEXT interval is measured on its own
@@ -1269,6 +1267,10 @@ static void run_frame_ex(ID3D11Texture2D* colour11)
             // exactly what XeFG_Dx12::Dispatch does when Depth/Velocity are not ready.
             // A short tolerated run additionally keeps the same state (g_mv_gate_tolerated
             // only changes the log/tag guard, not the library).
+            // v0.1.174：按原因计数（每帧一次，不看日志节流）。
+            if (hard_miss) { ++g_df_1x_pair; }
+            else if (g_df_1x_mode) { /* 真 1X，不算异常 */ }
+            else { ++g_df_1x_mv; }
             if (!hard_miss && g_fg_gate_hold > 0 && miss_run <= g_fg_gate_hold) {
                 g_mv_gate_tolerated = true;
                 if (!tolerated_run) {
@@ -1598,6 +1600,11 @@ static void run_frame_ex(ID3D11Texture2D* colour11)
     UINT proj_w = g_ctl->frames[slot].render_w;
     UINT proj_h = g_ctl->frames[slot].render_h;
     if (proj_w < 64 || proj_h < 64) { proj_w = g_width; proj_h = g_height; }
+    // v0.1.143：缓存**真实的渲染尺寸**给决策核当"画质档位变化"的事件源。
+    if (g_ctl->frames[slot].render_w >= 64 && g_ctl->frames[slot].render_h >= 64) {
+        g_df_frame_render_w = g_ctl->frames[slot].render_w;
+        g_df_frame_render_h = g_ctl->frames[slot].render_h;
+    }
     const float const_aspect = static_cast<float>(proj_w) / static_cast<float>(proj_h);
     // v6: a real camera beats --fg-fov. FSR 3.1 exports near/far/vfov; DLSS-SR does
     // not, so those games keep the --fg-fov / --fg-zn constants.
@@ -1922,15 +1929,37 @@ static void run_frame_ex(ID3D11Texture2D* colour11)
     // leaves the baseline behind, and this is the frame that must reset. A coast re-tags
     // the same publication (delta 0) and keeps history.
     const uint64_t tag_pub = fr.pub_seq;
+    const uint64_t g_df_last_tagged_seq_before = g_df_last_tagged_seq;   // v0.1.185：诊断用
     const bool gap_reset = ::mgpu_pair::pub_gap(tag_pub, g_df_last_tagged_seq);
     if (tag_pub != 0 && (g_df_last_tagged_seq == 0 || tag_pub > g_df_last_tagged_seq)) {
         g_df_last_tagged_seq = tag_pub;
     }
-    cd.resetHistory = (((fr.fg_flags & mgpu::kInputFlagResetHistory) != 0) || gap_reset) ? 1u : 0u;
+    // v0.1.186：**gap 不再强制 resetHistory**。
+    //
+    // 文档 L890：resetHistory 是给**场景切换/镜头瞬移**用的（内容不连续）。
+    // 而我们的 gap_reset 只表示"有一帧没被打 tag"（配对/丢弃造成），内容其实连续 ——
+    // 于是 (prev, cur) 跨两个输入周期，XeFG 把两张插值帧放在 1/3、2/3 处**正是对的**。
+    // 之前把它当 reset，库就会**整帧跳过插值**：07:33 那轮 emitted=1 的 61 批 **全部** reset=1，
+    // 输入 40 fps 下每批少 2 帧 = 每 ~2 s 一个 25 ms 空洞 = 持续顿挫。
+    cd.resetHistory = ((fr.fg_flags & mgpu::kInputFlagResetHistory) != 0) ? 1u : 0u;
     if (gap_reset) {
         ++g_df_gap_count;
         ++g_df_gap_resets;
         dm_ledger_add(kDmLedGap);     // P4: a real frame was never tagged
+        // v0.1.185：**把 gap 的原因打出来**。每次 gap 都会让下一帧 resetHistory=1，
+        // XeFG 因此跳过该帧插值（evaluated: 07:33 那轮 emitted=1 的 61 批 **全部** reset=1），
+        // 输入 40 fps 下就是 25 ms 的空洞 —— 这就是"每 ~2 s 顿一次"的来源。
+        static UINT32 s_told_gap = 0;
+        if (s_told_gap < 12u) {
+            ++s_told_gap;
+            logf_("[lock] df gap: tagged pub %llu (last %llu, delta %llu)"
+                  " arr_drops=%u slot_drops=%u skips=%u pair_miss=%u -> resetHistory\n",
+                  static_cast<unsigned long long>(tag_pub),
+                  static_cast<unsigned long long>(g_df_last_tagged_seq_before),
+                  static_cast<unsigned long long>(tag_pub > g_df_last_tagged_seq_before
+                      ? tag_pub - g_df_last_tagged_seq_before : 0ull),
+                  g_arr_drops, g_slot_drops, g_df_vrr_skips, g_df_pair_miss_run);
+        }
     }
     if (cd.resetHistory != 0) { dm_ledger_add(kDmLedReset); }   // P4: history invalidated
     if ((fr.fg_flags & mgpu::kInputFlagResetHistory) != 0) {
@@ -1969,7 +1998,14 @@ static void run_frame_ex(ID3D11Texture2D* colour11)
     // EMA (default), the raw last interval, a 16-sample median that ignores WGC's
     // +-1 vblank quantization, or that median snapped to whole vblanks.
     static double g_fg_rt_fed_ms = 0.0;   // v0.1.35：日志里显示实际喂给 XeFG 的值
-    double rt_ms = g_fg_rt_producer ? game_median_ms() : fg_render_time_ms();
+    // v0.1.99：固定面板 + FG on 时下面的绝对 k*vblank 会**覆盖**任何测量值，所以
+    // 不要先做一次 16 元素排序（game_median_ms）再丢掉 —— 那是每帧的白工。
+    const double rt_vb0 = refresh_ms();
+    const double rt_k0  = static_cast<double>(g_fg_interp_actual) + 1.0;
+    const bool   rt_abs_known = (rt_vb0 > 0.5) && (g_fg_interp_actual >= 1) && !g_fg_rt_zero;
+    double rt_ms = rt_abs_known
+                       ? (rt_k0 * rt_vb0)
+                       : (g_fg_rt_producer ? game_median_ms() : fg_render_time_ms());
     if (rt_ms <= 0.0 && g_fg_rt_producer) { rt_ms = fg_render_time_ms(); }
     // v0.1.35（R34）：**无条件**喂 k*vblank。
     //
@@ -1992,8 +2028,9 @@ static void run_frame_ex(ID3D11Texture2D* colour11)
             static double told_rt = -1.0;
             if (std::fabs(told_rt - rt_abs) > 0.4) {
                 told_rt = rt_abs;
-                logf_("[lock] df rt: frameRenderTime %.1f -> %.1f ms (%ux%.2f vblank, fixed panel)"
-                      "\n", rt_ms, rt_abs, static_cast<unsigned>(k_now), vb);
+                logf_("[lock] df rt: frameRenderTime = %.1f ms (%ux%.2f vblank, fixed panel)"
+                      " - absolute, never from a shaped measurement\n",
+                      rt_abs, static_cast<unsigned>(k_now), vb);
             }
             rt_ms = rt_abs;
         }
@@ -2193,6 +2230,20 @@ static void run_frame_ex(ID3D11Texture2D* colour11)
     g_presented_n   += 1;
     if (g_dm_windows != nullptr) {
         dm_note_present_status(static_cast<int>(sr), ps.framesPresented);
+    }
+    // v0.1.177：库自己的插值结果码（每批一次）。
+    df_note_fgr(static_cast<int32_t>(ps.frameGenResult));
+    if (ps.framesPresented < g_fg_interp_actual + 1u &&
+        ps.frameGenResult != XEFG_SWAPCHAIN_RESULT_SUCCESS) {
+        static UINT32 s_told = 0;
+        if (s_told < 10u) {
+            ++s_told;
+            logf_("[lock] xefg: present returned %u frame(s), result=%d (%s)\
+",
+                  ps.framesPresented, static_cast<int>(ps.frameGenResult),
+                  (ps.frameGenResult == XEFG_SWAPCHAIN_RESULT_SUCCESS)
+                      ? "ok" : "see xefg_swapchain_result_t");
+        }
     }
 
     // ---- L0 显示真相（M1/M2/M3）：每个 Present 采一次 GetFrameStatistics ----------------
@@ -2856,8 +2907,6 @@ static void run_frame_ex(ID3D11Texture2D* colour11)
             j.Int("I_slot_keeps", static_cast<int>(dm_keeps));
             j.Int("I_slot_drops", static_cast<int>(dm_sdrops));
             j.Int("I_slow_frames", static_cast<int>(slow));
-            j.UInt("I_intent_hz", g_df_intent_hz);
-            j.UInt("K_intent_est_hz", g_df_intent_est_hz);   // v0.1.17 实测（S3 才有值）
             // A frozen colour capture makes the whole run unusable, but the only trace
             // used to be `pair: ... dup=N (total=0)`. Surface it as a metric and a warning.
             const UINT dm_dup = g_lock_dup_win;
@@ -2896,11 +2945,8 @@ static void run_frame_ex(ID3D11Texture2D* colour11)
             j.Int("F_xn_miss", static_cast<int>(x2m));
             // 控制面（K 组）
             // v3.9/A18c：消费卡忙时与每输出帧 GPU 时间（含 XeFG），离线可对 G1 拆份额
-            j.Num("G2_cons_busy", g_rs_cons_busy, 4);
-            j.Num("G2_cons_busy_max", g_rs_cons_busy_max, 4);
             j.Num("G2_ms_per_out", g_df_cons_ms_per_out, 3);
             j.Num("G2_tick_late_ms", g_df_tick_late_ms, 3);
-            g_rs_cons_busy_max = 0.0;
             j.UInt("K_pending", pend);
             j.Int("K_queue_target", static_cast<int>(g_ctl ? g_ctl->df_queue_target : 0));
             j.Int("K_ready_depth", static_cast<int>(g_df_ready_depth));
@@ -2909,21 +2955,10 @@ static void run_frame_ex(ID3D11Texture2D* colour11)
             j.Int("K_hitches", static_cast<int>(dm_hitches));
             j.Int("K_pace_represents", static_cast<int>(pace_rep));
             j.Int("K_pace_skips", static_cast<int>(pace_sk));
-            j.Num("K_probe_free_hz", g_df_probe_free_hz, 2);   // 最近一次 probe 的自由速率
             j.Num("K_f_free_frame_hz", g_df_f_free_frame_hz, 2);  // v0.1.11 逐帧重建（0 = 不可用）
             // v0.1.19（R16）/ R17 / R20：可达速率、能力区间、试验与归因。
             // 放在 140（在 040 之后 include）而不是 012：012 里这些全局还不可见。
-            j.Num("K_f_avail_hz", g_df_f_avail_hz, 2);      // 失败试验测得的可达速率（0 = 无）
-            j.Int("K_trial_result", g_df_trial_result);     // 0 无 / 1 兑现 / 2 欠供 / 3 超调
-            j.Int("K_capped", (g_df_f_cap_src == 5) ? 1 : 0);
-            j.Num("K_f_lo_hz", g_df_f_lo, 2);
-            j.Num("K_f_hi_hz", g_df_f_hi, 2);
-            j.Int("K_band_would", static_cast<int>(g_df_band_would));
-            j.Int("K_underfill", (g_df_underfill_ticks >= 2) ? 1 : 0);   // R17 稳态欠供监测
             // v0.1.34（R33）：渲染卡的**外部真值**（PDH 按 pid+luid 过滤的 3D 忙时）
-            j.Num("K_game_gpu_pct", g_rs_game_busy * 100.0, 1);
-            j.Num("K_game_gpu_ms", g_rs_game_gpu_ms, 2);
-            j.Num("K_gpu_cap_hz", g_rs_gpu_cap_hz, 1);
             // v0.1.44（R42）：**只看游戏自己**的 GPU 时间（减掉我们的拷贝/插值）。
             // 高负载下两者同阶，不分开就分不清"卡撑不住"和"我们把它挤掉了"。
             {
@@ -2938,8 +2973,6 @@ static void run_frame_ex(ID3D11Texture2D* colour11)
                 double only = g_rs_game_gpu_ms - g_gpu_ours_ms;
                 if (only < 1.0) { only = 1.0; }
                 j.Num("K_ours_plus_interp_ms", only, 2);
-                j.Num("K_game_gpu_only_ms", only, 2);        // 兼容旧键（语义见上）
-                j.Num("K_gpu_cap_only_hz", 1000.0 / only, 1);
             }
             // v0.1.42（R40）：我们自己的 vblank 契约（累计值，分析时逐窗做差）。
             j.Int("K_vb_miss", static_cast<int>(g_df_vb_miss));
@@ -2950,7 +2983,7 @@ static void run_frame_ex(ID3D11Texture2D* colour11)
             // v0.1.66（R63）：基线默认值的**可验证证据**。没有这些字段，"默认就是 VRR"
             // 只能靠命令行长什么样来判断；有了它们，df_89（零 pacing 参数）可以直接和
             // df_88（显式参数）逐列对比。
-            j.Int("K_k_pin", g_df_k_pin ? 1 : 0);
+            // v0.1.134：k-pin 的三个指标字段已删除（该开关退役，字段会让现场误判）。
             j.Int("K_k_max", static_cast<int>(g_df_k_max));
             j.Num("K_vrr_min_hz",
                   (g_df_vrr_min_ms > 0.5)
@@ -2972,7 +3005,16 @@ static void run_frame_ex(ID3D11Texture2D* colour11)
             j.Int("K_beat_kmin", static_cast<int>(g_df_beat_kmin));
             j.Num("K_beat_acc", g_df_beat_acc, 3);
             j.Num("K_beat_n_avg", g_df_beat_n_avg, 3);   // 实测平均张数（Σn/批数）
-            j.UInt("K_vrr_skips", vrr_skips_win);    // v0.1.63/65：本窗"没新批次就不 Present"的次数
+            j.UInt("K_vrr_skips", vrr_skips_win);
+            {   // v0.1.190：presenter 各丢弃路径的窗口增量
+                static uint32_t s_do = 0, s_se = 0, s_rh = 0, s_dd = 0;
+                j.UInt("K_drop_oldest", g_df_drop_oldest - s_do);
+                j.UInt("K_skip_empty",  g_df_skip_empty  - s_se);
+                j.UInt("K_reuse_hold",  g_df_reuse_hold  - s_rh);
+                j.UInt("K_drop_dup",    g_lock_dup_dropped - s_dd);
+                s_do = g_df_drop_oldest; s_se = g_df_skip_empty;
+                s_rh = g_df_reuse_hold;  s_dd = g_lock_dup_dropped;
+            }    // v0.1.63/65：本窗"没新批次就不 Present"的次数
             j.UInt("K_beat_switches", g_df_beat_switches);
             j.Num("K_interp_switch_us_max", g_df_interp_switch_us_max, 0);
             {
@@ -2991,18 +3033,46 @@ static void run_frame_ex(ID3D11Texture2D* colour11)
                   (g_df_k_meas > 0.5) ? (g_gpu_ours_ms / g_df_k_meas) : 0.0, 3);
             // 探针窗口的绑定判定（0 未知 / 1 GPU 绑定 / 2 CPU 绑定）。
             // v0.1.57：判据改成"探针窗内的 GPU 占用"（旧判据实测恒为 1，是假信号）。
-            j.Int("K_probe_bind", g_df_probe_bind);
-            j.Num("K_probe_age_s", g_df_probe_age_s, 1);
-            // v0.1.67（R64）：探针调度与 k-pin 迟滞的可观测量。
-            // K_probe_starts / K_k_pin_holds 报**本窗增量**（与 K_vrr_skips 的 0.1.65 修正同一口径）。
+            // v0.1.99：K_probe_bind 已删除（假信号，R54）；绑定关系见生产端 DfSync::cap.bind。
+            // v0.1.134：探针调度（k-pin 的 hold 计数随该开关一起删除）。
             {
-                static uint32_t s_probe_prev = 0, s_hold_prev = 0;
+                static uint32_t s_probe_prev = 0;
                 const UINT probe_win = g_df_probe_starts - s_probe_prev;
-                const UINT hold_win = g_df_k_pin_holds - s_hold_prev;
                 s_probe_prev = g_df_probe_starts;
-                s_hold_prev = g_df_k_pin_holds;
                 j.Int("K_probe_starts", static_cast<int>(probe_win));
-                j.Int("K_k_pin_holds", static_cast<int>(hold_win));
+            }
+            // v0.1.134：**决策核自身**的可观测量。没有这几列，"为什么选这一档/为什么不动"
+            // 只能靠 5 s 一行的 hold 日志猜（那正是 0.1.99–0.1.133 反复误判的原因）。
+            //   K_df_c_ms      : 本拍用于选档的成本 = w（每帧 GPU 工作，对 credit 免疫）
+            //   K_df_k_opt     : 本拍闭式解（未过众数）  K_k_credit: 实际生效档
+            //   K_df_shift     : 1 = SHIFT 过渡中（决策冻结）
+            //   K_df_batch_ms  : 实测批间距（面板侧；验收用它）
+            //   K_df_out_min   : 0.85 VRR / 1.00 fill-panel
+            j.Num("K_df_c_ms", g_df_c_ms, 3);
+            j.Int("K_df_k_opt", static_cast<int>(g_df_k_opt));
+            j.Int("K_df_shift", static_cast<int>(g_df_shift));
+            j.Num("K_df_batch_ms", g_df_batch_ms, 3);
+            j.Num("K_dwm_vb_us", g_df_dwm_vb_us, 1);
+            {
+                static uint32_t s_last_mv = 0u, s_last_pair = 0u;
+                for (int i = 0; i < 8; ++i) {
+                static int32_t s_last_fgr[8] = {};
+                char key[24];
+                snprintf(key, sizeof(key), "K_fgr_%d", i - 4);
+                j.Int(key, static_cast<int>(g_df_fgr[i] - s_last_fgr[i]));
+                s_last_fgr[i] = g_df_fgr[i];
+            }
+            j.Int("K_1x_mv", static_cast<int>(g_df_1x_mv - s_last_mv));
+                j.Int("K_1x_pair", static_cast<int>(g_df_1x_pair - s_last_pair));
+                s_last_mv = g_df_1x_mv;
+                s_last_pair = g_df_1x_pair;
+            }   // v0.1.164：DWM/VRR 实际 vblank
+            j.Num("K_df_out_min", g_df_out_min, 2);
+            {
+                const double bm = g_df_batch_ms;
+                j.Num("K_df_out_hz", (bm > 0.5)
+                          ? (static_cast<double>(g_ctl != nullptr ? g_ctl->df_k : 0u) *
+                             1000.0 / bm) : 0.0, 1);
             }
             j.Num("K_producer_render_w",
                   (g_ctl != nullptr) ? static_cast<double>(g_ctl->producer.render_w) : 0.0, 0);
@@ -3010,9 +3080,6 @@ static void run_frame_ex(ID3D11Texture2D* colour11)
                   (g_ctl != nullptr) ? static_cast<double>(g_ctl->producer.render_h) : 0.0, 0);
             j.Int("K_producer_gen", (g_ctl != nullptr) ? static_cast<int>(g_ctl->generation) : 0);
             j.Int("K_probe_interval_ms", static_cast<int>(g_df_probe_interval_ms));
-            j.Num("K_k_pin_band", g_df_k_pin_band, 2);
-            j.Num("K_f_cap_age_ms",
-                  (g_df_probe_age_s >= 0.0) ? (g_df_probe_age_s * 1000.0) : -1.0, 0);
             // v0.1.68（R65）：consumer 侧 FG 门控的可观测量。
             //   K_fg_gate       : 本窗是否处于 gate off（1 = 游戏关掉 DLSS-G / 菜单/加载）
             //   K_gate_enters   : 本窗进入 gate off 的次数
@@ -3058,9 +3125,6 @@ static void run_frame_ex(ID3D11Texture2D* colour11)
                 j.Int("K_fault_enters", static_cast<int>(fe_win));
             }
             j.Num("K_tick_gap_ms", g_df_tick_gap_ms, 1);    // 实际拍间隔（假定 1000）
-            j.Num("K_gpu_3d_over_pct", (g_rs_nsamp > 0)
-                      ? (100.0 * static_cast<double>(g_rs_nover) /
-                         static_cast<double>(g_rs_nsamp)) : -1.0, 1);
             // v0.1.51（R49）：游戏队列上的每帧 GPU 完成间隔（外部真值，无窗口平均）
             {
                 const bool ok = (g_df_sync != nullptr && g_df_sync->magic == mgpu::kDfSyncMagic &&
@@ -3069,6 +3133,45 @@ static void run_frame_ex(ID3D11Texture2D* colour11)
                 j.Num("K_gpu_frame_ms", span_ms, 3);
                 j.Num("K_gpu_frame_hz", (span_ms > 0.05) ? (1000.0 / span_ms) : 0.0, 1);
                 j.Int("K_gpu_frame_gen", ok ? static_cast<int>(g_df_sync->gpu_frame_gen) : 0);
+                // v0.1.99/114/134：生产端能力区间（决策的输入是 work，见 040 df_k_from_w）。
+                if (df_sync_ok() && g_df_sync->cap.valid == mgpu::kDfSyncCapability) {
+                    j.Int("K_cap_gen", static_cast<int>(g_df_sync->cap.gen));
+                    j.Num("K_cap_lo_hz", g_df_sync->cap.lo_hz_x100 / 100.0, 2);
+                    j.Num("K_cap_hi_hz", g_df_sync->cap.hi_hz_x100 / 100.0, 2);
+                    j.Int("K_cap_bind", static_cast<int>(g_df_sync->cap.bind));
+                    j.Num("K_cap_busy_ms", g_df_sync->cap.busy_p50_us / 1000.0, 3);
+                    j.Num("K_cap_period_ms", g_df_sync->cap.period_p50_us / 1000.0, 3);
+                    j.Num("K_cap_jitter_us", g_df_sync->cap.jitter_us, 0);
+                    j.Int("K_cap_wait_pct", static_cast<int>(g_df_sync->cap.wait_frac_pct));
+                    j.Int("K_cap_backlog_pct", static_cast<int>(g_df_sync->cap.backlog_frac_pct));
+                    j.Int("K_cap_samples", static_cast<int>(g_df_sync->cap.samples));
+                    j.Int("K_cap_conf_pct", static_cast<int>(g_df_sync->cap.conf_pct));
+                    j.Int("K_cap_kmeas", static_cast<int>(g_df_sync->cap.k_measured));
+                    j.Int("K_cap_settled_ms", static_cast<int>(g_df_sync->cap.settled_ms));
+                    // v0.1.116：work / wait / outside（三个时间戳的分解）
+                    j.Num("K_cap_work_ms", g_df_sync->cap.work_p50_us / 1000.0, 3);
+                    j.Num("K_cap_wait_ms", g_df_sync->cap.wait_p50_us / 1000.0, 3);
+                    j.Num("K_cap_outside_ms", g_df_sync->cap.outside_p50_us / 1000.0, 3);
+                    j.Int("K_cap_work_n", static_cast<int>(g_df_sync->cap.work_n));
+                    {
+                        const double pw = g_df_sync->cap.period_p50_us / 1000.0;
+                        const double wk = g_df_sync->cap.work_p50_us / 1000.0;
+                        j.Num("K_cap_util_pct", (pw > 0.1) ? (100.0 * wk / pw) : 0.0, 1);
+                    }
+                    // v0.1.118：面板网格时钟（消费者发布）
+                    j.Num("K_pace_period_us", g_df_pace_period_us, 1);
+                    j.Num("K_pace_meas_us", g_df_pace_meas_us, 1);
+                    j.Num("K_cap_wmean_ms", g_df_sync->cap.work_mean_us / 1000.0, 3);
+                    j.Num("K_cap_wp95_ms", g_df_sync->cap.work_p95_us / 1000.0, 3);
+                    j.Num("K_cap_burst",
+                          (g_df_sync->cap.work_mean_us > 0u)
+                              ? (static_cast<double>(g_df_sync->cap.work_p95_us) /
+                                 static_cast<double>(g_df_sync->cap.work_mean_us)) : 0.0, 2);
+                    j.Num("K_cap_work_hz",
+                          (g_df_sync->cap.work_p50_us > 0u)
+                              ? (1000000.0 / static_cast<double>(g_df_sync->cap.work_p50_us))
+                              : 0.0, 1);
+                }
             }
             j.Num("K_vb_late_us", (g_df_vb_ticks > 0)
                       ? (g_df_vb_late_sum * 1000.0 / g_df_vb_ticks) : 0.0, 0);
@@ -3093,8 +3196,6 @@ static void run_frame_ex(ID3D11Texture2D* colour11)
             // target_vb = k*m：M9 问的是"有没有批次比它少占一个刷新"。
             // R 组（渲染卡侧）先写：它读的是本窗口累积的 250 ms 采样。
             g_dm_bp_wait_us   = df_sync_ok() ? g_df_sync->bp_wait_us_ema : 0;
-            g_dm_f_cap_hz     = g_df_f_cap_hz;
-            g_dm_f_cap_src    = g_df_f_cap_src;
             g_dm_fg_off       = g_df_fg_off ? 1 : 0;
             g_dm_kernel_depth = g_df_kernel_depth;
             g_dm_gpu_ours_ms  = g_gpu_ours_ms;

@@ -174,7 +174,38 @@ void test_plan_format_stable() {
     plan_format(p, b, sizeof(b));
     CHECK_EQ(std::strcmp(b,
         "mv(p1 i0 w0 h0 pc100 sl16 f0 L1) dp(p1 i1 w0 h0 pc0 sl0 f0 L2) "
-        "ui(p2 i0 w0 h0 pc0 sl0 f0 L4)"), 0);
+        "ui(p2 i0 w0 h0 pc0 sl0 f0 L4) colour(p4 i0 w0 h0 pc0 sl0 f0 L6)"), 0);
+}
+
+// ★ 2026-12-16：颜色流协议（wgc / stream）规则单测
+void test_colour_proto_rules() {
+    using namespace mgpu::fg::xm;
+    auto base = []() {
+        TransportPlan p{};
+        p.s[0].protocol = kSpCodec; p.s[0].impl = kImplLegacy;
+        p.s[1].protocol = kSpCodec; p.s[1].impl = kImplFr;
+        p.s[2].protocol = kSpRawTexture; p.s[2].impl = kImplLegacy;
+        p.s[kStreamColour].protocol = kSpWgc; p.s[kStreamColour].impl = kImplLegacy;
+        (void)plan_seal(p);
+        return p;
+    };
+    const char* why = "";
+    TransportPlan p = base();
+    CHECK(plan_check(p, &why));                         // 默认 wgc 合法
+    CHECK_EQ(plan_lane(p.s[kStreamColour]), kLaneWindowCapture);
+    p.s[kStreamColour].protocol = kSpStream; p.s[kStreamColour].impl = kImplLegacy;
+    p.s[kStreamColour].slots = 3u;
+    CHECK(plan_check(p, &why));                         // stream 合法
+    CHECK_EQ(plan_lane(p.s[kStreamColour]), kLaneRawBuffer);
+    // 其它流不能选 wgc/stream
+    p = base(); p.s[0].protocol = kSpWgc;
+    CHECK(!plan_check(p, &why));
+    // 颜色流不能选 codec/raw/resample
+    p = base(); p.s[kStreamColour].protocol = kSpCodec;
+    CHECK(!plan_check(p, &why));
+    // 默认构造的 TransportPlan：颜色流默认 wgc（向后兼容旧行为）
+    TransportPlan d{};
+    CHECK_EQ(d.s[kStreamColour].protocol, static_cast<uint32_t>(kSpWgc));
 }
 
 void test_plan_from_env_canonicalizes() {
@@ -208,6 +239,7 @@ int main() {
     test_plan_check_rules();
     test_plan_format_stable();
     test_plan_from_env_canonicalizes();
+    test_colour_proto_rules();
 
     std::printf("\n%d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

@@ -124,3 +124,74 @@ P2-4 必须先二选一，不能混用：
   码流槽容量、`xm_layout` 的 codec 分支。
 - **待办（P8 之后）**：GPU 位流改 v2.2（与 `lossless_codec.h` 逐位一致）+ 构建期 CSO +
   MV/UI 码流 + `MGPU_CODEC=1` 的 A/B 表。
+## 13.8 定版传输形态（canonical，2026-12-11）
+
+> 这一节是**形态定义**，不是建议。生产者 / 消费者两边都必须按这个形态实现；
+> 做不到就**直接声明不支持**（见 13.8.3），**不允许**静默降级。
+
+### 13.8.1 默认形态（唯一默认）
+
+| 项 | 默认 | 说明 |
+|---|---|---|
+| 内容尺寸 | **100%**（render 分辨率，不升降采样） | `MGPU_MV_SCALE_PCT` 只在降级路径才读 |
+| 载荷 | **无损码流**（32×8 tile / 264 字，`lossless_codec` 位流） | MV、depth、UI patch 三条流全部 `codec=1` |
+| 队列 | **独立队列**：游戏队列 `Signal(frame_fence)` → 编/拷队列 `Wait` → `Execute` → `Signal(copy_done)` + `Signal(slot fence)` | 拷贝与编码都不在游戏的 list 上（`MGPU_RECORD_COPY=1`） |
+| 元数据 | **完整**（`XmFrameShared` v4：render/output、jitter、mv_scale、near/far/vfov、view_to_clip、前后帧 clip 矩阵、相机三轴、present_id、frame_time、pub_seq） | **先写元数据、最后 Signal fence** |
+| UI | **只有 patch**：P=backbuffer、H=hudless → 稀疏 R10 patch → 消费者重建 HUDless | 游戏自带的 UI 流（`MGPU_FG_STREAM_UI_COLOR`）**不使用** |
+
+实现落点（`src/transport/xm_producer_win.cpp`）：
+
+- `g_transport = kTransportCodec`（默认）；`g_copy_mode = 1`（默认）。
+- `ensure_slots_impl()`：`codec_mv = codec_depth = codec_ui = true`；槽字节数
+  `align64k(LosslessCodecGpu::bytes(w,h))`；patch 槽按 **输出尺寸** 预留。
+- `api_present()`：独立队列上 encode（`LosslessCodecGpu::encode`）→
+  `frames[slot] = g_meta` → `Signal(slot fence)`。
+- `g_patch_pending` 决定 `kFrameHasUi`：**只有本帧真的编码了 patch 才置位**。
+
+### 13.8.2 几何：patch 必须是输出尺寸
+
+`ui_synth.hlsl` / `hudless_reconstruct.hlsl` 都用**绝对像素索引**（`Load(int3(id.xy,0))`），
+消费者 `HudlessReconstruct::init(W,H)` 也是面板尺寸。因此：
+
+- P（backbuffer）与 H（hudless）必须**同尺寸**，且 = 输出（面板）尺寸；
+- patch 槽 / patch 码流按该尺寸预留（`g_patch_w/g_patch_h`）；
+- 尺寸不一致时本帧**不做 patch**（`kFrameHasUi=0`），宁可不糊也不喂错。
+
+### 13.8.3 不支持 = 直接告知（禁止静默降级）
+
+`XmControl` v4 新增能力声明：`codec_required / unsupported / unsupported_reason / degraded`。
+
+生产者侧（`declare_unsupported()`）在以下情形写 `unsupported=1` + 原因、发布 anchor
+（让消费者能打开并读到原因）、**并且不再产出数据**：
+
+| reason | 触发 |
+|---|---|
+| `kXmUnsupportedCodecInit` | 码流 CSO/PSO 起不来（`LosslessCodecGpu::init` 失败） |
+| `kXmUnsupportedCodecSlot` | MV/depth 码流字节槽放置失败 |
+| `kXmUnsupportedPatchSlot` | patch（stream UI）码流槽放置失败 |
+| `kXmUnsupportedNoPatch` | 布局里没有 patch 流（`ui_slots=0`） |
+| `kXmUnsupportedCodecFmt` | 源不是 32 bit/像素（宽 depth 需转换 pass） |
+
+消费者侧 `xm::check_canonical()`（纯逻辑，离线单测 `test_xm_protocol`）要求
+**MV/depth/patch 三条流都是码流**且版本匹配；不满足就打印
+`[xm] UNSUPPORTED: <原因>`，`XmConsumer::unsupported()=true`，上层（`consumer_main`
+的 `want_1x`、v4 host 的 `wg_fg1x`）**停在 1X**：不 tag、不插帧，也不退回纹理槽解码。
+
+### 13.8.4 降级路径（测完再开，默认关）
+
+- `MGPU_TRANSPORT=resample`：允许纹理槽 + `MGPU_MV_SCALE_PCT` 升降采样拷贝，
+  控制块 `degraded=1`；消费者会打印 `NOTE: producer declared a DEGRADED transport`。
+- `MGPU_RECORD_COPY=0/2` 在 canonical 下被**忽略**（强制 1），并打印一行。
+- 游戏自带 UI 流、consumer 侧 UI 合成（mode 5）都属于"以后再设计"的场景，当前不接线。
+
+### 13.8.5 验收
+
+- 离线：`test_xm_protocol`（canonical 判定 5 条 + 元数据默认值）、`test_xm_session`、
+  `test_stream_plan`、`mgpu_probe` 全绿（本机 56/56）。
+- 真机：`xess_mfg_producer.log` 出现
+  `start: TRANSPORT=canonical(codec 100% + own queue + patch)`、
+  `slots: ok canonical=1 codec=1 ... patch=3840x2160(4 slots)`；
+  消费端出现 `[xm] opened ...` 且**没有** `UNSUPPORTED`；
+  每帧 `~33 MB MV + ~33 MB depth + patch` 走码流（不再是纹理 100 MB 级）。
+
+

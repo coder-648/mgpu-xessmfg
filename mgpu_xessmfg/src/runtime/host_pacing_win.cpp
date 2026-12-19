@@ -22,6 +22,28 @@ void stage_pacing(LoopState& lc) {
     VrrConfig& vcfg = lc.vcfg;
     InputIntervalRing& iv = lc.iv;
 
+    // ★ 2026-12-19：采集模式（MGPU_CAPTURE_ONLY=1）——不跑三态/换档/band/pace/credit；
+    //   只保持心跳+握手+plan 与 120Hz 软上限（生产端不被 k/C 限帧，由 RTSS 决定游戏帧率）。
+    static const bool s_capture_only = mgpu::env_flag_value(std::getenv("MGPU_CAPTURE_ONLY"), false);
+    if (s_capture_only) {
+        if (h.sync != nullptr) {
+            // 采集：生产端上限 = cap_max_hz / df_lim_k = 112/4 = 28Hz，低于 consumer 节奏(~29.2)
+            // ⇒ 每个 publication 都能被取到，seq 连续无跳帧（RTSS 30 仍由游戏侧限）。
+            if (h.sync->cap_max_hz != 112u) { h.sync->cap_max_hz = 112u; }
+            h.sync->df_lim_k = 4u;
+            h.sync->df_credit_flags = 0u;
+        }
+        host_session_tick(h);
+        return;
+    }
+
+    // ★ 2026-12-16：全程上限（包括 1X/菜单）——每次控制面都把屏幕最大刷新率写入协议，
+    //   生产端限帧器据此保证任何状态下交付率不超过屏幕最大刷新率。
+    if (h.sync != nullptr) {
+        const uint32_t cap = static_cast<uint32_t>(h.panel_hz + 0.5);
+        if (cap >= 20u && h.sync->cap_max_hz != cap) { h.sync->cap_max_hz = cap; }
+    }
+
     // §27.12 生产者重排版（anchor 代次变化 = 菜单/分辨率切换）后必须重开映射，
     //   并按新的槽尺寸重建"上采样"。不做这一步，映射会过期 -> 之后每一帧都读脏。
     if (h.game_mode && h.mv_on) {
@@ -50,6 +72,41 @@ void stage_pacing(LoopState& lc) {
         const double tn = now_ms();
         if (tn - static_cast<double>(h.ctl_ms) >= 50.0) {
             h.ctl_ms = static_cast<uint64_t>(tn);
+            // ★ 2026-12-16：自动换档稳定守卫配置（环境可调，便于真机 A/B）。
+            static const mgpu::fg::KSwitchConfig s_kguard_cfg = [] {
+                mgpu::fg::KSwitchConfig c{};
+                if (const char* e = std::getenv("MGPU_K_OVERHEAD")) {
+                    const double v = std::atof(e);
+                    if (v >= 0.0 && v <= 0.30) { c.overhead_ratio = v; }
+                }
+                if (const char* e = std::getenv("MGPU_K_UP_MARGIN")) {
+                    const double v = std::atof(e);
+                    if (v >= 0.0 && v <= 0.45) { c.up_margin = v; }
+                }
+                if (const char* e = std::getenv("MGPU_K_DOWN_MARGIN")) {
+                    const double v = std::atof(e);
+                    if (v >= 0.0 && v <= 0.45) { c.down_margin = v; }
+                }
+                if (const char* e = std::getenv("MGPU_K_STABLE_TICKS")) {
+                    const int v = std::atoi(e);
+                    if (v >= 1 && v <= 200) { c.stable_ticks = static_cast<uint32_t>(v); }
+                }
+                if (const char* e = std::getenv("MGPU_K_DOWN_TICKS")) {
+                    const int v = std::atoi(e);
+                    if (v >= 1 && v <= 400) { c.down_stable_ticks = static_cast<uint32_t>(v); }
+                }
+                if (const char* e = std::getenv("MGPU_K_DWELL_MS")) {
+                    const int v = std::atoi(e);
+                    if (v >= 0 && v <= 60000) { c.dwell_ms = static_cast<uint32_t>(v); }
+                }
+                return c;
+            }();
+            if (!lc.k_guard_ready) {
+                lc.k_guard.configure(s_kguard_cfg);
+                lc.k_guard.reset((h.fg_k >= 1) ? static_cast<uint32_t>(h.fg_k) : 1u,
+                                 static_cast<int64_t>(tn));
+                lc.k_guard_ready = true;
+            }
             double w = 0.0;
             if (h.sync != nullptr) {
                 w = mgpu::fg::cap_w_ms(mgpu::fg::cap_view(*h.sync));
@@ -110,6 +167,30 @@ void stage_pacing(LoopState& lc) {
                 }
             }
             const mgpu::fg::ConsumerTickOutput co = h.ctl.tick(ci);
+            // ★ 2026-12-16（菜单延迟巨大/1X 修复）：自动档原来**从未设置 h.fg1x**（只有固定档分支有），
+            //   导致游戏菜单（fg_enabled=0, want1x=1）时：own presenter 不切 realOnly、Execute 仍每批跑
+            //   k=4（28ms+），而自动档又把 df_lim_k 放开到 1（输入~120+）⇒ 消费端积压、菜单延迟巨大。
+            //   这里在自动档也维护 1X 进入/退出（与固定档同语义：只 set_enabled，不改 interp）。
+            if (ci.want_1x && !h.fg1x) {
+                h.fg1x_k = h.fg_k;
+                (void)h.fg.set_enabled(false);
+                h.fg1x = true;
+                if (h.sync != nullptr) { h.sync->df_lim_k = h.fg1x ? 1u : 2u; }
+                std::printf("[host] 1X: fg_enabled=0 -> FG off (menu/loading), interp KEPT at k=%d\n",
+                            h.fg1x_k);
+                std::fflush(stdout);
+            } else if (!ci.want_1x && h.fg1x) {
+                (void)h.fg.set_enabled(true);
+                const uint32_t cfgk = (h.fg_k > 1) ? static_cast<uint32_t>(h.fg_k) : 1u;
+                const uint32_t wask = (h.fg1x_k > 1) ? static_cast<uint32_t>(h.fg1x_k) : 1u;
+                const bool need_int = (cfgk != wask);
+                if (need_int) { (void)h.fg.set_interp(cfgk > 1u ? (cfgk - 1u) : 0u); }
+                h.fg1x = false;
+                std::printf("[host] FG on: fg_enabled=%u -> k=%u (1X exit, interp_changed=%d)\n",
+                            (h.sync != nullptr) ? h.sync->fg_enabled : 0u, cfgk, need_int ? 1 : 0);
+                std::fflush(stdout);
+            }
+            if (ci.want_1x && h.sync != nullptr) { h.sync->df_lim_k = h.fg1x ? 1u : 2u; }
             // ★★ 2026-12-13（**三态可观测**）：每 1 s 打印一次 FSM 判据，否则
             //   "measure 不收敛到 RUN"只能靠猜（w/样本/闸门/超时 全在黑箱里）。
             {
@@ -146,10 +227,13 @@ void stage_pacing(LoopState& lc) {
                 const bool iok = h.fg.set_interp(mk.k > 1u ? (mk.k - 1u) : 0u);
                 const bool eok = h.fg.set_enabled(mk.k > 1u);
                 s_k_landed = true;
-                if (h.sync != nullptr) { h.sync->df_lim_k = mk.k; }
-                std::printf("[host] measure->k: k=%u (in_free=%.1f Hz wait=%.1fms n=%u)"
+                lc.k_guard.note_external(mk.k, static_cast<int64_t>(tn));
+                if (h.sync != nullptr) { h.sync->df_lim_k = h.fg1x ? 1u : mk.k; }
+                std::printf("[host] measure->k: k=%u (in_free=%.1f Hz eff=%.1f need=%.1fHz wait=%.1fms n=%u)"
                             " interp=%d ok=%d/%d%s\n",
-                            mk.k, mk.in_hz, mk.wait_ms, mk.n,
+                            mk.k, mk.in_hz, mk.in_hz * 0.92,
+                            ((vcfg.c_max_hz > 20.0) ? vcfg.c_max_hz : 120.0) * 1.05,
+                            mk.wait_ms, mk.n,
                             static_cast<int>(mk.k > 1u ? (mk.k - 1u) : 0u),
                             iok ? 1 : 0, eok ? 1 : 0,
                             (!iok || !eok) ? "  SET_FAILED" : "");
@@ -170,8 +254,26 @@ void stage_pacing(LoopState& lc) {
                 h.sync->df_credit_flags = (co.state == mgpu::fg::FgState::Run)
                                               ? mgpu::kDfCreditPresented : 0u;
             }
+            // ★ 2026-12-15（自动 k 修复，2077 真机 k 4↔3 振荡）：
+            //   mk 在限帧器正常回压（wait>1.5ms）时报 gated ⇒ mk.k==0；原来这里直接
+            //   回落 co.k（FSM 的 k_target=3，由开局 w 定下并被 cap 迟滞保持），
+            //   plan_k_step(auto_band) 又把 ceil(C/fin)=4 截到 kt=3 ⇒ k 掉到 3。
+            //   现在：mk 未就绪时沿用上次有效 mk.k（再没有则保持当前 fg_k），
+            //   且 auto_band 的上限用 k_max（库容量），不再被 FSM co.k 截断。
+            static uint32_t s_last_mk_k = 0u;
             uint32_t kk = (co.state == mgpu::fg::FgState::Run) ? co.k : 1u;
-            if (co.state == mgpu::fg::FgState::Run && mk.k != 0u) { kk = mk.k; }
+            if (co.state == mgpu::fg::FgState::Run) {
+                if (mk.k != 0u) {
+                    kk = mk.k;
+                    s_last_mk_k = mk.k;
+                } else if (s_last_mk_k != 0u) {
+                    kk = s_last_mk_k;
+                } else if (h.fg_k > 1) {
+                    kk = static_cast<uint32_t>(h.fg_k);
+                }
+            } else {
+                s_last_mk_k = 0u;
+            }
             // ★ VRR 带夹紧（P3 的核心）：k 必须让 k/D 落在 [C_min, C_max]。
             //   k_decide(w) 的判据是 out_min*C*w（固定刷新时代的"配比"），
             //   在 42fps 会给出 k=3 => 126Hz > 120 超供（实测会被反压到 40fps）。
@@ -268,7 +370,7 @@ void stage_pacing(LoopState& lc) {
                         h.fg_k = static_cast<int>(go.k);
                         (void)h.fg.set_interp(go.k > 1u ? (go.k - 1u) : 0u);
                         (void)h.fg.set_enabled(go.k > 1u);
-                        if (h.sync != nullptr) { h.sync->df_lim_k = go.k; }
+                        if (h.sync != nullptr) { h.sync->df_lim_k = h.fg1x ? 1u : go.k; }
                         const int64_t Tns = static_cast<int64_t>(
                             std::llround(1e9 / h.fsr_gear.hz()));
                         h.fg.pacing_set_fixed_interval_ns(go.fixed_t ? Tns : 0);
@@ -279,7 +381,7 @@ void stage_pacing(LoopState& lc) {
                     h.ctl.set_fixed(go.k);
                 } else {
                     // COMMISSION / 非 RUN：生产者自由（k=1），不要用未生效的 k 去限输入
-                    if (h.sync != nullptr) { h.sync->df_lim_k = 1u; }
+                    if (h.sync != nullptr) { h.sync->df_lim_k = h.fg1x ? 1u : 1u; }
                     h.ctl.set_pace_free();
                 }
                 if (h.pace_pub && h.sync != nullptr) { h.ctl.publish(*h.sync); }
@@ -324,27 +426,54 @@ void stage_pacing(LoopState& lc) {
                 }();
                 pin.no_limiter = s_no_limiter;
                 pin.auto_band  = true;   // ★ 自动档：以命中 cap_hz 为目标（k 与回压输入一起调）
+                // ★ 2026-12-15：auto_band 的上限用库容量（与 s_meas_kmax 同口径），
+                //   不要用 FSM 的 k_target 截断（否则 mk gated 回落 co.k=3 会把 k 拉低）。
+                static const uint32_t s_auto_kmax = [] {
+                    const char* e = std::getenv("MGPU_HOST_FG_K");
+                    const int v = (e != nullptr) ? std::atoi(e) : 0;
+                    return (v >= 2 && v <= 6) ? static_cast<uint32_t>(v) : 4u;
+                }();
+                pin.k_max = s_auto_kmax;
                 pin.rate_tol = 0.08;
                 const mgpu::fg::KStepOut ks = mgpu::fg::plan_k_step(pin);
+                const uint32_t cur_k = pin.k_cur;
+                uint32_t applied_k = cur_k;
+                // ★ 2026-12-16：自动换档稳定守卫 ——
+                //   plan_k_step 是无状态的（kfit=ceil(cap/fin)），启动阶段 fin 在 34–40
+                //   抖时会每 50ms 在 k=3/4 之间反复切。这里限制：
+                //   ★ 2026-12-16（稳定 120Hz 标准，降 k 难 / 升 k 容易）：
+                //   · eff = fin×(1-overhead_ratio)（扣渲染卡其它开销，默认 8%）；
+                //   · 升档（容易）：k_cur×eff < cap×(1+up_margin，默认 5%) ⇒ 每次只升一档；
+                //   · 降档（难）：(k-1)×eff ≥ cap×(1+up_margin+down_margin=10%) ⇒ 每次只降一档；
+                //   · 候选必须连续一致（升 stable_ticks/降 down_stable_ticks），且距上次换档 ≥ dwell_ms。
+                //   · 1X/MEASURE 不换档；最终 df_lim_k 用**实际应用的 k**，而非被守卫拦下的 plan。
+                if (h.fg1x.load(std::memory_order_relaxed) || ci.want_1x) {
+                    lc.k_guard.note_external(cur_k, static_cast<int64_t>(tn));
+                    applied_k = cur_k;
+                } else if (co.state == mgpu::fg::FgState::Run) {
+                    const mgpu::fg::KSwitchResult kr = lc.k_guard.update(
+                        cur_k, ks.next_k, pin.fin_hz, pin.cap_hz, pin.k_max,
+                        static_cast<int64_t>(tn));
+                    applied_k = kr.k;
+                    if (ks.apply_now && kr.changed && applied_k != cur_k) {
+                        std::printf("[host] ctl RUN -> k=%u (plan %u->%u fin=%.1f lim_k=%u guards=%u/%u%s)\n",
+                                    applied_k, cur_k, ks.next_k, pin.fin_hz, applied_k,
+                                    kr.pending, kr.streak,
+                                    ks.infeasible ? " INFEASIBLE" : "");
+                        h.fg_k = static_cast<int>(applied_k);
+                        (void)h.fg.set_interp(applied_k > 1u ? (applied_k - 1u) : 0u);
+                        (void)h.fg.set_enabled(applied_k > 1u);
+                    }
+                } else {
+                    lc.k_guard.note_external(cur_k, static_cast<int64_t>(tn));
+                    applied_k = cur_k;
+                }
                 // ★ 51 §2.1（2026-12-13 修）：`df_lim_k` **只在 RUN 写**。
                 //   实测/推理：MEASURE 期望"无删失"测 w，但这里若无条件写 next_k，生产端会提前
                 //   把输入限到 cap/next_k ⇒ w 被低估 ⇒ planner 更不敢升 k（自锁）。
                 //   与下面 fsr_gear 路径的口径保持一致：非 RUN 一律写 1（放开输入）。
                 if (h.sync != nullptr) {
-                    h.sync->df_lim_k = (co.state == mgpu::fg::FgState::Run) ? ks.next_k : 1u;
-                }
-                // ★ 47：**只有 RUN 才改 FG 的 count**。1X/MEASURE 里改 interp 会重建
-                //   XeFG 资源（菜单冻 4–6 s 的另一条入口：原日志把 1X 也打出来了）。
-                if (co.state == mgpu::fg::FgState::Run && ks.apply_now &&
-                    ks.next_k != static_cast<uint32_t>(h.fg_k)) {
-                    const char* sn = (co.state == mgpu::fg::FgState::Run) ? "RUN"
-                                   : ((co.state == mgpu::fg::FgState::Measure) ? "MEASURE" : "1X");
-                    std::printf("[host] ctl %s -> k=%u (plan %d->%u fin=%.1f lim_k=%u%s)\n",
-                                sn, ks.next_k, h.fg_k, ks.next_k, pin.fin_hz, ks.next_k,
-                                ks.infeasible ? " INFEASIBLE" : "");
-                    h.fg_k = static_cast<int>(ks.next_k);
-                    (void)h.fg.set_interp(ks.next_k > 1u ? (ks.next_k - 1u) : 0u);
-                    (void)h.fg.set_enabled(ks.next_k > 1u);
+                    h.sync->df_lim_k = h.fg1x ? 1u : ((co.state == mgpu::fg::FgState::Run) ? applied_k : 1u);
                 }
             }
         }
@@ -365,6 +494,8 @@ void stage_pacing(LoopState& lc) {
             {
                 static const bool s_fsr_reg = mgpu::env_flag_value(
                     std::getenv("MGPU_FSR_REGULATE"), true);
+                // ★ 2026-12-15：自持呈现（own_mode）的 k 在 create 时固定（与 OWNP_K 一致），
+                //   这里禁止 band/fsr 两个 k 控制器再改它（否则 host 名义 k 与 presenter 失配）。
                 const bool fsr_lane = s_fsr_reg &&
                                       mgpu::fg::xefg_pacing::flip_meter_lane() == 1;
                 // ★ v4：vsync 带环是**纯 k 决策**，不依赖 flip meter lane（37 §4 要删的
@@ -412,7 +543,7 @@ void stage_pacing(LoopState& lc) {
                             h.fg_k = static_cast<int>(bo.k);
                             (void)h.fg.set_interp(bo.k > 1u ? (bo.k - 1u) : 0u);
                             (void)h.fg.set_enabled(bo.k > 1u);
-                            if (h.sync != nullptr) { h.sync->df_lim_k = bo.k; }
+                            if (h.sync != nullptr) { h.sync->df_lim_k = h.fg1x ? 1u : bo.k; }
                             // ★ 只有**我们自己**当网格时才需要软件固定 T。
                             //   v4 的网格是 Present(sync=1)（面板），此时把 T 设成 1/C
                             //   等于让库在 Present 里把 4 帧摊满 33ms ⇒ Present 返回时整批
@@ -426,7 +557,7 @@ void stage_pacing(LoopState& lc) {
                         h.ctl.set_fixed(bo.k);          // 生产者 cap = C/k
                     } else {
                         // 还没起来 / 菜单(1X)：生产者自由，不要拿未生效的 k 去限输入
-                        if (h.sync != nullptr) { h.sync->df_lim_k = 1u; }
+                        if (h.sync != nullptr) { h.sync->df_lim_k = h.fg1x ? 1u : 1u; }
                         h.ctl.set_pace_free();
                     }
                     if (h.pace_pub && h.sync != nullptr) { h.ctl.publish(*h.sync); }
@@ -525,7 +656,7 @@ void stage_pacing(LoopState& lc) {
                             h.fg_k = static_cast<int>(go.k);
                             (void)h.fg.set_interp(go.k > 1u ? (go.k - 1u) : 0u);
                             (void)h.fg.set_enabled(go.k > 1u);
-                            if (h.sync != nullptr) { h.sync->df_lim_k = go.k; }
+                            if (h.sync != nullptr) { h.sync->df_lim_k = h.fg1x ? 1u : go.k; }
                             const int64_t Tns = static_cast<int64_t>(
                                 std::llround(1e9 / h.fsr_gear.hz()));
                             h.fg.pacing_set_fixed_interval_ns(go.fixed_t ? Tns : 0);
@@ -561,6 +692,7 @@ void stage_pacing(LoopState& lc) {
                 h.fg1x_k = h.fg_k;                 // 记住库当前 count 对应的 k
                 (void)h.fg.set_enabled(false);
                 h.fg1x = true;
+                if (h.sync != nullptr) { h.sync->df_lim_k = 1u; }   // 1X：生产端限制≤屏幕最大刷新率(120Hz)
                 ++h.n_1x_enter;
                 std::printf("[host] 1X: fg_enabled=0 -> FG off (menu/loading), interp KEPT at k=%d\n",
                             h.fg1x_k);

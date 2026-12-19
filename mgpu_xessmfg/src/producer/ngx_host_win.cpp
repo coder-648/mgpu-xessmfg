@@ -14,6 +14,7 @@
 #endif
 #include <windows.h>
 #include <d3d12.h>
+#include <cstdlib>
 #include <cstring>
 #include <cstdint>
 

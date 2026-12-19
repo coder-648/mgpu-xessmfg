@@ -1,0 +1,45 @@
+DEPLOY 0.1.162 — VRR 改用面板网格呈现（与 fixed 同一套纪律）
+==========================================================
+
+依据（用户的关键观察 + 数据）
+------------------------------
+「关闭 VRR、固定 x2 的场景下从未掉帧，而且更顺」。而那个模式的呈现纪律是：
+    slot = k·vblank（我们自己给节拍） + SyncInterval 0（Present 不阻塞）
+
+VRR 模式（0.1.63 起）用的是相反的：slot = 0（arrival-driven） + SyncInterval 1
+（每个 Present 阻塞到下一个 vblank）。后果：
+  · 到帧晚 1 个 vblank → 这一批直接被推掉 1 个 vblank（120 → 100 → 连续几次 91）
+  · 即使不掉帧，3 帧一组的相位相对 vblank 自由漂移 → 输出间隔在 1/2 vb 之间跳
+    = 用户说的"卡顿感很重"
+
+0.1.161 的数据也印证到帧才是变量：掉帧窗口 I_arrival 17.52 / 正常 16.85，
+而 P_capture、P_present、P_total 两类窗口几乎相同。
+
+修改
+----
+· VRR 默认改为  slot = k·vblank（= g_df_pace_period_ms，与 fixed 相同）
+                Present sync = 0（自定时，不再阻塞到 vblank）
+                没有新输入时仍然 **跳过**（面板保持上一帧，不补重复帧）
+· `--df-vrr-arrival` = 退回旧行为（slot 0 + sync 1），只用于 A/B
+· skip 分支保持网格（不再把 tick 拉到 now+1，那会造成相位漂移）
+
+VRR 与 fixed 现在唯一的差别：**没输入时跳过 vs 补重复帧**。
+
+校验：df_cap 111 / df_beat 191 / df_scripts 1188 / df_rate 10 / df_smooth 20
+      df_wave 21 / df_sandbox 19 / df_solver 70 / df_switch 11 → 0 failures
+
+部署
+----
+df_test\dynamic_frame.exe   5c8a2b37569b125a3b93c0d610d8acc5   (0.1.162)
+fakerFG.dll / xess_mfg_producer.dll：未变
+回滚：df_test\backup_20261203_011608_v01161\
+
+这轮看
+------
+· 启动日志：`df pace: mode=vrr - panel grid (slot=k*vblank, like fixed), Present sync=0`
+· K_df_batch_ms 16.4~16.9（不再 17.5~21.8）
+· K_df_out_hz 118~121，不再掉到 91~105
+· I_arr_drops 应接近 0
+· 主观：卡顿感应明显减轻（呈现相位固定，不再在 1/2 vb 之间跳）
+
+若画面反而变差，跑一次 `--df-vrr-arrival` 做 A/B（脚本里加这个开关即可）。

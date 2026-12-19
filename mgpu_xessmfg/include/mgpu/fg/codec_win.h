@@ -26,6 +26,10 @@ struct LosslessCodecGpu {
     Microsoft::WRL::ComPtr<ID3D12RootSignature> rs;
     Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> heap;
     Microsoft::WRL::ComPtr<ID3D12PipelineState> enc, dec;
+    // canonical（13 §13.8）：按**源格式**的编码变体（uint 视图对具体格式资源是非法的）
+    Microsoft::WRL::ComPtr<ID3D12PipelineState> enc_mv, enc_dp, enc_ui;
+    // UI patch 的稀疏变体：整 tile 无支撑只写 4 B header（34 MB/帧 -> ~3–5 MB/帧）
+    Microsoft::WRL::ComPtr<ID3D12PipelineState> enc_ui_sparse;
     // §27.11 typed 解码变体（直接写目标格式，零拷贝）
     Microsoft::WRL::ComPtr<ID3D12PipelineState> dec_mv, dec_dp, dec_ui;
     uint32_t w = 0, h = 0;
@@ -163,7 +167,7 @@ struct LosslessCodecGpu {
         ranges[1].OffsetInDescriptorsFromTableStart = D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND;
         D3D12_ROOT_PARAMETER params[2]{};
         params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
-        params[0].Constants.Num32BitValues = 2; params[0].Constants.ShaderRegister = 0;
+        params[0].Constants.Num32BitValues = 4; params[0].Constants.ShaderRegister = 0;
         params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
         params[1].DescriptorTable.NumDescriptorRanges = 2;
         params[1].DescriptorTable.pDescriptorRanges = ranges;
@@ -174,7 +178,7 @@ struct LosslessCodecGpu {
                                             IID_PPV_ARGS(&rs)))) return false;
         D3D12_DESCRIPTOR_HEAP_DESC hd{};
         hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-        hd.NumDescriptors = 2; hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+        hd.NumDescriptors = 6; hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
         if (FAILED(d12->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&heap)))) return false;
         // P3-1/P2-4：构建期 CSO；发布不 D3DCompile（MGPU_DEV_D3DCOMPILE=1 才回退）。
         auto make_pso = [&](const char* name, const char* src, Microsoft::WRL::ComPtr<ID3D12PipelineState>& out) {
@@ -192,20 +196,80 @@ struct LosslessCodecGpu {
               make_pso("codec_decode", "shaders/codec_decode.hlsl", dec))) {
             return false;
         }
-        // §27.11 typed 变体（没有预编译 CSO，靠运行期编译；失败则退化为 uint 路径）
-        (void)make_pso("codec_decode_mv",    decode_hlsl_typed(1), dec_mv);
-        (void)make_pso("codec_decode_depth", decode_hlsl_typed(2), dec_dp);
-        (void)make_pso("codec_decode_ui",    decode_hlsl_typed(3), dec_ui);
+        // ---- canonical（13 §13.8）：按格式的 6 个变体，全部走构建期 CSO ----
+        //   uint 位流只能服务 R32_TYPELESS/R32_UINT 视图；游戏的 MV 是 R16G16_FLOAT、
+        //   patch 是 R10G10B10A2 —— 对具体格式资源建 R32_UINT 视图是**非法调用**，
+        //   这正是 attach 后第一次 encode 就把设备送走的原因（2026-12-11 真机）。
+        (void)make_pso("codec_encode_mv",    "shaders/codec_encode_mv.hlsl",    enc_mv);
+        (void)make_pso("codec_encode_depth", "shaders/codec_encode_depth.hlsl", enc_dp);
+        (void)make_pso("codec_encode_ui",    "shaders/codec_encode_ui.hlsl",    enc_ui);
+        (void)make_pso("codec_encode_ui_sparse", "shaders/codec_encode_ui_sparse.hlsl", enc_ui_sparse);
+        (void)make_pso("codec_decode_mv",    "shaders/codec_decode_mv.hlsl",    dec_mv);
+        (void)make_pso("codec_decode_depth", "shaders/codec_decode_depth.hlsl", dec_dp);
+        (void)make_pso("codec_decode_ui",    "shaders/codec_decode_ui.hlsl",    dec_ui);
         return true;
     }
 
+    // ★★ 2026-12-12 关键修复（对齐 lock_frame 060_frame_io.inc:1118 的注释）：
+    //   同一张 command list 里 MV 与 Depth 的 dispatch 会把**同一个描述符槽**覆盖，
+    //   执行时两次 dispatch 都读到后写的那份 ⇒ 先编码的流（MV）写进别人的 stage，
+    //   自己的 stage 永远是零（真机：MV 槽全 0、depth 正常）。
+    //   ⇒ 每个格式族给**独立的一对**（SRV,UAV）描述符。
+    static uint32_t set_index(DXGI_FORMAT cf) {
+        if (cf == DXGI_FORMAT_R16G16_FLOAT)      { return 0u; }   // MV
+        if (cf == DXGI_FORMAT_R32_FLOAT)         { return 1u; }   // depth
+        return 2u;                                                // UI / 其它
+    }
+
+    // typeless -> 族里的具体格式（SRV/UAV 视图只能用具体格式，或资源本身是 typeless）。
+    static DXGI_FORMAT concrete(DXGI_FORMAT f) {
+        switch (f) {
+            case DXGI_FORMAT_R16G16_TYPELESS: return DXGI_FORMAT_R16G16_FLOAT;
+            case DXGI_FORMAT_R32_TYPELESS:    return DXGI_FORMAT_R32_FLOAT;
+            default: return f;
+        }
+    }
+
+    // 这个源格式有没有无损编码变体？没有就是"不支持"（调用方不得退回 uint 视图）。
+    bool supports_encode(DXGI_FORMAT f) const {
+        const DXGI_FORMAT c = concrete(f);
+        if (c == DXGI_FORMAT_R16G16_FLOAT)      { return enc_mv != nullptr; }
+        if (c == DXGI_FORMAT_R32_FLOAT)         { return enc_dp != nullptr; }
+        if (c == DXGI_FORMAT_R10G10B10A2_UNORM) { return enc_ui != nullptr; }
+        return false;   // 例：D32_FLOAT（非 typeless）、RGBA8 patch —— 需要转换 pass
+    }
+
+    // src_fmt = 源**具体**格式（R16G16_FLOAT / R32_FLOAT / R10G10B10A2_UNORM）；
+    // 默认 R32_UINT 走老的 uint 内核（只对 typeless/R32_UINT 资源合法）。
     void encode(ID3D12GraphicsCommandList* cl, ID3D12Device* d12, ID3D12Resource* tex,
-                ID3D12Resource* buf, uint32_t width, uint32_t height) {
-        if (!cl || !tex || !buf || !enc) { return; }
+                ID3D12Resource* buf, uint32_t width, uint32_t height,
+                DXGI_FORMAT src_fmt = DXGI_FORMAT_R32_UINT, bool sparse_ui = false,
+                // ★ 45 §3（P3）：源几何（0 = 与内容同尺寸）。SW>W 时编码器直接按 box
+                //   采样大图 ⇒ 可以省掉 resample 中间纹理（默认 0，行为与旧版逐位相同）。
+                uint32_t src_w = 0, uint32_t src_h = 0) {
+        if (!cl || !tex || !buf) { return; }
+        // 选内核 + SRV 格式（必须与资源的**具体**格式一致）
+        const DXGI_FORMAT cf = concrete(src_fmt);
+        ID3D12PipelineState* pso = enc.Get();
+        DXGI_FORMAT srv_fmt = DXGI_FORMAT_R32_UINT;
+        if (cf == DXGI_FORMAT_R16G16_FLOAT && enc_mv)            { pso = enc_mv.Get(); srv_fmt = cf; }
+        else if (cf == DXGI_FORMAT_R32_FLOAT && enc_dp)          { pso = enc_dp.Get(); srv_fmt = cf; }
+        else if (cf == DXGI_FORMAT_R10G10B10A2_UNORM) {
+            srv_fmt = cf;
+            if (sparse_ui && enc_ui_sparse) { pso = enc_ui_sparse.Get(); }
+            else if (enc_ui)                { pso = enc_ui.Get(); }
+        }
+        else if (cf != DXGI_FORMAT_R32_UINT && cf != DXGI_FORMAT_R32_TYPELESS) { return; }
+        if (pso == nullptr) { return; }
         const auto inc = d12->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        // ★ 每个格式族一对独立描述符（避免 MV/Depth 互相覆盖）
+        const uint32_t dset = set_index(cf) * 2u;
         D3D12_CPU_DESCRIPTOR_HANDLE cpu = heap->GetCPUDescriptorHandleForHeapStart();
+        cpu.ptr += inc * dset;
+        D3D12_GPU_DESCRIPTOR_HANDLE gpu_tbl = heap->GetGPUDescriptorHandleForHeapStart();
+        gpu_tbl.ptr += inc * dset;
         D3D12_SHADER_RESOURCE_VIEW_DESC sv{};
-        sv.Format = DXGI_FORMAT_R32_UINT;
+        sv.Format = srv_fmt;
         sv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
         sv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
         sv.Texture2D.MipLevels = 1;
@@ -220,11 +284,42 @@ struct LosslessCodecGpu {
         ID3D12DescriptorHeap* heaps[1] = { heap.Get() };
         cl->SetDescriptorHeaps(1, heaps);
         cl->SetComputeRootSignature(rs.Get());
-        cl->SetPipelineState(enc.Get());
-        const uint32_t ps[2] = { width, height };
-        cl->SetComputeRoot32BitConstants(0, 2, ps, 0);
-        cl->SetComputeRootDescriptorTable(1, heap->GetGPUDescriptorHandleForHeapStart());
-        cl->Dispatch(static_cast<UINT>(tiles_x(width) * tiles_y(height)), 1, 1);
+        cl->SetPipelineState(pso);
+        // ★ 45 §3（P3）：根常量 2 → 4（b0 = W,H,SW,SH）。旧的两个 shader 只读 W/H，
+        //   多给两个 word 是合法且行为不变；只有 codec_encode_mv/depth 会在 SW>W 时采样大图。
+        const uint32_t ps[4] = { width, height,
+                                 (src_w != 0u) ? src_w : width,
+                                 (src_h != 0u) ? src_h : height };
+        cl->SetComputeRoot32BitConstants(0, 4, ps, 0);
+        cl->SetComputeRootDescriptorTable(1, gpu_tbl);
+        // ★ 2026-12-12（对齐 lock_frame `cap_tiles`）：逐 tile 写 kCodecWords*4 字节，
+        //   tiles 超过目标 buffer 容量就是**越界写** ⇒ 驱动丢弃整次 dispatch ⇒ 槽保持零。
+        const uint64_t cap_tiles  = buf->GetDesc().Width / (kCodecWords * 4ull);
+        const uint64_t want_tiles = static_cast<uint64_t>(tiles_x(width)) * tiles_y(height);
+        {
+            static int told = 0;
+            if (want_tiles > cap_tiles && told < 3) {
+                ++told;
+                std::printf("[codec] ENCODE OVERFLOW %ux%u: tiles=%llu cap=%llu slot=%llu need=%llu\n",
+                            width, height,
+                            static_cast<unsigned long long>(want_tiles),
+                            static_cast<unsigned long long>(cap_tiles),
+                            static_cast<unsigned long long>(buf->GetDesc().Width),
+                            static_cast<unsigned long long>(bytes(width, height)));
+                std::fflush(stdout);
+            } else if (told == 0 && cap_tiles != 0ull) {
+                told = 1000;
+                std::printf("[codec] encode %ux%u tiles=%llu cap=%llu ok\n", width, height,
+                            static_cast<unsigned long long>(want_tiles),
+                            static_cast<unsigned long long>(cap_tiles));
+                std::fflush(stdout);
+            }
+        }
+        UINT groups = static_cast<UINT>(want_tiles);
+        if (cap_tiles > 0ull && static_cast<uint64_t>(groups) > cap_tiles) {
+            groups = static_cast<UINT>(cap_tiles);   // 不越界（宁可少编码，不可整次丢弃）
+        }
+        cl->Dispatch(groups, 1, 1);
     }
 
     // dst_fmt 默认 R32_TYPELESS（旧路径：解码到 scratch 再拷贝）；
@@ -239,14 +334,21 @@ struct LosslessCodecGpu {
     void decode(ID3D12GraphicsCommandList* cl, ID3D12Device* d12, ID3D12Resource* buf,
                 ID3D12Resource* tex, uint32_t width, uint32_t height,
                 DXGI_FORMAT dst_fmt = DXGI_FORMAT_R32_TYPELESS) {
-        if (!cl || !buf || !tex || !dec) { return; }
+        // typed 变体可以独立于 uint 内核存在（canonical 只用 typed）。
+        if (!cl || !buf || !tex) { return; }
+        if (!dec && !dec_mv && !dec_dp && !dec_ui) { return; }
         ID3D12PipelineState* pso = dec.Get();
         DXGI_FORMAT uav_fmt = DXGI_FORMAT_R32_UINT;
         if (dst_fmt == DXGI_FORMAT_R16G16_FLOAT && dec_mv) { pso = dec_mv.Get(); uav_fmt = dst_fmt; }
         else if (dst_fmt == DXGI_FORMAT_R32_FLOAT && dec_dp) { pso = dec_dp.Get(); uav_fmt = dst_fmt; }
         else if (dst_fmt == DXGI_FORMAT_R10G10B10A2_UNORM && dec_ui) { pso = dec_ui.Get(); uav_fmt = dst_fmt; }
         const auto inc = d12->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        // ★ 解码侧同样：每个目标格式一对独立描述符
+        const uint32_t dset = set_index(uav_fmt) * 2u;
         D3D12_CPU_DESCRIPTOR_HANDLE cpu = heap->GetCPUDescriptorHandleForHeapStart();
+        cpu.ptr += inc * dset;
+        D3D12_GPU_DESCRIPTOR_HANDLE gpu_tbl = heap->GetGPUDescriptorHandleForHeapStart();
+        gpu_tbl.ptr += inc * dset;
         D3D12_SHADER_RESOURCE_VIEW_DESC sv{};
         sv.Format = DXGI_FORMAT_R32_TYPELESS;
         sv.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
@@ -263,9 +365,9 @@ struct LosslessCodecGpu {
         cl->SetDescriptorHeaps(1, heaps);
         cl->SetComputeRootSignature(rs.Get());
         cl->SetPipelineState(pso);
-        const uint32_t ps[2] = { width, height };
-        cl->SetComputeRoot32BitConstants(0, 2, ps, 0);
-        cl->SetComputeRootDescriptorTable(1, heap->GetGPUDescriptorHandleForHeapStart());
+        const uint32_t ps[4] = { width, height, width, height };   // decode：SW/SH 未用
+        cl->SetComputeRoot32BitConstants(0, 4, ps, 0);
+        cl->SetComputeRootDescriptorTable(1, gpu_tbl);
         cl->Dispatch(static_cast<UINT>(tiles_x(width) * tiles_y(height)), 1, 1);
     }
 };

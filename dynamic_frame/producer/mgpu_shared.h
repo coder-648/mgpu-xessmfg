@@ -747,6 +747,71 @@ struct alignas(64) DfLinkHist
 
 inline constexpr uint32_t kDfSyncCapPubRing = 1u;   // v0.1.11: per-publication ring is live
 inline constexpr uint32_t kDfPubRingSlots   = 8u;
+// v0.1.99: `DfSync::cap.valid` 的 magic。生产者第一次写出能力区间时置它；
+// 消费者看到它才相信 cap（老 producer 不写 -> 退回 probe/median，行为不变）。
+inline constexpr uint32_t kDfSyncCapability = 0x50414344u;   // 'DCAP'
+// v0.1.118：`DfSync::pace.valid` 的 magic（面板网格时钟）
+inline constexpr uint32_t kDfPaceClockValid = 0x434C4350u;   // 'PCLK'
+// v0.1.148：DfPaceClock::state
+inline constexpr uint32_t kDfStateRun     = 0u;   // 持续态（k 已应用、反压开、不采集）
+inline constexpr uint32_t kDfStateMeasure = 1u;   // 测量窗（k=1、反压关、只在此态采集 w）
+inline constexpr uint32_t kDfState1x      = 2u;   // 直通（菜单/加载）
+
+// v0.1.99：**生产端能力区间**（冻结候选，见 docs/design/CAPABILITY_INTERVAL.md）。
+//
+// 为什么改成区间：能力在闭环里不可无偏观测（R54）。探针要放开 credit 换样本，代价是
+// 4% 占空比的节流扰动；而"每帧 GPU 忙时"对 credit 免疫（节流只让 GPU 在帧间空转，
+// 帧内工作量不变）。所以：
+//   lo = 1e6 / period_p50   交付率。未节流时 == 能力（限帧 / CPU 受限 / 游戏自己不变）
+//   hi = 1e6 / busy_p50     每帧忙时反推的上界。GPU 满载时 hi == lo
+// 两者满足 I2（busy <= period => hi >= lo），消费者据此得到档位区间
+// 决策只读 **work_p50**（见 040 df_k_from_w）；lo/hi/bind 保留给 metrics 与诊断。
+//
+// 写入纪律：生产者写全部字段，**最后**写 gen；消费者读 gen -> 字段 -> gen 必须一致。
+// 每秒最多更新一次，独占一条 cache line（alignas(64)）。
+struct alignas(64) DfCapability
+{
+    uint32_t valid;            // kDfSyncCapability = 这个块有效
+    uint32_t gen;              // 每次更新 +1（最后写）
+    uint32_t qpc_ms;           // 发布时的 producer QPC 毫秒（消费者算 age）
+    uint32_t bind;             // 0 未知 / 1 GPU 满载 / 2 CPU-or-engine / 3 限帧或 vsync
+    uint32_t lo_hz_x100;       // 1e6 / period_p50
+    uint32_t hi_hz_x100;       // 1e6 / busy_p50（0 = 无忙时样本）
+    uint32_t busy_p50_us;      // 每帧 GPU 忙时中位（含我们自己的拷贝）
+    uint32_t busy_p90_us;      // 稳定性（尖峰=场景变重/流送）
+    uint32_t period_p50_us;    // 交付间隔中位
+    uint32_t jitter_us;        // period p90-p50
+    uint32_t samples;          // 本窗样本数
+    uint32_t wait_frac_pct;    // credit 等待 >0.5ms 的帧占比（"我们在节流"）
+    uint32_t backlog_frac_pct; // 队列有积压的帧占比（GPU 饱和的旁证）
+    uint32_t conf_pct;         // 0..100 置信度（样本数 × 抖动 × 分类）
+    // v0.1.137：**"自由样本环 / 自由速率"已删除**。决策只读 work_p50（每帧 GPU 工作，
+    // 对 credit 免疫），下面的 k_measured/settled_ms 只表示"这个窗口是不是同一档"。
+    uint32_t k_measured;       // throttled 环对应的 credit k
+    uint32_t settled_ms;       // 该 k 的窗口已积累时长（0 = 无 throttled 样本）
+
+    // ---- v0.1.116：把"等待"从"工作"里分离（3 个时间戳）-----------------------
+    // 节流是我们自己插进游戏 Present 路径的阻塞，而帧尾时间戳以前落在它**之后**，
+    // 于是 busy == period，`1000/busy` 只是我们自己的目标（96_cap 实测 k=4 时
+    // busy=33.1 / period=33.3）。现在改成两个标记：
+    //   endw    = Present 入口、任何等待**之前**  -> work = endw - begin
+    //   present = 等待结束、真正 Present 之前       -> wait = present - endw
+    //   outside = period - work - wait             （CPU 渲染 + flip）
+    // 恒等式 work + wait + outside == period 是消费者每秒的自检项。
+    // 这样 `work` 在节流下依然可测（节流只增加 wait，不增加 work）。
+    uint32_t work_p50_us;      // 每帧**纯渲染工作**中位（不含我们的等待）
+    uint32_t wait_p50_us;      // 每帧我们加的等待中位
+    uint32_t outside_p50_us;   // 帧外时间中位（period - work - wait）
+    uint32_t work_n;           // 本窗 work/wait 样本数
+    // v0.1.120：决策用 mean（服务率）与 p95（余量）—— p50 在右偏分布下会低估能力。
+    uint32_t work_mean_us;
+    uint32_t work_p95_us;
+};
+inline constexpr uint32_t kDfCapBindUnknown = 0;
+inline constexpr uint32_t kDfCapBindGpu     = 1;
+inline constexpr uint32_t kDfCapBindCpu     = 2;
+inline constexpr uint32_t kDfCapBindLimiter = 3;
+
 // v0.1.77: `DfSync::fg_valid` 的 magic。producer 在第一次写游戏侧 FG 门控时才置它，
 // 消费者看到它才相信 fg_enabled（老 producer 不写 -> 退回停发推断）。
 inline constexpr uint32_t kDfFgFlagValid    = 0x4E474646u;   // 'FFGN'
@@ -785,7 +850,7 @@ struct alignas(64) DfSync
 
     // ---- cache line 3: consumer request (~1/s, read by the producer) -------
     uint32_t flags;               // kDfFlagBackpressure
-    uint32_t queue_target;
+    uint32_t _reserved_queue;     // v0.1.160：queue_target 已删除（生产者不读）
     uint32_t k;
     uint32_t m;
     uint32_t target_out;
@@ -831,6 +896,47 @@ struct alignas(64) DfSync
     uint32_t fg_epoch;            // +1 per change（consumer 可据此做边沿/诊断）
     uint32_t fg_valid;            // kDfFgFlagValid once a producer actually writes it
     uint32_t _pad7;
+
+    // ---- v0.1.99: 生产端能力区间（追加；`cap.valid` 是能力位）-----------------
+    // 见上面 DfCapability 的说明。老 producer 不写 -> valid 为 0 -> 消费者退回旧路径。
+    DfCapability cap;
+
+    // ---- v0.1.118: **面板网格时钟**（消费者发布，生产者用它做绝对节拍）---------
+    // 槽位信用（presented_seq）是"消费确认"事件，不是时钟：实测它既会以 145/s
+    // 前进（轻档位超供）也会停在 5/s（消费者停顿）—— 速率的权威只能是面板。
+    // 这里发布两个 QPC 数：一个刷新周期 + 一个 vblank 相位锚点。生产者据此算
+    //     due = phase + n x k x period            （绝对网格，零漂移）
+    // 只在模式/显示器变化或重同步时 gen++（生产者据此重锚）。
+    struct alignas(8) DfPaceClock
+    {
+        uint64_t qpc_period;        // 一个刷新的 QPC 单位数（DWM qpcRefreshPeriod）
+        uint64_t qpc_phase;         // 最近一次 vblank 的 QPC 时刻（锚点）
+        // v0.1.134：由消费者用**自己的 Present 序列**（相邻新批次的 QPC 差，16 点中位）
+        // 填好 —— 这是"网格有没有真的落到面板上"的自检，也是降档验收的输出证据。
+        // 旧实现每 500 ms 采一次 presented_qpc，采到的是采样间隔本身（恒 0）。
+        uint64_t measured_batch;    // 批间距中位（µs，0 = 样本不足）
+        uint32_t valid;             // kDfPaceClockValid
+        uint32_t gen;               // 每次重锚 +1
+        uint32_t k_target;          // v0.1.120：网格用的目标倍率（0 = 用 k）；两段式升档
+        // v0.1.160：`in_flight_max`（Little 定律）已删除 —— 它会成为唯一限定输入
+        // 速率的东西，把 credit 网格旁路掉（真机 00:20 的双吸引子）。
+        // v0.1.171：标称（最大）刷新率。生产者用它**本地推导** vblank，
+        // 完全不读 DWM/VRR —— 渲染卡的供给速率只由 k 和这个常数决定。
+        uint32_t refresh_hz;
+        // v0.1.127：换档世代。变化一次 = 生产者必须重锚网格（不要靠"落后 2 拍"才发现）
+        uint32_t shift_gen;
+        // v0.1.148：**消费者唯一拥有的时态**（生产者只读）。
+        //   0 = RUN     持续态：k 已应用、反压开、**不采集**
+        //   1 = MEASURE 测量窗：k=1、反压关、**只在这个态采集 w**
+        //   2 = 1X      直通态：k=1、反压关、不采集
+        // 旧写法靠"k != 1 就采集"这种**值判断** + wait%/samples/settled 四个推断凑采样
+        // 有效性，结果是 22:04 那轮 `wait` 冻结、环没清、三次窗口全失败。
+        uint32_t state;
+        // v0.1.173：**生效档位**与 state 同版本发布（都受 pace.gen 保护）。
+        // 之前 k 在 DfSync 根上单独写，生产者读到"新 state + 旧 k"会让换档那一拍
+        // 用旧倍率跑一个网格 tick。现在生产者对 (state, k) 做同一次 gen 双读。
+        uint32_t k;
+    } pace;
 };
 
 static_assert(sizeof(DfSync) <= kDfSyncBytes, "DfSync must fit in one 4 KiB page");

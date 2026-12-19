@@ -22,6 +22,8 @@
 // ============================================================================
 #include "fg_internal.h"
 
+#include <MinHook.h>
+
 #include <DirectXMath.h>
 #include <algorithm>
 #include <atomic>
@@ -596,6 +598,73 @@ ID3D12Device* xefg_device()
 // 随进程消失），与 marker 的门控一致。
 static bool consumer_present_event(void);
 
+// ============================================================================
+// v0.1.99：ExecuteCommandLists 观察者 —— 只为本帧的**第一条命令**打一个 GPU 时间戳。
+//
+// 契约（和 Present 观察者同一套）：
+//   · 不改 list / 参数 / 状态，**不改变调用**（一定转发给真实入口）；
+//   · 只在本帧第一次 ECL 之前，让生产端往**同一条队列**提交一条只含 EndQuery 的
+//     mini-list（生产端负责，我们只发一个"帧首到了"的信号）。
+// 没有它，生产端只能量"交付间隔"（被 credit 塑形）；有了它才能量"每帧 GPU 忙时"
+// （对 credit 免疫），能力区间才成立。
+// 递归保护：我们自己的 mini-list 提交会再次进入这个 detour，用 thread_local 直通。
+// ============================================================================
+using PFN_ExecuteCommandLists = void (STDMETHODCALLTYPE*)(ID3D12CommandQueue*, UINT,
+                                                         ID3D12CommandList* const*);
+PFN_ExecuteCommandLists g_orig_ecl = nullptr;
+ID3D12CommandQueue*     g_ecl_queue = nullptr;
+std::atomic<bool>       g_cap_frame_open{ false };
+thread_local bool       t_in_ecl = false;
+
+void STDMETHODCALLTYPE hk_execute_command_lists(ID3D12CommandQueue* q, UINT n,
+                                                ID3D12CommandList* const* lists)
+{
+    // g_orig_ecl 在 MH_EnableHook 之前就已写好，所以这里不会为空；万一为空则**不能**
+    // 静默 return（那会丢掉游戏自己的提交）。
+    if (g_orig_ecl == nullptr) { return; }
+    if (t_in_ecl) { g_orig_ecl(q, n, lists); return; }   // 我们自己的提交：直通
+    t_in_ecl = true;
+    if (q == g_ecl_queue && !g_cap_frame_open.exchange(true) && consumer_present_event()) {
+        producer_frame_begin(q);
+    }
+    g_orig_ecl(q, n, lists);
+    t_in_ecl = false;
+}
+
+bool hook_queue_ecl(ID3D12CommandQueue* q)
+{
+    if (q == nullptr) { return false; }
+    if (g_ecl_queue == q && g_orig_ecl != nullptr) { return true; }
+    // 已经挂过（同一条实现被多条队列共享）：只把目标队列换过去，不重复 CreateHook。
+    if (g_orig_ecl != nullptr) { g_ecl_queue = q; return true; }
+    void** vt = *reinterpret_cast<void***>(q);
+    if (vt == nullptr || vt[10] == nullptr) { return false; }
+    MH_STATUS st = MH_Initialize();
+    if (st != MH_OK && st != MH_ERROR_ALREADY_INITIALIZED) {
+        logf("xefg: cap ECL hook - MH_Initialize failed %d\n", static_cast<int>(st));
+        return false;
+    }
+    void* orig = nullptr;
+    if (MH_CreateHook(vt[10], reinterpret_cast<void*>(&hk_execute_command_lists), &orig)
+            != MH_OK) {
+        logf("xefg: cap ECL hook failed (MinHook create)\n");
+        return false;
+    }
+    // 顺序很重要：**先**把真实入口存好，再 EnableHook。否则 enable 之后、赋值之前
+    // 到达的调用会看到 g_orig_ecl==nullptr（那等于把游戏的 ECL 丢掉）。
+    g_orig_ecl = reinterpret_cast<PFN_ExecuteCommandLists>(orig);
+    g_ecl_queue = q;
+    if (MH_EnableHook(vt[10]) != MH_OK) {
+        logf("xefg: cap ECL hook failed (MinHook enable)\n");
+        g_orig_ecl = nullptr;
+        g_ecl_queue = nullptr;
+        return false;
+    }
+    logf("xefg: capability hooks - ExecuteCommandLists observer on %p (frame-begin"
+         " timestamps; the call itself is untouched)\n", static_cast<void*>(q));
+    return true;
+}
+
 void xefg_before_present(bool real_present)
 {
     if (!real_present) { return; }
@@ -611,6 +680,7 @@ void xefg_before_present(bool real_present)
             logf("xefg: no consumer attached - Present hook is a pure pass-through"
                  " (no publish, no GTS timestamp, no markers)\n");
         }
+        g_cap_frame_open.store(false);   // v0.1.99：没有 consumer 就不留半帧
         return;
     }
     // PBZ stages Streamline tags but may not call slEvaluateFeature(DLSS_G). The
@@ -627,6 +697,10 @@ void xefg_before_present(bool real_present)
     // transport may signal its forward fence (the copies were recorded inside the
     // upscaler's Evaluate, on a list the title has since executed).
     producer_present(g_queue);
+    // v0.1.99：这一帧结束 -> 允许下一次 ExecuteCommandLists 重新打"帧首"。
+    // 必须放在 producer_present 之后：它内部会提交帧尾 timestamp，那一次 ECL
+    // 不能把 frame_open 重新置起来。
+    g_cap_frame_open.store(false);
 }
 
 void xefg_present_result(long hr)
@@ -1075,6 +1149,8 @@ bool xefg_start(ID3D12Device* device, ID3D12CommandQueue* queue, IDXGIFactory2* 
 
     g_xdev = device;
     g_queue = queue;
+    // v0.1.99：帧首时间戳（能力区间）。失败只是没有 hi，不影响呈现。
+    hook_queue_ecl(queue);
     mv_resample_set_device(device);
     pass_set_device(device);
 
@@ -1270,6 +1346,8 @@ void xefg_capture_attach(IDXGISwapChain* chain, ID3D12CommandQueue* queue, HWND 
     g_chain_ready = true;
     if (queue != nullptr)  { g_queue = queue; }
     if (owner != nullptr)  { g_owner_hwnd = owner; }
+    // v0.1.99：能力区间需要"帧首"时间戳；只挂这一条队列的 ExecuteCommandLists 观察者。
+    if (queue != nullptr)  { hook_queue_ecl(queue); }
     if (device != nullptr) { g_xdev = device; }
     // v0.1.95：只装观察者钩子（Present / ResizeBuffers*）。不改 flags、不模拟 waitable、
     // 不挂 SetFullscreenState/ResizeTarget/帧延迟 —— 那些只服务主动接管呈现的形态。

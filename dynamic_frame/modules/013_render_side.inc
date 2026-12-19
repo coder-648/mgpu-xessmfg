@@ -144,17 +144,14 @@ static bool rs_pdh_init()
         }
         return true;
     };
-    const bool ok_gpu = add(L"\\GPU Engine(*)\\Utilization Percentage", &g_rs_gpu, "GPU Engine");
+    // v0.1.132：**移除 GPU Engine 的 Utilization Percentage**（574 个实例、
+    // 每 250 ms 全量格式化一次，全部压在 presenter 线程上）。决策早已不用它
+    // （能力来自生产端的 w），而它带来的抖动远大于信息量。只保留显存（实例极少）。
     add(L"\\GPU Process Memory(*)\\Local Usage", &g_rs_vram, "GPU Process Memory/Local");
     add(L"\\GPU Process Memory(*)\\Non Local Usage", &g_rs_vram_nl, "GPU Process Memory/NonLocal");
-    if (!ok_gpu) {
-        // 没有引擎利用率就没有容量模型：判不可用，避免写出误导性的 R6/R7。
-        PdhCloseQuery(g_rs_query);
-        g_rs_query = nullptr;
-        return false;
-    }
     g_rs_ready = true;
-    logf_("[lock] render side: PDH opened (pid=%lu, %s; vram=%s, every %u ms)\n",
+    logf_("[lock] render side: PDH opened (pid=%lu, %s; vram=%s, every %u ms;"
+          " GPU Engine counters removed - no engine sampling)\n",
           static_cast<unsigned long>(g_game_pid),
           g_rs_luid_tok[0] ? "pid+luid" : "pid only - producer LUID unknown",
           g_rs_vram != nullptr ? "on" : "off", g_rs_pdh_ms);

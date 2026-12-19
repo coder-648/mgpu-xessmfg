@@ -58,6 +58,11 @@ rem  Lock the gear at k=4 (KMIN=KMAX): with floor=116 the gear could sit at k=3
 rem  (needs in=38.7, exactly this scene's edge) and a sag then drops out to 86-105Hz.
 rem  Measured: 9 k=3 windows had p50 105.7 and 4 of them <105; k=4 windows p50 116.0.
 set "MGPU_FSR_KMIN=4"
+rem  R3 结构项（docs/rewrite/35 §3）：把 capture+prepare 放到 worker 线程，present 留主进程
+rem  主线程（深度 1 交接 + 显式所有权 + 单 pacer）。**默认 0** = 单线程五段路径。
+rem  2026-12-10 真机三轮实测：功能正确（filled==taken、零丢帧、干净退出），但 out_decl /
+rem  rpp / vhist / ip 窗内 max / ready_to 的中位数与单线程**无差异**（见 §4.2.2）⇒ 默认关。
+rem  set "MGPU_PF_THREAD=1"
 set "MGPU_FSR_FLOOR_PCT=100"
 rem  H is the output target; default = C*(1-C/3600) = 116 at 120Hz.
 rem  set MGPU_MAX_OUT_HZ=116 to pin it explicitly.

@@ -14,6 +14,7 @@
 #include "mgpu/proto/camera.h"
 #include "mgpu/transport/pair_source.h"
 #include "mgpu/transport/xm_protocol.h"
+#include "mgpu/transport/pair_protocol.h"
 
 namespace mgpu::fg {
 
@@ -23,6 +24,8 @@ public:
     void shutdown();
 
     bool acquire(uint32_t& out_slot, uint64_t& out_seq, uint32_t& out_frame_id);
+    // ★ 2026-12-19（采集模式）：严格 FIFO（取最旧的未消费 publication，绝不跳帧；无则返回 false 等下一拍）
+    bool acquire_fifo(uint32_t& out_slot, uint64_t& out_seq, uint32_t& out_frame_id);
     // 预取用：不要求槽 fence 已完成（Present 前再 wait_ready）。
     // acquire() 会跳过未完成的槽；用它做 pending 会在 due 时“看起来没数据”，
     // 造成 present 比输入少 ~10%（实测 35 vs 39）。
@@ -73,6 +76,32 @@ public:
     ID3D12Resource* depth(uint32_t slot) const {
         return (slot < dp_.size()) ? dp_[slot].Get() : nullptr;
     }
+    // ★ 2026-12-16（颜色流协议 stream）：第 4 条流（控制槽位 3）的共享 raw buffer 槽。
+    ID3D12Resource* colour_slot(uint32_t slot) const {
+        if (col_.empty()) { return nullptr; }
+        return col_[slot % col_.size()].Get();
+    }
+    uint32_t colour_slots() const { return static_cast<uint32_t>(col_.size()); }
+    uint32_t colour_lane() const {
+        return (c_ != nullptr) ? c_->streams[xm::kStreamHudless].lane : 0u;
+    }
+    uint32_t colour_width() const {
+        return (c_ != nullptr) ? c_->streams[xm::kStreamHudless].width : 0u;
+    }
+    uint32_t colour_height() const {
+        return (c_ != nullptr) ? c_->streams[xm::kStreamHudless].height : 0u;
+    }
+    uint32_t colour_format() const {
+        return (c_ != nullptr) ? c_->streams[xm::kStreamHudless].format : 0u;
+    }
+    // 颜色流槽（共享 raw buffer，256B 行距）-> 本地纹理（ColourBridge 持有目标纹理）。
+    // 内含槽 fence 有界等待（同 copy_to_local 的 20ms 口径）；等不到返回 false。
+    //   end_common=true：目标纹理拷完回 COMMON（直写 sink 给 XeFG tag 用）；
+    //   false：停在 NON_PIXEL_SHADER_RESOURCE（convert shader 采样用）。
+    bool copy_colour_to_tex(uint32_t slot, ID3D12Resource* dst_tex,
+                            ID3D12GraphicsCommandList* cl, bool end_common = false);
+    // ★ 颜色流：取最新一个"已发布且槽 fence 完成"的槽（不改 last_ 水位；配对仍走原协议）。
+    bool peek_latest_ready(uint32_t& out_slot) const;
     ID3D12Resource* mv_local() const { return mv_local_[0].Get(); }
     ID3D12Resource* depth_local() const { return depth_local_[0].Get(); }
     // ★ 2026-12-12 对齐 lock_frame：参数就是**槽号**（本地纹理每槽一份）。
@@ -88,6 +117,13 @@ public:
     uint64_t head() const { return last_; }
     // P1-7：本次 consumer 写入的会话 token（producer 据此判断“新会话”）。
     uint64_t session() const { return session_; }
+    // ★ 2026-12-16（配对协议版本化）：消费者选择配对协议并把水位反馈给生产者。
+    void pair_select(const mgpu_pair_proto::PairProtocolSpec& spec);
+    void pair_update_watermark(uint64_t key, uint32_t seq12, uint32_t ms12, bool reanchor);
+    const mgpu_pair_proto::PairProtocolSpec& pair_spec() const { return pair_spec_; }
+    uint32_t pair_proto_effective() const { return pair_spec_.protocol; }
+    uint32_t pair_flags_effective() const { return pair_spec_.flags; }
+    uint32_t pair_producer_caps() const { return (c_ != nullptr) ? c_->pair_proto_caps : 0u; }
 
     ID3D12Fence* fence(uint32_t slot) const;
     uint64_t fence_value(uint32_t slot) const;
@@ -164,6 +200,7 @@ private:
     std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>> mv_, dp_;
     std::vector<Microsoft::WRL::ComPtr<ID3D12Fence>>    fwd_;
     std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>> ui_, dh_;
+    std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>> col_;   // ★ 颜色流（raw buffer 槽）
     // ★ 2026-12-12 对齐 lock_frame（g_mv_local[slot] / g_depth_local[slot]）：
     //   本地解码目标**每槽一份**，不再是"奇偶 4 格环"。
     //   奇偶环 + 预取会让"解码写哪一格"和"tag 读哪一格"随批次漂移 ⇒ MV/Depth
@@ -176,6 +213,7 @@ private:
     uint32_t                      rend_w_ = 0, rend_h_ = 0;
     uint32_t                      slots_ = 0;
     uint64_t                      session_ = 0;   // 我们写入的 consumer_session
+    mgpu_pair_proto::PairProtocolSpec pair_spec_{};
     mutable uint64_t              last_ = 0;
     mutable uint64_t              max_key_ = 0;
     bool                          fifo_ = false;     // MGPU_ACQUIRE_FIFO（默认关 = v1）

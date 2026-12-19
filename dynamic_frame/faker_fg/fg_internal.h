@@ -294,6 +294,8 @@ void install_crash_log();
 // the FG chain.
 void producer_link_start();
 void producer_present(void* queue);
+// v0.1.99：帧首标记（api v6）。老 producer 直接返回 —— 它不发布能力区间。
+void producer_frame_begin(void* queue);
 // v4: tag-time UI synth. Records the producer's synth on `cmd` while the HUDless tag is
 // still valid; returns true when the next record can reuse it (no snapshot copy).
 bool producer_ui_tag(void* cmd, void* backbuffer, uint32_t backbuffer_state,

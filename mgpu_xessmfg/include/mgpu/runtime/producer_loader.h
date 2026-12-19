@@ -28,6 +28,9 @@ public:
     // Present 通知：默认传捕获到的游戏队列（见 capture_queue）。
     void present(void* queue);
 
+    // ★ v7：Present 时在最终后缓冲上盖 marker（须在真实 Present 之前调用；传 IDXGISwapChain*）。
+    void present_marker(void* swapchain);
+
     // 游戏侧 FG 门控（slDLSSGSetOptions / provider 关闭）→ DfSync.fg_enabled。
     void set_game_fg(int enabled);
 

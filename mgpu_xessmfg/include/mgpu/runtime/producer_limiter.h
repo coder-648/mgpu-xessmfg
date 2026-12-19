@@ -93,10 +93,9 @@ public:
         g.ack_timeout = cfg_.ack_timeout_us;
 
         const bool fg_engage = limiter_should_engage(g);      // Run/Measure + 心跳
-        // 上限独立于状态：只要 cap 开了、pace 有效、心跳新鲜 → engage（1X/菜单也限）
-        const bool ack_fresh = g.ack_valid &&
-            (g.now < g.last_ack || (g.now - g.last_ack) < g.ack_timeout);
-        const bool cap_engage = cap_on && g.pace_valid && ack_fresh;
+        // 上限独立于状态且不依赖 ack 心跳：手握后全程限制输出≤ cap_max_hz
+        // （包括 1X/菜单；消费者短暂不告知 present 时也不让游戏跑飞）。
+        const bool cap_engage = cap_on && g.pace_valid;
         engage_ = fg_engage || cap_engage;
 
         Step s;

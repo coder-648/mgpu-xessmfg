@@ -34,9 +34,11 @@
 #include <dwmapi.h>
 #include <dxgi1_6.h>
 #include <wrl/client.h>
+#include "mgpu/runtime/colour_source.h"   // ★ 2026-12-18：IColourSource（WGC / stream 双实现）
 
 #include <algorithm>
 #include <atomic>
+#include <memory>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -59,6 +61,7 @@
 #include "mgpu/runtime/k_gear_sw.h"         // 34：FSR-lane 倍率调节器（固定 H + cap=H/k）
 #include "mgpu/runtime/k_band_vsync.h"      // 39 §2 V2：vsync 带 k 环（非 VRR 版）
 #include "mgpu/transport/xm_transport.h"   // ★ 2026-12-14：传输协议（消费者选择/握手发布）
+#include "mgpu/runtime/of_fallback_win.h"   // v2 miss DEGRADED: FFX OF + depth guide
 #include "mgpu/runtime/vblank_pll.h"        // 39 §2 V1：名义 vblank 锁相（迟到跳格，绝不补帧）
 #include "mgpu/runtime/prep_slot.h"         // 35 §3.3：深度 1 的"准备 → 呈现"交接
 #include "mgpu/runtime/cap.h"               // DfSync.cap -> w（决策输入）
@@ -142,7 +145,8 @@ struct PrepSlot {
     //   随槽过河（当帧用 prev_slot 取 previous MV/Depth）。
     uint32_t prev_slot = 0u;
     bool     hud_ok   = false;   // 本帧真的产出了 hud.out → 才 tag HUDLESS_COLOR
-    bool     tag_mv   = false;   // 本帧真的上采样了 MV/Depth → 才 tag MV/DEPTH
+    bool     tag_mv   = false;
+    bool     fallback_degraded = false;  // v2 miss 降级：last verified MV/Depth 保底（不强制 self-pair）   // 本帧真的上采样了 MV/Depth → 才 tag MV/DEPTH
     bool     mv_ok    = true;    // 准备侧结论：false = 缺 MV（呈现侧 ack + skip）
     // ---- R3 起的数据通道（§6.3.2 第 1/2/4 项）：让"采集侧才知道的事实"随槽过河 ----
     double   in_dt_ms = 0.0;     // 本批输入间隔（生产者时钟）；0 = 本批没有新样本
@@ -224,6 +228,12 @@ struct HostCtx {
     //   准备侧 fill、呈现侧 take/release。R2 仍是**单线程**（fill 后立刻 take），
     //   所以这里的互斥从来没有竞争；R3 才把 fill 侧搬到 worker，代码一行不用改。
     mgpu::runtime::Depth1Handoff<PrepSlot> pf_q{};
+    // ★ 2026-12-19 P1：节点队列棘轮延迟（PF_THREAD=1 时按 take 等待/欠载调 pf_q 深度）
+    bool     pf_ratchet_on = false;
+    uint32_t pf_depth_base = 1u;
+    uint32_t pf_depth_max  = 3u;
+    double   pf_ratch_good_since_ms = 0.0;
+    uint32_t pf_ratch_up_n = 0u, pf_ratch_down_n = 0u;
 
     // ---- R3（§6.3.2 第 3/5/8 项）：跨线程**只剩三处**需要显式同步 ----
     //   ① fg_k / fg1x：主线程（pacing/window 换档）写、worker 读 →
@@ -252,7 +262,10 @@ struct HostCtx {
         return pf_pub.load(std::memory_order_relaxed) & 0xFFFFu;
     }
     bool pf_fg1x() const {
-        if (!pf_thread) { return fg1x; }
+        // ★ 2026-12-16：fg1x 为 atomic（主线程切 1X 后 worker 立即可见，
+        //   不再依赖主线程下一次 publish_pf）。
+        if (fg1x.load(std::memory_order_relaxed)) { return true; }
+        if (!pf_thread) { return false; }
         return (pf_pub.load(std::memory_order_relaxed) & 0x10000u) != 0u;
     }
     bool                     mv_on = false;
@@ -279,6 +292,12 @@ struct HostCtx {
     mgpu::fg::MvDepthUpscale up2[4];   // 深度 2：N / N+1 / N+2 同时在飞 ⇒ 4 格（见 35 §3.1）
     bool                     pf_valid = false;
     uint32_t                 pf_slot = 0, pf_pool = 0;
+    uint64_t                 pf_seq = 0ull;   // ★ 2026-12-19：预取对应的 frame_key（精确命中校验）
+    // ★ 2026-12-19 P1（copy-on-publication 预取）：独立 allocator/list，按真实新 publication
+    //   在 WGC 颜色等待窗口里解码 MV/DP；用 prep_fence 顺序接在后续 prepare 之前。
+    ComPtr<ID3D12CommandAllocator>    pf_alloc;
+    ComPtr<ID3D12GraphicsCommandList> pf_list;
+    uint64_t                 pf_fence_val = 0ull;
     uint32_t                 flip = 0;
     // 三态决策用的**输入间隔**：来自生产者时钟（frame_qpc_us 差分），不随遥测窗口重置
     mgpu::runtime::InputIntervalRing iv_in;
@@ -297,6 +316,12 @@ struct HostCtx {
     uint64_t                 k_change_ms = 0;
     // 颜色模式：0=直通 1=HDR10 PQ 2=SDR sRGB（v3 同义；初始化时按输出 HDR 自动）
     uint32_t                 colour_mode_force = 2u;
+    // ★ 2026-12-18（颜色来源双实现隔离）：由 TransportPlan.s[kStreamColour] 选定
+    //   WgcColourSource / StreamColourSource；流水线只通过 IColourSource 调用。
+    uint32_t                 colour_proto = 0u;       // 0=WGC / 1=stream（日志/诊断用）
+    std::unique_ptr<mgpu::host::IColourSource> colour_source;
+    // ★ 2026-12-19：stream packet 本帧只有颜色（菜单/FG off）：跳过 MV/DP/UI 解码与 XeFG tag。
+    bool                     frame_colour_only = false;
     // 带夹紧（opt-in）：默认关，对齐 v3 的 k_decide + frame_render_ms 封顶行为
     bool                     k_band_clamp = false;
     bool                     focus_game = false;
@@ -311,14 +336,27 @@ struct HostCtx {
     // ★ 2026-12-11：颜色的 marker 身份（frame_id + qpc_ms）。用它把**颜色**与
     //   **MV/Depth 槽**精确配对；没有它只能按时间凑，颜色与 MV 差 1–2 帧
     //   ⇒ 插值用错位 MV ⇒ 重影/错位/迟滞（真机确认，三次复现）。
+    // ★ 2026-12-16：延迟诊断（ms）— cap: marker 时间→WGC 拿到颜色；pres: marker 时间→真帧 Present 返回
+    uint64_t lat_cap_sum_ms = 0ull; uint32_t lat_cap_n = 0u; uint32_t lat_cap_max = 0u;
+    uint64_t lat_pres_sum_ms = 0ull; uint32_t lat_pres_n = 0u; uint32_t lat_pres_max = 0u;
+    // ★ 2026-12-19 验证实验：最近 1Hz 窗口真实输出帧率（仅 out_meas≈120 的稳定段采样）
+    std::atomic<float> out_meas_last{0.0f};
     uint32_t cap_fid       = 0u;      // 最近一次 drain 到的颜色的 frame_id（0 = 无 marker）
     uint64_t cap_qpc_ms    = 0ull;    // 同一帧的 marker 毫秒时间
     uint64_t pair_last_seq = 0ull;    // 上一次配对成功的 publication key
     uint64_t present_seq_n = 0ull;    // "呈现过"的单调计数（只喂生产端的 ack 新鲜度）
     uint32_t pair_last_fid = 0u;      // 上一次消费的颜色 frame_id（判重复交付）
+    // ★ 2026-12-15（drainfail 修复）：时间戳配对 dup 分支 / 重复守卫里 drain 到了新颜色，
+    //   但本迭代走了 Skip（没走到主路径）时置位；下一迭代主路径直接消费这份颜色，
+    //   不再重复 drain_game（否则 3×Sleep(1) 重试 + drainfail++）。
+    bool     col_pre_drained = false;
     std::atomic<uint64_t> n_pair_hit{0};   // marker 精确配对命中（1 Hz 打印）
     std::atomic<uint64_t> n_pair_miss{0};  // 配不上 → 退回 acquire_next
     std::atomic<uint64_t> n_pair_dup{0};   // WGC 重复交付（已丢弃，不 Present）
+    // ★ 2026-12-16：严格配对质量——fallback(未配对却 acquire_next) / 序号跳变 gap / 连续 seq1
+    std::atomic<uint64_t> n_pair_fallback{0};
+    std::atomic<uint64_t> n_pair_gap{0};
+    std::atomic<uint64_t> n_pair_seq1{0};
     // ★ 2026-12-13：**时空码配对率**（会话级累计，要求 ≥99.8%）。
     //   口径：hit / (hit + miss)。dup 是"同一颜色被重复交付"，不算失败。
     //   时空码仍是**首选**配对手段（比 seq 更正确）；seq 只在 marker 缺失时兜底。
@@ -330,6 +368,23 @@ struct HostCtx {
     // ★ 2026-12-13：**还没发布**（cap_fid 比环里最新的还新）——正常等待，下一拍就能配上。
     std::atomic<uint64_t> n_pair_notyet{0};
     bool pair_on = true;                   // MGPU_PAIR=0 关掉（回到 acquire_next 的 FIFO）
+    // ★ 2026-12-16（配对协议版本化）：消费者选定的配对协议（v1/v2）+ 运行态。
+    uint32_t pair_proto_id       = 1u;    // mgpu_pair_proto::kPairProtoV1 / V2
+    uint32_t pair_proto_flags    = 0u;
+    mgpu_pair_proto::PairProtocolSpec pair_spec{};   // 消费者有效 PairProtocolSpec
+    const mgpu_pair_proto::IPairProtocol* pair_proto = nullptr;   // 选定的实现（v1/v2）
+    uint32_t pair_last_seq12     = 0u;    // 上一次成功配对的 marker seq12
+    bool     pair_last_was_exact = false; // v2 重复判定：上次是否精确命中
+    uint64_t pair_watermark_key  = 0ull;  // 消费者水位（同步写入 XmControl）
+    std::atomic<uint64_t> n_pair_reanchor{0};   // v2 miss 重锚次数
+    std::atomic<uint64_t> n_pair_miss_v2{0};    // v2 miss（不等待，丢弃并等待下一帧 WGC）
+    int      pair_last_good_slot = -1;    // v2 最后一个验证成功的 MV/Depth 槽
+    uint64_t pair_last_good_seq  = 0ull;
+    bool     cur_fallback_degraded = false;  // 本批是 v2 miss 降级（last slot）
+    std::atomic<uint64_t> n_pair_degraded{0}; // v2 miss 保底次数
+    mgpu::host::OfFallback of_fb;          // 惰性初始化（仅 v2 miss 兔底路径使用）
+    std::atomic<uint64_t> n_of_fb_ok{0};
+    std::atomic<uint64_t> n_of_fb_fail{0};
     // ★ 颜色桥还没出第一帧时 present 拿到的槽 sink 为空（MV/acquire 先到）：
     // ★ v4（2026-12-10）：worker 记录下一批时要知道"上一批已经呈现了哪个后缓冲"
     //   （此刻 GetCurrentBackBufferIndex() 还没前进）。深度 1 交接 ⇒ 该值确定。
@@ -357,7 +412,7 @@ struct HostCtx {
     bool     fsr_auto_ok    = false;     // ★ 自动档不跑专线（那里没有 MV/Depth acquire）
     double   fsr_log_ms     = 0.0;
     bool     fsm_1x  = false;
-    bool     fg1x    = false;   // 固定档下因 fg_enabled==0(菜单)临时关 FG 的状态位
+    std::atomic<bool> fg1x{false};   // 固定档下因 fg_enabled==0(菜单)临时关 FG 的状态位
     // ★ 47：1X **不改 interp**（改 count = 重建 XeFG 资源 ⇒ 开菜单冻 4–6 s / 卡死）。
     //   `fg1x_k` 记住进入 1X 时库的 count 对应的 k，退出时只在 k 真的变了才恢复 interp。
     int      fg1x_k  = 1;
@@ -368,11 +423,19 @@ struct HostCtx {
     int      fg_target_k = 1;      // 预限帧期间的目标档（fg_k 此时=1，settle 后 fg_k=目标）
     bool     mv_starve1x = false; // 生产者停发(MV 环饿)时的"颜色直通"状态(菜单/加载)
     uint32_t mv_starve_run = 0;   // 连续 acquire 失败计数(达到阈值才切 1X，避免瞬时抖动)
+    // ★ 2026-12-15：starve 阈值改用**时长**（原 60 次循环只有 ~2ms，瞬时抖动也会切 1X 颜色 → 回放旧帧）
+    uint64_t mv_starve_t0_ms = 0;
+    // ★ 2026-12-15：槽 fence 未就绪（生产端 copy 队列瞬时落后）先 Skip 重试，不立刻切 1X 颜色
+    uint32_t sf_retry_run = 0;
+    uint32_t pair_wait_run = 0;   // ★ 2026-12-16 marker 配对等对应槽发布的重试计数
     // ★★ 2026-12-14：等"下一个 publication"的连续空转计数。
     //   生产者停发（菜单/暂停/切场景/DLSS-FG 被关）时 published 永不前进；
     //   原来无条件 Skip ⇒ worker 不填队列 ⇒ 主线程阻塞在 take() ⇒ 覆盖层冻在
     //   最后一帧（把游戏菜单整块挡住）= 真机"开菜单画面卡死"。超阈值切颜色直通。
     uint32_t pub_stall_run = 0;
+    // ★ 2026-12-16：pub stall 阈值改用**时长**（原 60 次 × Sleep(1) 在默认 15.6ms
+    //   定时器粒度下 ≈0.94–1.1s ⇒ 真机开暂停菜单主线程卡在 pf_q.take() 1.1s）。
+    uint64_t pub_stall_t0_ms = 0;
     bool     pace_pub = false;
     mgpu::fg::ConsumerControl ctl{};
     mgpu::fg::ConsumerSession csess{};   // 33：会话生命周期（Searching/Handshaking/ConnectedRun）
@@ -535,6 +598,9 @@ struct LoopState {
     // S0 关键路径分解：prepare 记、present 用（原来也是同一作用域的两个局部量）
     double    t_prep0 = 0.0;
     double    t_prep1 = 0.0;
+    // 自动 k 换档稳定守卫（升降迟滞 + 连续稳定 tick + 最小换档间隔）
+    mgpu::fg::KSwitchGuard k_guard{};
+    bool      k_guard_ready = false;
 };
 
 

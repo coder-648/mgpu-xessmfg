@@ -55,6 +55,25 @@ public:
     uint64_t wait_p50() const  { return percentile(wait_, n_, 0.50); }
     uint64_t period_p50() const { return percentile_nonzero(period_, n_, 0.50); }
 
+    // ★ 2026-12-13（k_capacity.h）：帧外时间中位 = period − work − wait。
+    //   恒等式 work + wait + outside == period（mgpu_shared.h 的三时间戳约定）。
+    //   `period − wait` = work + outside 就是"我们的闸门不存在时"的帧周期 ⇒
+    //   能力估计 nat_lo = 1e6/(period−wait) 与限帧器无关，稳态下依然可测。
+    //   逐样本计算（不是三个 p50 相减，中位不可减），无 period 的样本跳过。
+    uint64_t outside_p50() const {
+        uint64_t tmp[kCapacity];
+        uint32_t m = 0;
+        for (uint32_t k = 0; k < n_; ++k) {
+            if (period_[k] == 0ull) { continue; }
+            const uint64_t used = work_[k] + wait_[k];
+            tmp[m++] = (period_[k] > used) ? (period_[k] - used) : 0ull;
+        }
+        if (m == 0u) return 0ull;
+        std::sort(tmp, tmp + m);
+        const double idx = 0.50 * static_cast<double>(m - 1u);
+        return tmp[static_cast<uint32_t>(idx < 0.0 ? 0.0 : idx)];
+    }
+
     uint64_t work_mean() const {
         if (n_ == 0u) return 0ull;
         uint64_t sum = 0ull;

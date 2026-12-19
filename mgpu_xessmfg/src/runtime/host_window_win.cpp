@@ -42,7 +42,9 @@ void stage_window(LoopState& lc) {
         double p50 = 0.0, p99 = 0.0, mx = 0.0;
         dur.percentile(p50, p99, mx);
         const double ivmed = iv.median();
-        const double out_meas = (ivmed > 0.05) ? (1000.0 / ivmed) : 0.0;
+        // ★ 2026-12-15：先给一个 fallback（批率 1/批间隔）；真正的"上屏输出帧率"
+        //   在拿到 DXGI FrameStatistics 后用 ΔPresentCount/Δt 覆盖（见下面 stats 块）。
+        double out_meas = (ivmed > 0.05) ? (1000.0 / ivmed) : 0.0;
         // 输入率：P1 = 抓到的帧（游戏自身帧率）；P0 = 我们请求的速率
         const uint32_t cap_delta = static_cast<uint32_t>(h.cap_frames - cap_prev);
         const double in_hz = h.game_mode
@@ -159,6 +161,16 @@ void stage_window(LoopState& lc) {
                 have_fs = true;
             }
         }
+        // ★★ 2026-12-15（输出指标口径修正，RTSS 对照）：真正的上屏帧率 =
+        //   ΔPresentCount / Δt（DXGI GetFrameStatistics，含自持呈现批内 k 次 Present）。
+        //   旧 `out_meas` 是 1/批间隔（k=4 时只有 30），`out_decl = in×k` 是名义值；
+        //   两者在 own presenter 实际 k=2 时都会报 120 而屏幕只有 60（RTSS 60Hz）。
+        //   现在：out_meas = 真实呈现帧率；无 stats 时才回退 flip/rpp 或批率。
+        if (pres_dxgi > 0u && win_dt > 1.0) {
+            out_meas = static_cast<double>(pres_dxgi) * 1000.0 / win_dt;
+        } else if (flip_hz > 0.0 && rpp > 0.0) {
+            out_meas = flip_hz / rpp;
+        }
 
         VrrWindowSample s;
         s.present_p50_ms = p50;
@@ -166,6 +178,7 @@ void stage_window(LoopState& lc) {
         s.present_max_ms = mx;
         s.out_decl_hz    = out_decl_hz;
         s.out_meas_hz    = out_meas;
+        h.out_meas_last.store(static_cast<float>(out_meas), std::memory_order_relaxed);
         // ★ 关键路径纪律（2026-12-10）：DwmGetCompositionTimingInfo 是同步 IPC，
         //   ms 级，而 stage_window 跑在 presenter 线程上。降频到 5s（它只是旁证字段）。
         {
@@ -262,6 +275,22 @@ void stage_window(LoopState& lc) {
                 const double rate = s_pair_rate.window_pct();
                 const double r60  = s_pair_rate.rolling_pct(60u);
                 const double cum  = s_pair_rate.cum_pct();
+                const uint64_t fb = h.n_pair_fallback.exchange(0ull);
+                const uint64_t gp = h.n_pair_gap.exchange(0ull);
+                const uint64_t s1 = h.n_pair_seq1.exchange(0ull);
+                {
+                    const uint64_t den = s1 + gp + fb + mis;
+                    const double sr = (den > 0ull) ? (100.0 * static_cast<double>(s1) / static_cast<double>(den)) : 100.0;
+                    if (den > 0ull) {
+                        std::printf("[pair2] strict: seq1=%llu gap=%llu fallback=%llu miss=%llu degraded=%llu reanchor=%llu -> %.2f%%\n",
+                                    static_cast<unsigned long long>(s1),
+                                    static_cast<unsigned long long>(gp),
+                                    static_cast<unsigned long long>(fb),
+                                    static_cast<unsigned long long>(mis),
+                                    static_cast<unsigned long long>(h.n_pair_degraded),
+                                    static_cast<unsigned long long>(h.n_pair_reanchor), sr);
+                    }
+                }
                 std::printf("[pair] marker: hits=%llu misses=%llu stale=%llu ny=%llu dup=%llu"
                             " rate=%.2f%% r60=%.2f%% cum=%.2f%% (need >=99.80%%)%s"
                             " (colour <-> MV slot)\n",
@@ -281,6 +310,15 @@ void stage_window(LoopState& lc) {
                         static_cast<unsigned long long>(nowms > h.sync->hb_producer_ms ?
                             nowms - h.sync->hb_producer_ms : 0ull),
                         mgpu::fg::to_string(h.sreg.phase(h.sess_member)));
+        }
+        if (h.lat_cap_n > 0u || h.lat_pres_n > 0u) {
+            std::printf("[lat] wgc_cap=%.1fms(max %.0f n=%u) | real_at_present=%.1fms(max %.0f n=%u)  [marker_time -> capture / -> Present return]\n",
+                        h.lat_cap_n ? (static_cast<double>(h.lat_cap_sum_ms) / h.lat_cap_n) : 0.0,
+                        static_cast<double>(h.lat_cap_max), h.lat_cap_n,
+                        h.lat_pres_n ? (static_cast<double>(h.lat_pres_sum_ms) / h.lat_pres_n) : 0.0,
+                        static_cast<double>(h.lat_pres_max), h.lat_pres_n);
+            h.lat_cap_sum_ms = 0ull; h.lat_cap_n = 0u; h.lat_cap_max = 0u;
+            h.lat_pres_sum_ms = 0ull; h.lat_pres_n = 0u; h.lat_pres_max = 0u;
         }
         if (h.n_take > 0u) {
             std::printf("[own] take: avg=%.2fms max=%.2fms n=%u\n",
@@ -362,7 +400,7 @@ void stage_window(LoopState& lc) {
             //   （批率、输出帧率、present/prep/submit 的均值、以及三个饥饿计数器的增量）。
             {
                 static double s_batches = 0.0, s_present = 0.0, s_prep = 0.0;
-                static double s_submit = 0.0, s_idle = 0.0, s_out = 0.0;
+                static double s_submit = 0.0, s_idle = 0.0, s_out = 0.0, s_out_decl = 0.0;
                 static uint64_t s_starve0 = 0, s_drain0 = 0, s_pair0 = 0, s_acq0 = 0;
                 static int s_n = 0;
                 static FILE* s_csv = nullptr;
@@ -371,19 +409,23 @@ void stage_window(LoopState& lc) {
                                          s_pair0 = h.n_pair_miss_total; s_acq0 = h.n_acq; }
                 s_batches += static_cast<double>(h.loop_n);
                 s_present += pr; s_prep += prep; s_submit += submit; s_idle += idle;
-                s_out += in_hz * kk;
+                // ★ 2026-12-15：out = **实测上屏帧率**（ΔPresentCount/Δt，RTSS 口径）；
+                //   旧值 in_hz*kk 是名义值，改名为 decl（out_decl_per_s）。
+                s_out += out_meas;
+                s_out_decl += in_hz * kk;
                 ++s_n;
                 if (s_n >= 10) {
                     const double bps = s_batches / 10.0;
                     const double ops = s_out / 10.0;
+                    const double ops_decl = s_out_decl / 10.0;
                     const uint64_t dstarve = h.n_ring_starve - s_starve0;
                     const uint64_t ddrain  = h.n_drain_fail - s_drain0;
                     const uint64_t dpair   = h.n_pair_miss_total - s_pair0;
                     const uint64_t dacq    = h.n_acq - s_acq0;
-                    std::printf("[perf] 10s batch=%.1f/s out=%.1f/s k=%.0f in=%.1f | present=%.2fms "
+                    std::printf("[perf] 10s batch=%.1f/s out=%.1f/s decl=%.1f/s k=%.0f in=%.1f | present=%.2fms "
                                 "prep=%.2f submit=%.2f idle=%.2f | acq=%llu starve=%llu "
                                 "drainfail=%llu pairmiss=%llu\n",
-                                bps, ops, kk, in_hz,
+                                bps, ops, ops_decl, kk, in_hz,
                                 s_present / 10.0, s_prep / 10.0, s_submit / 10.0, s_idle / 10.0,
                                 static_cast<unsigned long long>(dacq),
                                 static_cast<unsigned long long>(dstarve),
@@ -398,23 +440,24 @@ void stage_window(LoopState& lc) {
                                       (ld != nullptr) ? ld : ".");
                         if ((s_csv = _fsopen(path, "a", _SH_DENYNO)) != nullptr) {
                             std::fprintf(s_csv, "t_s,batch_per_s,out_per_s,k,in_hz,present_ms,prep_ms,"
-                                                "submit_ms,idle_ms,acq,starve,drainfail,pairmiss\n");
+                                                "submit_ms,idle_ms,acq,starve,drainfail,pairmiss,"
+                                                "out_decl_per_s\n");
                         }
                     }
                     if (s_csv != nullptr) {
                         static double s_t = 0.0; s_t += 10.0;
-                        std::fprintf(s_csv, "%.0f,%.2f,%.2f,%.0f,%.2f,%.2f,%.2f,%.2f,%.2f,%llu,%llu,%llu,%llu\n",
+                        std::fprintf(s_csv, "%.0f,%.2f,%.2f,%.0f,%.2f,%.2f,%.2f,%.2f,%.2f,%llu,%llu,%llu,%llu,%.2f\n",
                                      s_t, bps, ops, kk, in_hz, s_present / 10.0, s_prep / 10.0,
                                      s_submit / 10.0, s_idle / 10.0,
                                      static_cast<unsigned long long>(dacq),
                                      static_cast<unsigned long long>(dstarve),
                                      static_cast<unsigned long long>(ddrain),
-                                     static_cast<unsigned long long>(dpair));
+                                     static_cast<unsigned long long>(dpair), ops_decl);
                         (void)std::fflush(s_csv);
                     }
                     s_starve0 = h.n_ring_starve; s_drain0 = h.n_drain_fail;
                     s_pair0 = h.n_pair_miss_total; s_acq0 = h.n_acq;
-                    s_batches = s_present = s_prep = s_submit = s_idle = s_out = 0.0;
+                    s_batches = s_present = s_prep = s_submit = s_idle = s_out = s_out_decl = 0.0;
                     s_n = 0;
                 }
             }

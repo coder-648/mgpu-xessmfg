@@ -23,6 +23,8 @@
 #include "mgpu/runtime/fg_api.h"
 #include "mgpu/fg/hudless_snapshot_win.h"   // HUDless 稳定化（照 lock_frame 已验证实现）
 #include <cstdio>
+#include <cmath>
+#include <limits>
 #include <cstdlib>
 
 // producer_loader_win.cpp（同 DLL，P2-7 门控）。
@@ -166,11 +168,29 @@ void lane_publish_if_ready() {
         hud = g_hud_stable;
     }
     if (hud != nullptr) { ++g_hud_pub; }
+    // ★ 2026-12-15：mvecScale 按 lock_frame 规则乘 MV 分辨率（归一化 → 像素），但若标题
+    //   直接给的是像素单位（|mvecScale| > 4，如 CP2077 的 (3840,2160) 直报）就不重复乘。
+    float msx = g_mvs_x, msy = g_mvs_y;
+    // ★ 2026-12-15：mvecScale=0/未给时按“归一化 1.0”处理（否则 0*mw=0 → producer 回退成 1.0，
+    //   XeFG 的 motionVectorScale 变成 1 而不是 3840 ⇒ MV 被缩小几千倍）。
+    if (!(std::fabs(msx) > 1e-6f)) { msx = 1.0f; }
+    if (!(std::fabs(msy) > 1e-6f)) { msy = 1.0f; }
+    if (std::fabs(msx) <= 4.0f) { msx *= static_cast<float>(g_stage.mw); }
+    if (std::fabs(msy) <= 4.0f) { msy *= static_cast<float>(g_stage.mh); }
+    {
+        static int told_ms = 0;
+        if (told_ms < 2) { ++told_ms;
+            char mb[192];
+            std::snprintf(mb, sizeof(mb), "sl: publish mv_scale=%.1f/%.1f (mvec=%.3f/%.3f mw=%u mh=%u)",
+                          static_cast<double>(msx), static_cast<double>(msy),
+                          static_cast<double>(g_mvs_x), static_cast<double>(g_mvs_y),
+                          static_cast<unsigned>(g_stage.mw), static_cast<unsigned>(g_stage.mh));
+            mgpu::fg::fg_log(mb);
+        }
+    }
     mgpu_sl_fg_publish(g_stage.cmd, g_stage.colour, hud,
                        g_stage.depth, g_stage.mv,
-                       g_stage.mw, g_stage.mh, g_jit_x, g_jit_y,
-                       g_mvs_x * static_cast<float>(g_stage.mw),
-                       g_mvs_y * static_cast<float>(g_stage.mh));
+                       g_stage.mw, g_stage.mh, g_jit_x, g_jit_y, msx, msy);
     ++g_pub;
     stage_reset();
 }
@@ -260,25 +280,53 @@ void lane_capture(const sl::ResourceTag* tags, uint32_t n, sl::CommandBuffer* cm
 //   应答，否则游戏判定“FG 不可用”→ 不再 tag → 我们失去输入。
 //   对齐 lock_frame 的 FakeSlDlssg（proxy_streamline.cpp:872-909 dummy 实现）。
 bool fake_sl_player() { static const bool v = env_on("MGPU_FAKE_SL_PLAYER", true); return v; }
+static bool g_last_enabled = true;
 
 sl::Result fake_set_options(const sl::ViewportHandle& vp, const sl::DLSSGOptions& opt) {
     (void)vp;
+    const bool enabled = (opt.mode != sl::DLSSGMode::eOff);
+    const unsigned frames = (opt.structVersion >= sl::kStructVersion2) ? opt.numFramesToGenerate : 1u;
     // 仍然把“游戏想要 FG 开/关”广播给 producer（DfSync.fg_enabled）。
-    mgpu_producer_set_game_fg((opt.mode == sl::DLSSGMode::eOff) ? 0 : 1);
-    static bool told = false;
-    if (!told) { told = true; mgpu::fg::fg_log("sl: fake DLSS-G player (SetOptions answered by us)"); }
+    mgpu_producer_set_game_fg(enabled ? 1 : 0);
+    static int told = 0;
+    if (told < 4 || enabled != g_last_enabled) { ++told;
+        g_last_enabled = enabled;
+        char b[160];
+        std::snprintf(b, sizeof(b), "sl: fake DLSS-G SetOptions mode=%u enabled=%d frames=%u ver=%zu",
+                      static_cast<unsigned>(opt.mode), enabled ? 1 : 0, frames,
+                      static_cast<size_t>(opt.structVersion));
+        mgpu::fg::fg_log(b);
+    }
     return sl::Result::eOk;
 }
 
 sl::Result fake_get_state(const sl::ViewportHandle& vp, sl::DLSSGState& st,
                           const sl::DLSSGOptions* opt) {
     (void)vp; (void)opt;
-    st = sl::DLSSGState{};
-    st.numFramesToGenerateMax = 1;   // 2x 上限；输入速率保持原生，真正的插帧在消费端
+    // ★ 2026-12-16 对齐 lock_frame dummy_get_state：菜单会读 status/VRAM/minWidth/v2 字段；
+    //   原来只写 numFramesToGenerateMax，其余为 0（status=未知）可能让菜单逻辑走异常分支。
+    st.numFramesActuallyPresented = 2u;
+    st.status = sl::DLSSGStatus::eOk;
+    st.estimatedVRAMUsageInBytes = 300ull * 1024ull * 1024ull;
+    st.minWidthOrHeight = 128u;
+    if (st.structVersion >= sl::kStructVersion2) {
+        st.numFramesToGenerateMax = 1u;   // 2x 上限；输入速率保持原生，真正插帧在消费端
+        st.bIsVsyncSupportAvailable = sl::Boolean::eTrue;
+        st.bReserved4 = sl::Boolean::eFalse;
+    }
     return sl::Result::eOk;
 }
 
 // 给 sl_arch_win.cpp 的 interposer 钩子用：名字 -> 我们的实现（不是就返回 nullptr）。
+extern "C" sl::Result mgpu_sl_fake_dlssg_set_options(const sl::ViewportHandle& vp, const sl::DLSSGOptions& opt) {
+    return fake_set_options(vp, opt);
+}
+extern "C" sl::Result mgpu_sl_fake_dlssg_get_state(const sl::ViewportHandle& vp, sl::DLSSGState& st, const sl::DLSSGOptions* opt) {
+    return fake_get_state(vp, st, opt);
+}
+
+extern "C" int mgpu_sl_fake_player_enabled() { return fake_sl_player() ? 1 : 0; }
+
 extern "C" void* mgpu_sl_dummy_feature_fn(const char* name) {
     if (name == nullptr || !fake_sl_player()) { return nullptr; }
     if (std::strcmp(name, "slDLSSGSetOptions") == 0) { return reinterpret_cast<void*>(&fake_set_options); }
@@ -288,11 +336,208 @@ extern "C" void* mgpu_sl_dummy_feature_fn(const char* name) {
 
 }  // namespace
 
+// ---------------------------------------------------------------------------
+// 2026-12-15：相机 / 常量提取 —— 照 lock_frame `proxy_streamline.cpp:fill_camera_from_constants`
+//   + `backend_xefg.cpp:tag_frame_constants` 移植（CP2077 实测口径）：
+//    · CP2077 的 cameraFOV 是**度**（75/60），>3 rad 时转弧度；
+//    · near/far/fov/aspect 对非 Unreal 标题**从 cameraViewToClip 反推**（矩阵
+//      `[1.1792 0 0 0][0 2.0963 0 0][0 0 ~0 1][0 0 0.02 0]`：c=m10≈0 → far=∞，
+//      zn=d/|e|，vfov=2*atan(1/|m5|)，aspect=|m5|/|m0|）；
+//    · 投影矩阵用 LH：dinv 时交换 near/far 再建（等价我们的 UNDO 深度方向约定），
+//      far=∞ 用极限形式 m10=1,m11=1,m14=-zn；
+//    · view 矩阵由 cameraRight/Up/Fwd/Position 构造（pos 全 0 时退单位阵）；
+//    · 另把 `mvecScale` 原值打进日志（2077 是 (1,1) 还是 (3840,2160) 决定要不要乘分辨率）。
+// ---------------------------------------------------------------------------
+static uint32_t g_sl_flags = 0u;   // 最近一次 SL constants 的帧标志（MGPU_FG_FRAME_* 位）
+
 void on_constants_impl(const sl::Constants& values) {
     g_jit_x = values.jitterOffset.x;
     g_jit_y = values.jitterOffset.y;
     g_mvs_x = values.mvecScale.x;
     g_mvs_y = values.mvecScale.y;
+
+    const bool inv_depth = (values.depthInverted == sl::Boolean::eTrue);
+    {   // 帧 flags（对齐 lock_frame：DEPTH_INVERTED=1<<0 / MV_JITTERED=1<<2 / RESET=1<<9 / DILATED=1<<10 / 3D=1<<11 / CAM_MOTION=1<<12）
+        static uint32_t s_fl = 0; (void)s_fl;
+        g_sl_flags = 0u;
+        if (inv_depth) g_sl_flags |= (1u << 0);
+        if (values.motionVectorsJittered == sl::Boolean::eTrue) g_sl_flags |= (1u << 2);
+        if (values.reset == sl::Boolean::eTrue) g_sl_flags |= (1u << 9);
+        if (values.motionVectorsDilated == sl::Boolean::eTrue) g_sl_flags |= (1u << 10);
+        if (values.motionVectors3D == sl::Boolean::eTrue) g_sl_flags |= (1u << 11);
+        if (values.cameraMotionIncluded == sl::Boolean::eTrue) g_sl_flags |= (1u << 12);
+    }
+    float fov = values.cameraFOV;
+    if (fov > 3.0f) { fov *= 0.017453292519943295f; }   // CP2077: 度 -> 弧度
+    float aspect = values.cameraAspectRatio;
+    float zn = values.cameraNear;
+    float zf = values.cameraFar;
+
+    const float* vp = reinterpret_cast<const float*>(&values.cameraViewToClip);
+    bool derived = false;
+    {
+        bool any = false;
+        for (int k = 0; k < 16; ++k) { if (vp[k] != 0.0f && vp[k] == vp[k]) { any = true; break; } }
+        const bool identity = (vp[0] == 1.0f && vp[5] == 1.0f && vp[10] == 1.0f &&
+                               vp[1] == 0.0f && vp[2] == 0.0f && vp[3] == 0.0f &&
+                               vp[4] == 0.0f && vp[6] == 0.0f && vp[7] == 0.0f &&
+                               vp[8] == 0.0f && vp[9] == 0.0f && vp[11] == 0.0f &&
+                               vp[12] == 0.0f && vp[13] == 0.0f && vp[14] == 0.0f && vp[15] == 1.0f);
+        if (any && !identity && values.orthographicProjection != sl::Boolean::eTrue) {
+            const double b  = vp[5];
+            const double cc = vp[10];
+            const double d  = vp[14];
+            const double e  = vp[11];
+            if (std::fabs(std::fabs(e) - 1.0) <= 1.0e-3 && std::isfinite(d) && std::fabs(b) > 1e-6) {
+                double dzn = 0.0, dzf = 0.0;
+                bool ok = true;
+                if (std::fabs(cc) <= 1.0e-9) {
+                    if (!(d > 0.0)) { ok = false; }
+                    else { dzn = d / std::fabs(e); dzf = std::numeric_limits<double>::infinity(); }
+                } else {
+                    const double z0 = std::fabs(-d / cc);
+                    const double z1 = std::fabs(d / (e - cc));
+                    if (!std::isfinite(z0) || !std::isfinite(z1)) { ok = false; }
+                    else {
+                        dzn = (z0 < z1) ? z0 : z1;
+                        dzf = (z0 < z1) ? z1 : z0;
+                        if (!(dzn > 0.0) || !(dzf > dzn * 1.001)) { ok = false; }
+                    }
+                }
+                const double dfov = 2.0 * std::atan(1.0 / std::fabs(b));
+                if (ok && std::isfinite(dzn) && dfov > 0.05 && dfov < 2.5) {
+                    zn = static_cast<float>(dzn);
+                    zf = static_cast<float>(dzf);
+                    fov = static_cast<float>(dfov);
+                    if (vp[0] != 0.0f) {
+                        const double da = std::fabs(b) / std::fabs(vp[0]);
+                        if (da > 0.1 && da < 10.0) { aspect = static_cast<float>(da); }
+                    }
+                    derived = true;
+                }
+            }
+        }
+    }
+
+    bool infinite = !std::isfinite(zf) || (zn > 0.0f && zf == 0.0f);
+    if (zn > 0.0f && zf == 0.0f) { zf = zn + 1.0f; }
+    if (!std::isfinite(zf)) { zf = (zn > 0.0f) ? (zn + 1.0f) : 1.0f; }
+
+    // 投影（LH，row-major；lock_frame 的 depth_inverted 交换 near/far 做法）
+    float P[16]{};
+    bool proj_ok = false;
+    if (zn > 0.0f && fov > 0.05f && fov < 2.5f && aspect > 0.1f && aspect < 10.0f) {
+        float n2 = zn, f2 = zf;
+        if (inv_depth) { const float t = n2; n2 = f2; f2 = t; }
+        // 交换后处理 infinite（照 lock_frame：infinite 在交换后的哪一侧就设哪侧为 inf）
+        float inf_n = n2, inf_f = f2;
+        if (infinite) {
+            if (f2 > n2) { inf_f = std::numeric_limits<float>::infinity(); }
+            else if (n2 > f2) { inf_n = std::numeric_limits<float>::infinity(); }
+        }
+        const float fl = 1.0f / std::tan(fov * 0.5f);
+        for (int k = 0; k < 16; ++k) { P[k] = 0.0f; }
+        P[0] = fl / aspect;
+        P[5] = fl;
+        if (infinite) {
+            P[10] = 1.0f;
+            P[11] = 1.0f;
+            const float zn2 = std::isfinite(inf_n) ? inf_n
+                              : (std::isfinite(inf_f) ? inf_f : 1.0f);
+            P[14] = -zn2;
+        } else {
+            if (std::fabs(inf_f - inf_n) < 1e-5f) { inf_f = inf_n + 1.0f; }
+            P[10] = inf_f / (inf_f - inf_n);
+            P[11] = 1.0f;
+            P[14] = -(inf_n * inf_f) / (inf_f - inf_n);
+        }
+        proj_ok = true;
+    }
+
+    // view：由 cameraRight/Up/Fwd/Position 构造（全 0 时单位阵）。
+    //   ★ 对齐 lock_frame：标题不是每次 constants 都带 basis ⇒ 保留最近一次有效 basis（g_cam_* 语义）。
+    float V[16]{};
+    for (int k = 0; k < 16; ++k) { V[k] = (k % 5 == 0) ? 1.0f : 0.0f; }
+    static float s_r[3]{}, s_u[3]{}, s_f[3]{}, s_p[3]{};
+    static bool s_basis = false;
+    {
+        const float rx = values.cameraRight.x, ry = values.cameraRight.y, rz = values.cameraRight.z;
+        const float ux = values.cameraUp.x,    uy = values.cameraUp.y,    uz = values.cameraUp.z;
+        const float fx = values.cameraFwd.x,   fy = values.cameraFwd.y,   fz = values.cameraFwd.z;
+        const float px = values.cameraPos.x,   py = values.cameraPos.y,   pz = values.cameraPos.z;
+        const bool basis_ok = (rx != 0.0f || ry != 0.0f || rz != 0.0f) &&
+                              (ux != 0.0f || uy != 0.0f || uz != 0.0f) &&
+                              (fx != 0.0f || fy != 0.0f || fz != 0.0f);
+        const bool pos_ok = (px != 0.0f || py != 0.0f || pz != 0.0f);
+        if (basis_ok && pos_ok) {
+            s_r[0]=rx; s_r[1]=ry; s_r[2]=rz;
+            s_u[0]=ux; s_u[1]=uy; s_u[2]=uz;
+            s_f[0]=fx; s_f[1]=fy; s_f[2]=fz;
+            s_p[0]=px; s_p[1]=py; s_p[2]=pz;
+            s_basis = true;
+        }
+        if (s_basis) {
+            V[0] = s_r[0];  V[1] = s_u[0];  V[2]  = s_f[0];  V[3]  = 0.0f;
+            V[4] = s_r[1];  V[5] = s_u[1];  V[6]  = s_f[1];  V[7]  = 0.0f;
+            V[8] = s_r[2];  V[9] = s_u[2];  V[10] = s_f[2];  V[11] = 0.0f;
+            V[12] = -(s_p[0] * s_r[0] + s_p[1] * s_r[1] + s_p[2] * s_r[2]);
+            V[13] = -(s_p[0] * s_u[0] + s_p[1] * s_u[1] + s_p[2] * s_u[2]);
+            V[14] = -(s_p[0] * s_f[0] + s_p[1] * s_f[1] + s_p[2] * s_f[2]);
+            V[15] = 1.0f;
+        }
+    }
+
+    static int cam_log_n = 0;
+    static bool cam_prev_ok = false;
+    static uint64_t cam_calls = 0;
+    ++cam_calls;
+    const bool cam_ok = proj_ok;
+    if (cam_log_n < 3 || cam_ok != cam_prev_ok || (cam_calls % 600ull) == 0ull) {
+        ++cam_log_n;
+        cam_prev_ok = cam_ok;
+        char b[320];
+        std::snprintf(b, sizeof(b),
+                      "sl: constants cam#%llu fov=%.4f aspect=%.4f near=%.4f far=%.1f inv=%d derived=%d"
+                      " ok=%d mvec=%.3f/%.3f jit=%.3f/%.3f | mv dilated=%d jittered=%d camMotion=%d"
+                      " | vp=%.3f/%.3f/%.3f/%.3f",
+                      static_cast<unsigned long long>(cam_calls),
+                      static_cast<double>(fov), static_cast<double>(aspect),
+                      static_cast<double>(zn), static_cast<double>(zf), inv_depth ? 1 : 0,
+                      derived ? 1 : 0, cam_ok ? 1 : 0,
+                      static_cast<double>(values.mvecScale.x), static_cast<double>(values.mvecScale.y),
+                      static_cast<double>(values.jitterOffset.x), static_cast<double>(values.jitterOffset.y),
+                      static_cast<int>(values.motionVectorsDilated),
+                      static_cast<int>(values.motionVectorsJittered),
+                      static_cast<int>(values.cameraMotionIncluded),
+                      static_cast<double>(vp[0]), static_cast<double>(vp[5]),
+                      static_cast<double>(vp[10]), static_cast<double>(vp[14]));
+        mgpu::fg::fg_log(b);
+        {
+            char bb[128];
+            std::snprintf(bb, sizeof(bb), "sl: camera view basis=%d reset=%d",
+                          s_basis ? 1 : 0, (values.reset == sl::Boolean::eTrue) ? 1 : 0);
+            mgpu::fg::fg_log(bb);
+        }
+    }
+    if (proj_ok) {
+        if (auto* blk = cam_block()) {
+            mgpu::fg::CameraFrame cf{};
+            std::memcpy(cf.view, V, sizeof(V));
+            std::memcpy(cf.projection, P, sizeof(P));
+            cf.jitter_x = values.jitterOffset.x;
+            cf.jitter_y = values.jitterOffset.y;
+            // ★ 2026-12-16：这里必须写 0 —— 否则 producer `fill_camera_frame` 会用
+            //   `if (cam.mvec_scale_x != 0) f.mv_scale_x = cam.mvec_scale_x` 把 g_meta 里
+            //   producer 已算好的 mv_scale(3840/2160) 覆盖回相机原始 mvecScale(1.0)！
+            cf.mvec_scale_x = 0.0f;
+            cf.mvec_scale_y = 0.0f;
+            cf.near_z = zn;
+            cf.far_z = zf;
+            cf.reset_history = (values.reset == sl::Boolean::eTrue) ? 1u : 0u;
+            cf.valid = 1u;
+            *blk = cf;
+        }
+    }
 }
 
 extern "C" {
@@ -303,6 +548,18 @@ extern "C" void mgpu_sl_on_constants(const void* values) {
 }
 
 // 给 sl_arch_win.cpp 的 interposer 钩子用（同 DLL）。
+// ★ 2026-12-15：给 dlssg_provider（NGX DLSSG lane）取当前 SL 常数（jitter / mvecScale）。
+//   2077 同时走 SL tag lane 和 NGX DLSS-G lane 发布两套记录；NGX lane 原来没有 mv_scale
+//   ⇒ 写进槽的是 1.0，消费者按 marker 配对有时拿到它 ⇒ XeFG motionVectorScale 错。
+extern "C" uint32_t mgpu_sl_flags_get() { return g_sl_flags; }
+
+extern "C" void mgpu_sl_constants_get(float* jx, float* jy, float* msx, float* msy) {
+    if (jx)  { *jx = g_jit_x; }
+    if (jy)  { *jy = g_jit_y; }
+    if (msx) { *msx = g_mvs_x; }
+    if (msy) { *msy = g_mvs_y; }
+}
+
 extern "C" void mgpu_sl_lane_capture(const void* tags, unsigned n, void* cmd) {
     lane_capture(static_cast<const sl::ResourceTag*>(tags), n,
                  static_cast<sl::CommandBuffer*>(cmd));

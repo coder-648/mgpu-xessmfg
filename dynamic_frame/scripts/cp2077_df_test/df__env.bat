@@ -16,7 +16,7 @@ set "DF_EXE=%DF_DIR%dynamic_frame.exe"
 set "DF_LOG=%DF_DIR%logs"
 rem  Measured-good capture recipe (same as run_3x.bat / ab__env.bat).
 rem  A caller may pre-set CAPTURE (e.g. to add ui for the UI-cost group); only default it.
-if not defined CAPTURE set "CAPTURE=--streams=mv,depth --wgc-minint 0 --pool 4 --latency 1 --fg-rt-mode auto --report 40"
+if not defined CAPTURE set "CAPTURE=--streams=mv,depth --wgc-minint 0 --pool 4 --latency 1 --fg-rt-mode raw --report 40"
 
 set "DF_RC=0"
 rem  DF_DEPLOY_RC only covers the files/ini/aliases (a broken deployment).

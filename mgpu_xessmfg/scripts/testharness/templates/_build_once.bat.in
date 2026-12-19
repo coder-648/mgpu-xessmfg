@@ -27,7 +27,8 @@ rem (a recursive "for /r %TEST%build" also picks a stale build\RelWithDebInfo
 rem  copy of the same exe, which wins the loop and deploys an OLD binary.)
 set "BIN=%TEST%bin"
 if not exist "%BIN%" mkdir "%BIN%"
-for %%f in (fakerFG.dll xess_mfg_producer.dll mgpu_consumer.exe mgpu_consumer_v3.exe mgpu_vrr_probe.exe mgpu_vrr_host.exe mgpu_mfg_pacing_check.exe) do (
+rem  v4: mgpu_consumer_v4.exe 是 v4 入口；mgpu_vrr_host.exe 是 legacy(A/B) 入口，两个都收。
+for %%f in (fakerFG.dll xess_mfg_producer.dll mgpu_consumer.exe mgpu_consumer_v3.exe mgpu_vrr_probe.exe mgpu_consumer_v4.exe mgpu_vrr_host.exe mgpu_mfg_pacing_check.exe) do (
   if exist "%TEST%build\Release\%%f" copy /y "%TEST%build\Release\%%f" "%BIN%\" >nul
 )
 for %%f in (mgpu_cli.exe mgpu_probe.exe) do (

@@ -19,5 +19,11 @@ set "KARG=%~1"
 if not "%KARG%"=="" set "MGPU_K=%KARG%"
 if not defined MGPU_K set "MGPU_K=2"
 echo [credit] MGPU_CREDIT=1 MGPU_INFLIGHT=%MGPU_INFLIGHT% MGPU_K=%MGPU_K%
+rem  v4 note: credit is the DUAL-GPU back-pressure leg (credit_gate.h):
+rem    presenter ratchet -> df_presented_seq/ack -> producer gate (ahead < 2..6).
+rem    It does NOT depend on the session phase, so it keeps working while the
+rem    pace limiter flaps (that is exactly why the limiter showed limcalls=0).
+rem  watch (producer log xess_mfg_producer.log): frames/s must fall to ~30;
+rem    if it collapses to single digits, raise MGPU_INFLIGHT (2 -> 3/4).
 echo [credit] tip: use the same k for 23_run_credit.bat (e.g. 23_run_credit.bat %MGPU_K%)
 call "%~dp003_run_game.bat"

@@ -1,0 +1,53 @@
+DEPLOY 0.1.160 — A 类清理（实现与设计对齐，只删不加）
+======================================================
+
+一句话设计（0.1.160 定稿）
+--------------------------
+事件（启动 / 出 1X / render-size 变）→ 等游戏帧率稳定 → 决策一次：
+    k = clamp( ceil(out_min * C * w / 1000), 2, kmax )
+→ 换档 = 一次整体 reset（重型，SetEnabled 重开 + force interp）→ RUN 保持，直到下一个事件。
+执行链只有两条：credit（tick = k*vblank）与 interp（k-1）。没有第三个限速者。
+
+本版删除（-9 项，只删不加）
+---------------------------
+1  df_pace_period 的 VRR 分支（p = 1/f_in 的历史自引用）；现在只由面板决定
+2  pace.in_flight_max（Little 定律）—— 它曾是唯一限定输入速率的东西
+3  DfSync.queue_target / df_queue_target 的发布（生产者不读）
+4  g_df_headroom（--df-headroom 只提示退役）
+5  out_min_dn / 双向滞回（只有一个边界）
+6  df_k_feasible / df_k_from_c / df_k_mode（决策核只剩 df_k_from_w）
+7  s_w_by_k[] 每档表（用当前档 w 判断别的档的产物）
+8  s_sw_n 预算窗（10 s ≤3）与 s_cool_ms 冷却（事件化后没有存在必要）
+9  intent_hz（I_intent_hz / regime 的 intent 位 / DECIDE 的下界）
+
+行为不变的部分
+--------------
+· 时态机 RUN / MEASURE / 1X，决策时点 = 每一次 1X→FG + render-size 变
+· MEASURE 退出 = 游戏帧间隔稳定（3 拍极差 <5%）或 8 s 超时
+· 决策只读 MEASURE 态的 w
+· 换档 reset（0.1.160 起一律重型）
+· 0.159 的"输入速率只由 credit 网格决定"（in_flight_max 不再是限速者）
+
+校验
+----
+df_cap 111 / df_beat 191 / df_scripts 1188 / df_rate 10 / df_smooth 20
+df_wave 21 / df_sandbox 19 / df_solver 70 / df_switch 11 → 0 failures
+check_gear.py 改为校验 df_k_from_w（45 项含真编译 + 真机 w 锚点）
+
+部署
+----
+df_test\dynamic_frame.exe      73e9b596684948012dc6e12a96eb0f45
+df_test\dynamic_frame_ui.exe   452a66ef873e5dddbac22341c1d5f585
+fakerFG.dll (=dxgi=nvngx_dlssg) 730fe2fd6f8e5ef1bab5cea653b35aa9
+xess_mfg_producer.dll          e8361bfdd69930f05ca3dc0afbc4d8b6
+回滚：df_test\backup_20261203_005208_v01159\
+
+验证脚本：df_00_preflight.bat → df_97_vrrfill.bat（DLAA → Quality → Balanced → DLAA，中间可开菜单）
+
+日志判据
+--------
+· 每个事件：1 次 MEASURE + 1 次 DECIDE + 至多 1 次换档，之后只有 hold 行
+· DECIDE 行：w 与 game 帧率一致（MEASURE 态），settled 2~6 s
+· reset 行一律带 XeFG re-init
+· M1_mean_vb == k（2.000 / 3.000 / 4.000），K_df_out_hz ≈ 120
+· K_k_switches == 画质切换次数 + 1（启动）

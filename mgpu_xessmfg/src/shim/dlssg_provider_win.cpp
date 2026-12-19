@@ -19,6 +19,11 @@
 
 #ifdef _WIN32
 #include <d3d12.h>
+#include <cmath>
+
+// sl_proxy_win.cpp（同 DLL）：当前 SL 常数（jitter / mvecScale）
+extern "C" void mgpu_sl_constants_get(float*, float*, float*, float*);
+extern "C" uint32_t mgpu_sl_flags_get();
 #include <nvsdk_ngx_defs.h>
 #include <nvsdk_ngx_defs_dlssg.h>
 #include <nvsdk_ngx_params.h>
@@ -153,7 +158,14 @@ void fill_fg_outputs(ID3D12GraphicsCommandList* cl, const NVSDK_NGX_Parameter* p
         static bool told = false;
         if (!told) { told = true; mgpu::fg::fg_log("provider: OutputReal <- Backbuffer"); }
     }
-    if (interp != nullptr) {
+    // WriteOutputInterp 默认 **0**（= lock_frame 的默认）：那条 keep-alive 拷贝
+    //   是给“真 DLSS-G 插件以为有人产出”用的；双卡/tag lane 下只是白烧 33MB/帧。
+    //   `MGPU_WRITE_OUTPUT_INTERP=1` 可恢复。
+    static const bool write_interp = [] {
+        const char* e = std::getenv("MGPU_WRITE_OUTPUT_INTERP");
+        return e != nullptr && e[0] == '1';
+    }();
+    if (interp != nullptr && write_interp) {
         copy_common(cl, src, interp);
         static bool told2 = false;
         if (!told2) { told2 = true; mgpu::fg::fg_log("provider: OutputInterpolated <- Backbuffer (keep-alive)"); }
@@ -161,6 +173,26 @@ void fill_fg_outputs(ID3D12GraphicsCommandList* cl, const NVSDK_NGX_Parameter* p
 }
 
 void mgpu_publish_eval(const mgpu::fg::DlssgEvalInput& in) {
+    // 一源帧一条记录（对齐 lock_frame producer.cpp:4758 "Dedup by SEQ"）：
+    //   游戏在 FG 模式下对同一渲染帧会 Evaluate 两次（真实帧 + 插值帧），两次的参数块
+    //   完全相同 ⇒ 按 (mv,depth,colour,jitter) + 4ms 窗口去重，否则环 head 以 2x 前进、
+    //   消费端看到的“帧率”就是 fg 之后的数。
+    {
+        static const void* l_mv = nullptr;
+        static const void* l_dp = nullptr;
+        static const void* l_cb = nullptr;
+        static int l_jx = 0, l_jy = 0;
+        static unsigned long long l_ms = 0ull;
+        const int jx = static_cast<int>(in.jitter_x * 1000.0f);
+        const int jy = static_cast<int>(in.jitter_y * 1000.0f);
+        const unsigned long long now = GetTickCount64();
+        if (in.motion == l_mv && in.depth == l_dp && in.color == l_cb &&
+            jx == l_jx && jy == l_jy && (now - l_ms) <= 4ull) {
+            return;                        // 同一源帧的第二次 Evaluate -> 丢弃
+        }
+        l_mv = in.motion; l_dp = in.depth; l_cb = in.color;
+        l_jx = jx; l_jy = jy; l_ms = now;
+    }
     MgpuFgFrame f{};
     f.size = static_cast<uint32_t>(sizeof(MgpuFgFrame));
     f.version = MGPU_FG_API_VERSION;
@@ -173,6 +205,9 @@ void mgpu_publish_eval(const mgpu::fg::DlssgEvalInput& in) {
     fill_stream(f.stream[MGPU_FG_STREAM_DEPTH], in.depth, in.command_list, in.width, in.height);
     fill_stream(f.stream[MGPU_FG_STREAM_BACKBUFFER], in.color, in.command_list, in.width, in.height);
     fill_stream(f.stream[MGPU_FG_STREAM_OUTPUT_REAL], in.output, in.command_list, in.width, in.height);
+    // HUDless：与 BACKBUFFER(含 UI) 一起喂给生产端的 ui_synth pass
+    //   （shaders/ui_synth.hlsl: P vs Hs 取差 -> patch，alpha=1 标记支撑域）。
+    fill_stream(f.stream[MGPU_FG_STREAM_HUDLESS], in.hudless, in.command_list, in.width, in.height);
     for (int i = 0; i < MGPU_FG_STREAM_COUNT; ++i) {
         if (f.stream[i].resource != nullptr) { f.stream_cmd[i] = in.command_list; }
     }
@@ -182,13 +217,38 @@ void mgpu_publish_eval(const mgpu::fg::DlssgEvalInput& in) {
     f.output_w = in.width;
     f.output_h = in.height;
     f.declared_frames = 1;
-    f.flags = MGPU_FG_FRAME_MV_ACTIVE | MGPU_FG_FRAME_CMD_OPEN;
+    f.flags = MGPU_FG_FRAME_MV_ACTIVE | MGPU_FG_FRAME_CMD_OPEN | mgpu_sl_flags_get();
     f.jitter_x = in.jitter_x;
     f.jitter_y = in.jitter_y;
-    f.mv_scale_x = 1.0f;   // provider 参数里没有 mvecScale；SL 代理（P2-8）补
-    f.mv_scale_y = 1.0f;
+    // mvecScale 由常数块给出（SL lane）；NGX lane 没有就保持 1.0。
+    f.mv_scale_x = in.mv_scale_x;
+    f.mv_scale_y = in.mv_scale_y;
 
     mgpu::fg::fg_publish(f);
+}
+
+// ---------------------------------------------------------------------------
+//  SL tag lane 的发布入口（2026-12-10，对齐 lock_frame 的 FgInput=DLSSG）。
+//  sl_proxy_win.cpp 采集到一帧完整的 Streamline tag（velocity / depth / HUDless）
+//  之后调用这里；走的是和 NGX 车道**完全相同**的发布通路（缩放/记录/环）。
+// ---------------------------------------------------------------------------
+extern "C" __declspec(dllexport) void mgpu_sl_fg_publish(
+    void* cmd, void* colour, void* hudless, void* depth, void* mvs,
+    unsigned w, unsigned h, float jx, float jy, float msx, float msy) {
+    if (mvs == nullptr || depth == nullptr || w == 0u || h == 0u) { return; }
+    mgpu::fg::DlssgEvalInput in{};
+    in.command_list = cmd;
+    in.color        = colour;     // 含 UI 的最终帧（ScalingOutputColor）
+    in.hudless      = hudless;    // 干净场景（HUDLessColor）
+    in.depth        = depth;
+    in.motion       = mvs;
+    in.jitter_x     = jx;
+    in.jitter_y     = jy;
+    in.mv_scale_x   = msx;
+    in.mv_scale_y   = msy;
+    in.width        = w;
+    in.height       = h;
+    mgpu_publish_eval(in);
 }
 
 // 从 NVSDK 参数填充 DlssgEvalInput 并投递给 sink（EvaluateFeature 与 _C 变体共用）。
@@ -225,9 +285,40 @@ void build_input(ID3D12GraphicsCommandList* cmd, const NVSDK_NGX_Parameter* para
         if (p->Get(NVSDK_NGX_Parameter_Width, &w) == NVSDK_NGX_Result_Success)  in.width = w;
         if (p->Get(NVSDK_NGX_Parameter_Height, &h) == NVSDK_NGX_Result_Success) in.height = h;
         float jx = 0.0f, jy = 0.0f;
-        (void)p->Get(NVSDK_NGX_Parameter_Jitter_Offset_X, &jx);
-        (void)p->Get(NVSDK_NGX_Parameter_Jitter_Offset_Y, &jy);
+        (void)p->Get(NVSDK_NGX_DLSSG_Parameter_JitterOffsetX, &jx);
+        (void)p->Get(NVSDK_NGX_DLSSG_Parameter_JitterOffsetY, &jy);
+        if (jx == 0.0f && jy == 0.0f) {
+            (void)p->Get(NVSDK_NGX_Parameter_Jitter_Offset_X, &jx);
+            (void)p->Get(NVSDK_NGX_Parameter_Jitter_Offset_Y, &jy);
+        }
+        float msx = 0.0f, msy = 0.0f;
+        (void)p->Get(NVSDK_NGX_DLSSG_Parameter_MvecScaleX, &msx);
+        (void)p->Get(NVSDK_NGX_DLSSG_Parameter_MvecScaleY, &msy);
+        if (msx == 0.0f || msy == 0.0f) {
+            (void)p->Get(NVSDK_NGX_Parameter_MV_Scale_X, &msx);
+            (void)p->Get(NVSDK_NGX_Parameter_MV_Scale_Y, &msy);
+        }
+        // ★ 2026-12-15：NGX lane 原来完全不读 MvecScale/Jitter ⇒ f.mv_scale=0 → 槽里写 1.0
+        //   （2077 同时走 SL tag lane + NGX lane 两套发布，消费者按 marker 有时配到后者）。
+        //   fallback 到 SL 常数（同一 DLL 的 sl_proxy globals）。
+        float sjx = 0.0f, sjy = 0.0f, smsx = 0.0f, smsy = 0.0f;
+        mgpu_sl_constants_get(&sjx, &sjy, &smsx, &smsy);
+        if (jx == 0.0f && jy == 0.0f) { jx = sjx; jy = sjy; }
+        if (msx == 0.0f || msy == 0.0f) { msx = smsx; msy = smsy; }
+        // 归一化 → MV 像素（与 SL lane 同规则：|mvec|<=4 时乘 MV 分辨率；为 0 当 1.0）
+        float mw = 0.0f, mh = 0.0f;
+        if (in.motion != nullptr) {
+            const D3D12_RESOURCE_DESC md = static_cast<ID3D12Resource*>(in.motion)->GetDesc();
+            mw = static_cast<float>(md.Width); mh = static_cast<float>(md.Height);
+        }
+        if (!(std::fabs(msx) > 1e-6f)) { msx = 1.0f; }
+        if (!(std::fabs(msy) > 1e-6f)) { msy = 1.0f; }
+        if (mw > 1.0f && mh > 1.0f) {
+            if (std::fabs(msx) <= 4.0f) { msx *= mw; }
+            if (std::fabs(msy) <= 4.0f) { msy *= mh; }
+        }
         in.jitter_x = jx; in.jitter_y = jy;
+        in.mv_scale_x = msx; in.mv_scale_y = msy;
     }
     if ((in.width == 0u || in.height == 0u) && in.color != nullptr) {
         const D3D12_RESOURCE_DESC d = static_cast<ID3D12Resource*>(in.color)->GetDesc();

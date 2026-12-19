@@ -1,0 +1,76 @@
+@echo off
+rem ============================================================================
+rem  96g: v4 FINAL - the measured-best shape (2026-12-10, docs/rewrite/39 section 9)
+rem
+rem  Same as 96f (sync=1 / H=C / band / PF thread / buffers 12) EXCEPT:
+rem    MGPU_PACER=0            Present(sync=1) IS the grid once supply is pinned
+rem    MGPU_FRAME_METER=0      no intra-batch sleeper inside Present
+rem    MGPU_SW_CPU_PACE=0      (same reason)
+rem
+rem  Why: with credit + headroom=0 the producer ticks at exactly 33333us, the chain
+rem  drains one frame per vblank, so Present returns every 33.3ms by itself.
+rem  Measured: present p50 33.10 / p95 33.47 ms, flip p50 120.0 / min 119.5,
+rem            rpp p50 1.01, k=4 stable.  Our own grid on top of that made it worse
+rem            (rpp p95 1.14, k flapping 4<->3).
+rem
+rem  Game side MUST be 03f_run_game_v4.bat (MGPU_CREDIT=1 + MGPU_PACE_HEADROOM=0).
+rem  Revert to the V1-grid shape: use 96f_v4_vsync.bat instead.
+rem ============================================================================
+set "TEST=%~dp0"
+set "BIN=%TEST%bin"
+set "LOGS=%TEST%logs"
+set "LOG=%LOGS%\vrr_host_v4_final.log"
+if not exist "%LOGS%" mkdir "%LOGS%"
+if not exist "%BIN%\mgpu_vrr_host.exe" goto no_exe
+taskkill /F /IM mgpu_vrr_host.exe >nul 2>&1
+timeout /t 1 /nobreak >nul
+set "MGPU_HOST_SOURCE=game"
+set "MGPU_GAME_EXE=Cyberpunk2077.exe"
+set "MGPU_HOST_SECS=86400"
+set "MGPU_HOST_FG=1"
+set "MGPU_HOST_FG_MV=1"
+set "MGPU_HOST_FAKE_MV=0"
+set "MGPU_HOST_FG_LOG=1"
+set "MGPU_HOST_CHAIN=desc"
+set "MGPU_HOST_FG_K=4"
+set "MGPU_HOST_BUFFERS=12"
+set "MGPU_FG_MAXLAT=11"
+set "MGPU_HOST_WAITABLE=1"
+set "MGPU_HOST_TEARING_FLAG=0"
+set "MGPU_HOST_CLICK_THROUGH=0"
+set "MGPU_HOST_INPUT_FORWARD=0"
+set "MGPU_VRR_PRESENT=1"
+set "MGPU_V4_H_EQ_C=1"
+set "MGPU_FLIP_ANCHOR=0"
+set "MGPU_VRR_POLICY_DRIVE=0"
+set "MGPU_K_BAND_VSYNC=1"
+set "MGPU_PF_THREAD=1"
+rem  ---- the three that make this the FINAL shape ----
+set "MGPU_PACER=0"
+set "MGPU_FRAME_METER=0"
+set "MGPU_SW_CPU_PACE=0"
+rem  ---- keep the pacing-ownership envs consistent with the game side ----
+rem  FLIP QUEUE MUST BE OFF: it is a 3rd pacer (GPU gate) whose clock has no phase
+rem  once MGPU_FLIP_ANCHOR=0 -> it inflates Present to 38-57ms (rpp 1.17).
+rem  Measured: present p50 38.40 -> 33.08ms, p95 57.22 -> 33.23ms, rpp p95 1.17 -> 1.04.
+set "MGPU_FLIP_QUEUE=0"
+set "MGPU_XEFG_PACING=self"
+rem  sw flip meter = a 3rd pacer (8ms meter thread + per-frame SetEvent).
+rem  its only remaining job was feeding the k-band warm gate -> now taken from the
+rem  consumer own counters (host_pacing_win.cpp), so it can be off.
+set "MGPU_FLIP_METER=sw"
+set "MGPU_SW_VARIANCE=0"
+set "MGPU_MARKER_READ=0"
+set "MGPU_FSR_REGULATE=1"
+set "MGPU_HOST_JSONL=%LOGS%\vrr_host_v4_final.jsonl"
+pushd "%BIN%"
+"%BIN%\mgpu_vrr_host.exe" >> "%LOG%" 2>&1
+set "RC=%errorlevel%"
+popd
+(echo exit=%RC%) >> "%LOG%"
+pause
+exit /b 0
+:no_exe
+type "%LOG%"
+pause
+exit /b 1

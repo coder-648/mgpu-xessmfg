@@ -21,6 +21,7 @@
 #include "mgpu_shared.h"   // mgpu::DfSync
 
 namespace mgpu::fg::xm::tx {
+static uint64_t g_last_apply_ms = 0ull;
 
 TransportPlan g_plan{};
 bool         g_ready = false;
@@ -52,6 +53,10 @@ void poll(mgpu::DfSync* sync) {
         p.s[i].slots    = sync->tp_s_slots[i];
         p.s[i].flags    = sync->tp_s_flags[i];
     }
+    p.pair.version     = sync->tp_pair_version;
+    p.pair.protocol    = sync->tp_pair_proto;
+    p.pair.flags       = sync->tp_pair_flags;
+    p.pair.miss_policy = sync->tp_pair_miss;
     p.crc = sync->tp_plan_crc;
 
     bool ok = plan_validate(p);
@@ -79,20 +84,24 @@ void poll(mgpu::DfSync* sync) {
                 (b.slots != 0u && a.slots != b.slots) ||
                 (b.flags != 0u && a.flags != b.flags)) { same = false; break; }
         }
+        if (same && !mgpu_pair_proto::spec_equal(g_plan.pair, p.pair)) { same = false; }
     }
     if (same) {
+        g_last_apply_ms = static_cast<uint64_t>(GetTickCount64());
         g_plan_req = req;
         sync->tp_plan_ack = req;
         sync->tp_plan_state = kTpStateApplied;
         MemoryBarrier();
         char pb[320]; plan_format(g_plan, pb, sizeof(pb));
-        std::printf("[tx] consumer plan == current -> no relayout plan=%s\n", pb);
+        char qb[96]; mgpu_pair_proto::format_spec(g_plan.pair, qb, sizeof(qb));
+        std::printf("[tx] consumer plan == current -> no relayout plan=%s %s\n", pb, qb);
         std::fflush(stdout);
         return;
     }
 
     g_plan = p;
     g_ready = true;
+    g_last_apply_ms = static_cast<uint64_t>(GetTickCount64());
     g_plan_req = req;
     sync->tp_plan_ack = req;
     sync->tp_plan_state = kTpStateApplied;
@@ -101,8 +110,10 @@ void poll(mgpu::DfSync* sync) {
 
     {
         char pb[320]; plan_format(g_plan, pb, sizeof(pb));
-        std::printf("[tx] applied plan: mv(proto=%u impl=%u %ux%u pct=%u slots=%u) "
+        char qb[96]; mgpu_pair_proto::format_spec(g_plan.pair, qb, sizeof(qb));
+        std::printf("[tx] applied plan: pair=%s mv(proto=%u impl=%u %ux%u pct=%u slots=%u) "
                     "dp(proto=%u impl=%u) ui(proto=%u impl=%u) PLAN=%s\n",
+                    qb,
                     g_plan.s[kStreamMv].protocol, g_plan.s[kStreamMv].impl,
                     g_plan.s[kStreamMv].width, g_plan.s[kStreamMv].height,
                     g_plan.s[kStreamMv].pct, g_plan.s[kStreamMv].slots,
@@ -113,6 +124,8 @@ void poll(mgpu::DfSync* sync) {
 
     on_relayout_request();
 }
+
+uint64_t last_apply_ms() { return g_last_apply_ms; }
 
 void teardown() {
     if (!g_ready) { return; }

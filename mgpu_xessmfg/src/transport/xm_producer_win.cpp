@@ -14,6 +14,7 @@
 #include <d3d12.h>
 #include <d3dcompiler.h>
 #include <dxgi.h>
+#include <dxgi1_4.h>   // IDXGISwapChain3（v7 present_marker 取当前后缓冲）
 #include <wrl/client.h>
 #include <cstdio>
 #include <share.h>   // _fsopen/_SH_DENYNO：CSV 采集时也能被别人读
@@ -41,7 +42,8 @@
 #include "mgpu/fg/fr_codec_bridge_win.h"   // fr_codec（MGPU_FR_CODEC）
 #include "mgpu/fg/mv_upscale_win.h"   // §27.17 降尺寸传输用的联合重采样（任意 in/out 尺寸）
 #include "mgpu/fg/shader_cso.h"   // 构建期 CSO（颜色/UI/marker）
-#include "xm_tx_internal.h"       // 传输协议（消费者协商 -> lane/pct/slots）
+#include "xm_tx_internal.h"
+#include "xm_dataset_dump.h"       // 传输协议（消费者协商 -> lane/pct/slots）
 #include "xm_tx_diag.h"           // 基础设施：日志 + 源纹理诊断
 #include "xm_tx_stage.h"          // staging 池（fr/raw 暂存 + 待提交拷贝）
 #include "xm_producer_state.h"      // 共享状态模块（设备/槽/队列/会话/指标）
@@ -54,6 +56,7 @@
 #include "xm_present_streams.h"       // 流提交（MV/DP/H/UI patch/DMA）
 #include "mgpu_shared.h"                     // DfSync（12.6 方案 A 的 pace/ack 页）
 #include "mgpu/runtime/session.h"            // 33：会话/角色/动作表（生命周期 + 动作表）
+#include "mgpu/runtime/perf_stage.h"         // ★ 2026-12-19：颜色流埋点（P/col_cpu）
 
 using namespace mgpu::fg;
 using xm_tx::dbg;             // 日志（xm_tx_diag_win.cpp）
@@ -67,6 +70,17 @@ using namespace xm_util;          // 运行时工具（xm_prod_util_win.cpp）
 using namespace xm_pub;           // 发布模块（xm_present_publish_win.cpp）
 using namespace xm_life;          // 生命周期（xm_producer_lifecycle_win.cpp）
 using Microsoft::WRL::ComPtr;
+
+// ★ 2026-12-19：stream FG-on 颜色 present 钩子与 api_present 之间的槽号交接
+static uint32_t g_pcol_slot = 0u;
+static uint64_t g_pcol_seq  = 0ull;
+static bool     g_pcol_valid = false;
+static uint64_t g_pres_key = 0;   // ★ 逐流帧号：Present 计数（与 rec_key 比较）
+// ★ 2026-12-19 FramePacket：FG-on 颜色列表挂起（不单独 Execute），与 MV/DP 列表一次提交
+static bool     g_pkt_enable  = false;
+static bool     g_pkt_pending = false;
+static int      g_pkt_pmr_s = -1;
+static int      g_pkt_taken_s = -1;
 
 namespace {
 
@@ -182,8 +196,18 @@ void MGPU_PRODUCER_CALL api_present(void* queue_raw) {
     //     消费者一回来就能自动恢复）。
     {
         const uint64_t now_hb0 = static_cast<uint64_t>(GetTickCount64());
-        if (g_sync != nullptr && g_sync->hb_consumer_ms != 0ull &&
-            now_hb0 > g_sync->hb_consumer_ms + 1000ull) {
+        // ★ 2026-12-16（重连崩溃修复）：新消费者的 TransportPlan 刚被 poll 应用（g_last_apply_ms），
+        //   而 DfSync.hb_consumer_ms 还是**上一消费者退出时写的 1** ⇒ 旧心跳判 stale ⇒ 同一次
+        //   api_present 里立刻 teardown，把刚建的槽/映射/堆在 init/layout 期间释放（撞 0x40）。
+        //   ⇒ 有效心跳取 max(hb_consumer_ms, last_apply_ms)；teardown 还要求 apply 也已过 5s 且不在 init。
+        const uint64_t hb_raw = (g_sync != nullptr) ? g_sync->hb_consumer_ms : 0ull;
+        const uint64_t hb_app = mgpu::fg::xm::tx::last_apply_ms();
+        // ★ 2026-12-16（修正）：hb==1 是消费者 graceful 退出写的"已死"标记（立即判死，不能等 1s/5s）；
+        //   hb==0 未写；新消费者 plan 刚应用（<=2s）但心跳还没写出时给 grace。
+        const bool hb_dead_mark = (hb_raw == 0ull || hb_raw <= 1ull);
+        const bool hb_fresh     = (!hb_dead_mark) && (now_hb0 <= hb_raw + 1000ull);
+        const bool plan_grace   = (hb_app != 0ull) && (now_hb0 <= hb_app + 2000ull);
+        if (g_sync != nullptr && !hb_fresh && !plan_grace) {
             g_pending.valid = false;
             ++g_m.skip_no_consumer;
             static uint64_t s_nc_ms = 0ull;
@@ -192,12 +216,17 @@ void MGPU_PRODUCER_CALL api_present(void* queue_raw) {
                 char nb[160];
                 std::snprintf(nb, sizeof(nb),
                               "prod: no consumer (hb %llums) -> skip all GPU work/publish",
-                              static_cast<unsigned long long>(now_hb0 - g_sync->hb_consumer_ms));
+                              static_cast<unsigned long long>(now_hb0 > hb_raw ? now_hb0 - hb_raw : 0ull));
                 dbg(nb);
             }
-            // ★★ 2026-12-14（消费者结束后的析构）：心跳过期 5s 仍不在 => 释放全部
-            //   传输资源（槽/堆/映射/编解码 staging）；新消费者会带新 req 重新下发计划。
-            if (now_hb0 > g_sync->hb_consumer_ms + 5000ull &&
+            // ★★ teardown 必须在**最后一次 GPU 提交后 ≥2s**（否则跨卡共享资源在 GPU 在飞时被释放
+            //   → device removed / 游戏冻结几帧后崩溃）；且不在 slot init 中；consumer 活着/刚 apply 不拆。
+            const uint64_t last_gpu = g_last_pub_ms;
+            const bool gpu_idle = (last_gpu == 0ull) || (now_hb0 > last_gpu + 2000ull);
+            const bool hb_old  = hb_dead_mark || (now_hb0 > hb_raw + 5000ull);
+            const bool app_old = (hb_app == 0ull) || (now_hb0 > hb_app + 2000ull);
+            if (gpu_idle && hb_old && app_old &&
+                InterlockedCompareExchange(&g_init_pending, 0, 0) == 0 &&
                 mgpu::fg::xm::tx::plan_ready()) {
                 mgpu::fg::xm::tx::teardown();
             }
@@ -413,9 +442,28 @@ void MGPU_PRODUCER_CALL api_present(void* queue_raw) {
         return;
     }
 
+    // ★ 2026-12-19（stream 颜色一致性硬门）：FG-on 且颜色走 stream 时，**颜色槽必须
+    //   由本帧 present 钩子成功写入**（g_pcol_valid && g_pcol_seq == g_seq）才允许发布。
+    //   否则该槽里还是上一轮（16 帧前）的旧颜色，继续发布就会把旧颜色配给新 MV/DP/元数据
+    //   （残影/边缘伪影）。写失败/被跳过 ⇒ 整帧丢弃（不发布、不推进 g_seq）。
+    if (g_pending.valid && mgpu::fg::xm::tx::proto_is_colour_stream() &&
+        !(g_pcol_valid && g_pcol_seq == g_seq)) {
+        g_pending.valid = false;
+        static uint64_t s_nocol_ms = 0ull;
+        const uint64_t nownc = static_cast<uint64_t>(GetTickCount64());
+        if (nownc - s_nocol_ms >= 1000ull) {
+            s_nocol_ms = nownc;
+            dbg("present: stream FG-on frame without colour write -> publish skipped");
+        }
+        metrics_log_1s(false);
+        return;
+    }
     // ③ 选槽：优先 seq%slots，冲突时顺延；都不可用就跳过本次（不覆盖在飞数据）。
     uint32_t slot = 0;
-    if (g_rec_slot_valid) {
+    if (g_pcol_valid && g_pcol_seq == g_seq) {
+        slot = g_pcol_slot;         // ★ 2026-12-19：stream FG-on 本帧颜色已由 present 钩子写入该槽
+        g_pcol_valid = false;
+    } else if (g_rec_slot_valid) {
         slot = g_rec_slot;          // 该帧的 patch 已写在这个槽（record 阶段 claim）
     } else if (!xm::pick_slot(*g_c, g_seq, slot)) {
         ++g_c->no_slot;
@@ -435,13 +483,371 @@ void MGPU_PRODUCER_CALL api_present(void* queue_raw) {
     const uint64_t published_val = sc.published_val;
     ID3D12CommandQueue* const sig_q = sc.sig_q;
     ID3D12Fence* const sig_f = sc.sig_f;
+    g_meta.pres_key = g_seq;   // 同域：与 rec_key(=g_seq) 可直接比较是否同帧
     if (!xm_pub::publish_frame(slot, published_val, sig_q, sig_f)) { return; }
 }
 
 
+// ============================================================================
+//  ★ v7：Present-time marker 盖章（盖到最终 presented 后缓冲上）
+//    背景：真机 CP2077（HDR / SL lane）里，Evaluate/SL tag 时刻录到游戏 open list
+//    上的 marker 会被之后 HUD/后处理覆盖 ⇒ `[wgc] marker decode ok≈0`（bench 合成
+//    路径没有后续 pass，所以正常）。这里在真实 Present 之前、用游戏 present 队列
+//    额外提交一个只画 4×6×6 角块的小 list（PRESENT→RT→PRESENT），保证 marker 是
+//    最终画面上最后写入的内容；code 仍用本帧 record 时的 g_meta.frame_id/qpc_ms。
+// ============================================================================
+namespace {
+struct PresentMarkerRing {
+    ID3D12CommandAllocator*  alloc[4]{};
+    ID3D12GraphicsCommandList* list[4]{};
+    ID3D12Fence* fence = nullptr;
+    HANDLE       ev = nullptr;
+    UINT64       fv = 0;
+    UINT64       slotFv[4]{};
+    int          idx = 0;
+    bool         inited = false;
+};
+PresentMarkerRing g_pmr;
+
+bool pmr_init(ID3D12Device* dev) {
+    for (int i = 0; i < 4; ++i) {
+        if (FAILED(dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,
+                                               IID_PPV_ARGS(&g_pmr.alloc[i])))) {
+            return false;
+        }
+        if (FAILED(dev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT,
+                                          g_pmr.alloc[i], nullptr,
+                                          IID_PPV_ARGS(&g_pmr.list[i])))) {
+            return false;
+        }
+        (void)g_pmr.list[i]->Close();
+    }
+    if (FAILED(dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&g_pmr.fence)))) {
+        return false;
+    }
+    g_pmr.ev = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    g_pmr.inited = (g_pmr.ev != nullptr);
+    return g_pmr.inited;
+}
+
+// ★ 2026-12-19：stream 颜色协议的 **Present 钩子**（菜单/FG off 的结构解）：
+//   FG off 时游戏不再调用 DLSS-G Evaluate → on_record/publish 都没有输入；但 Present
+//   仍然每帧发生（fakerFG 的 DXGI 钩子）。这里在**游戏 present 队列**上提交一条只含
+//   “PRESENT→COPY_SOURCE→CopyTextureRegion(bb→共享颜色槽)→PRESENT”的迷你 list，
+//   然后发布一个 kFrameColourOnly 的 publication（元数据 + 槽 fence 都在同一队列顺序
+//   之后 signal）。菜单/1X 期间**不做 MV/DP/UI 编码、不做 marker、不走 credit** ——
+//   游戏侧只剩一次 33MB 拷贝；消费端按 colour-only 走 1X 直通呈现。
+static void stream_colour_present_hook(ID3D12CommandQueue* queue, IDXGISwapChain* sc) {
+    // ★ 2026-12-19（真机颜色错乱修复）：FG-on 时也要把**最终画面**（swapchain 后缓冲）作为颜色源。
+    //   DLSS-G 的 BACKBUFFER 流是 tonemap/色彩后处理之前的场景线性缓冲（dump 出来偏蓝、缺后处理），
+    //   必须用 Present 时刻的 swapchain 后缓冲。这里 FG-on 只做颜色拷贝（写入与 MV/DP 同号的槽），
+    //   发布仍由 api_present/submit_streams 完成（同队列顺序保证 MVC/DP DMA 在它之后）。
+    const bool fg_on_frame = g_pending.valid;
+    ++g_pres_key;
+    g_pcol_valid = false;   // 本帧若拷贝失败/提前返回，api_present 不走"已写槽"分支
+    if (g_dev == nullptr || g_sync == nullptr) { return; }
+    // ★ 颜色压缩埋点：menu 路径绕过 submit_streams，需自己挂 fr 日志出口（否则 [fr] 行丢失）
+    static const bool s_fr_hook_p = [] {
+        mgpu::fg::fr_log_hook = [](const char* s2) { dbg(s2); };
+        return true;
+    }();
+    (void)s_fr_hook_p;
+    // ★ 菜单从第 0 帧开始（没有 record → 没人触发槽初始化）：按 swapchain 尺寸补一次
+    //   canonical 格式的异步初始化（R16G16_FLOAT / R32_TYPELESS），之后正常发 colour-only。
+    //   注意：槽初始化完成前 g_c 仍是 nullptr，所以这段必须在 g_c 判空之前。
+    if (InterlockedCompareExchange(&g_slots_state, 0, 0) != 2) {
+        if (InterlockedCompareExchange(&g_slots_state, 0, 0) == 0 &&
+            InterlockedCompareExchange(&g_init_pending, 1, 0) == 0) {
+            DXGI_SWAP_CHAIN_DESC sd{};
+            if (SUCCEEDED(sc->GetDesc(&sd)) && sd.BufferDesc.Width >= 64u &&
+                sd.BufferDesc.Height >= 64u) {
+                const uint32_t sw = sd.BufferDesc.Width, sh = sd.BufferDesc.Height;
+                InterlockedExchange(&g_slots_state, 1);
+                dbg("slots: init async (stream present hook, no record yet)");
+                start_slot_init(sw, sh, DXGI_FORMAT_R16G16_FLOAT, DXGI_FORMAT_R32_TYPELESS,
+                                sw, sh);
+            } else {
+                InterlockedExchange(&g_init_pending, 0);
+            }
+        }
+        return;
+    }
+    if (g_c == nullptr) { return; }
+    const uint32_t cslots = g_c->streams[xm::kStreamHudless].slots;
+    if (cslots == 0u) { return; }
+    // 菜单帧率限速（默认 120Hz）：游戏菜单可能无上限，避免把 PCIe/拷贝打满。
+    static const double s_max_hz = [] {
+        const char* e = std::getenv("MGPU_STREAM_COLOUR_MAX_HZ");
+        const double v = (e != nullptr) ? std::atof(e) : 0.0;
+        return (v >= 15.0 && v <= 240.0) ? v : 120.0;
+    }();
+    static uint64_t s_last_us = 0ull;
+    const uint64_t now_us = qpc_us_now();
+    if (!fg_on_frame && s_last_us != 0ull && now_us > s_last_us &&
+        static_cast<double>(now_us - s_last_us) < (1.0e6 / s_max_hz)) {
+        return;
+    }
+    UINT bi = 0u;
+    {
+        ComPtr<IDXGISwapChain3> s3;
+        if (SUCCEEDED(sc->QueryInterface(IID_PPV_ARGS(&s3))) && s3 != nullptr) {
+            bi = s3->GetCurrentBackBufferIndex();
+        }
+    }
+    ComPtr<ID3D12Resource> bb;
+    if (FAILED(sc->GetBuffer(bi, IID_PPV_ARGS(&bb))) || bb == nullptr) { return; }
+    const D3D12_RESOURCE_DESC bd = bb->GetDesc();
+    const uint32_t w = static_cast<uint32_t>(bd.Width);
+    const uint32_t h = static_cast<uint32_t>(bd.Height);
+    if (w < 64u || h < 64u) { return; }
+    // ★ 2026-12-19：真机数据集 dump —— colour 在 Present 时刻取（swapchain 最终画面）
+    if (fg_on_frame && mgpu::fg::xm::tx::dataset_dump_enabled()) {
+        mgpu::fg::xm::tx::dataset_dump_colour(g_dev, queue, bb.Get(), w, h,
+            static_cast<uint32_t>(bd.Format), g_seq, 0u);
+    }
+    uint32_t slot = 0u;
+    if (!xm::pick_slot(*g_c, g_seq, slot)) { return; }
+    ID3D12Resource* cdst = g_slot[slot % cslots].col.Get();
+    if (cdst == nullptr) { return; }
+    if (!g_pmr.inited && !pmr_init(g_dev)) { return; }
+    const int s = g_pmr.idx;
+    g_pmr.idx = (g_pmr.idx + 1) & 3;
+    if (g_pmr.slotFv[s] != 0ull && g_pmr.fence->GetCompletedValue() < g_pmr.slotFv[s]) {
+        (void)g_pmr.fence->SetEventOnCompletion(g_pmr.slotFv[s], g_pmr.ev);
+        (void)WaitForSingleObject(g_pmr.ev, 200u);
+    }
+    if (FAILED(g_pmr.alloc[s]->Reset())) { return; }
+    if (FAILED(g_pmr.list[s]->Reset(g_pmr.alloc[s], nullptr))) { return; }
+    auto* cl = g_pmr.list[s];
+    auto bar = [&](ID3D12Resource* r, D3D12_RESOURCE_STATES a, D3D12_RESOURCE_STATES b) {
+        if (r == nullptr || a == b) { return; }
+        D3D12_RESOURCE_BARRIER t{};
+        t.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        t.Transition.pResource = r;
+        t.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+        t.Transition.StateBefore = a; t.Transition.StateAfter = b;
+        cl->ResourceBarrier(1, &t);
+    };
+    const uint64_t t0 = qpc_us_now();
+    // ★ 2026-12-19：按后缓冲真实格式取 bpp（HDR 下可能是 R16G16B16A16_FLOAT = 8B/px）
+    uint32_t bpp = 4u;
+    switch (bd.Format) {
+        case DXGI_FORMAT_R16G16B16A16_FLOAT:
+        case DXGI_FORMAT_R16G16B16A16_TYPELESS:
+            bpp = 8u; break;
+        default: bpp = 4u; break;
+    }
+    const uint32_t pitch = (w * bpp + 255u) & ~255u;
+    if (cdst->GetDesc().Width < static_cast<uint64_t>(pitch) * h) {
+        static int told_sm = 0;
+        if (told_sm < 5) { ++told_sm;
+            char sb[160];
+            std::snprintf(sb, sizeof(sb), "colour hook: slot too small for fmt=%u bpp=%u -> skip",
+                          static_cast<unsigned>(bd.Format), bpp);
+            dbg(sb);
+        }
+        return;
+    }
+    bool ok_w = true;
+    if (mgpu::fg::xm::tx::colour_stream_is_fr()) {
+        // ★ 颜色压缩：R10 full-frame fr 直写共享槽（menu colour-only 也走压缩）
+        ok_w = mgpu::fg::fr_colour_ready(g_dev) &&
+               mgpu::fg::fr_encode_colour_direct(cl, g_dev, bb.Get(),
+                   static_cast<uint32_t>(D3D12_RESOURCE_STATE_PRESENT), cdst, w, h);
+        if (ok_w) { mgpu::fg::fr_tilelen_tick_colour(cl, g_dev); }
+    } else {
+        bar(bb.Get(), D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        D3D12_TEXTURE_COPY_LOCATION sc2{};
+        sc2.pResource = bb.Get();
+        sc2.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        sc2.SubresourceIndex = 0;
+        D3D12_TEXTURE_COPY_LOCATION dc{};
+        dc.pResource = cdst;
+        dc.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+        dc.PlacedFootprint.Offset = 0;
+        dc.PlacedFootprint.Footprint.Format = bd.Format;
+        dc.PlacedFootprint.Footprint.Width = w;
+        dc.PlacedFootprint.Footprint.Height = h;
+        dc.PlacedFootprint.Footprint.Depth = 1;
+        dc.PlacedFootprint.Footprint.RowPitch = pitch;
+        cl->CopyTextureRegion(&dc, 0, 0, 0, &sc2, nullptr);
+        bar(bb.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_PRESENT);
+    }
+    if (!ok_w) { return; }
+    if (FAILED(cl->Close())) { return; }
+    // ★ 2026-12-19 FramePacket（整体打包）：FG-on 且打包模式：颜色列表**不单独提交**，
+    //   留给 submit_streams 与 MV/DP 列表一次 ExecuteCommandLists 提交（单队列/单 fence）。
+    g_pkt_enable = mgpu::fg::xm::tx::packet_mode_enabled();
+    if (fg_on_frame && g_pkt_enable && g_copy_mode == 1) {
+        g_pkt_pending = true; g_pkt_pmr_s = s;
+    } else {
+        ID3D12CommandList* ls[1] = { cl };
+        queue->ExecuteCommandLists(1, ls);
+        ++g_pmr.fv;
+        (void)queue->Signal(g_pmr.fence, g_pmr.fv);
+        g_pmr.slotFv[s] = g_pmr.fv;
+    }
+    // 元数据：格式/尺寸（消费端按它解/转换）
+    g_c->streams[xm::kStreamHudless].format = static_cast<uint32_t>(bd.Format);
+    g_c->streams[xm::kStreamHudless].width  = w;
+    g_c->streams[xm::kStreamHudless].height = h;
+    // 埋点：复用 [colour] stream(P)（含 colour_only 计数）+ P/col_cpu
+    const uint64_t dt = qpc_us_now() - t0;
+    mgpu::perf::stage_add("P", "col_cpu", static_cast<double>(dt));
+    static uint64_t s_n = 0, s_bytes = 0, s_us = 0, s_max = 0, s_lastms = 0, s_co = 0;
+    ++s_n; if (!fg_on_frame) { ++s_co; } s_bytes += static_cast<uint64_t>(pitch) * h; s_us += dt;
+    if (dt > s_max) { s_max = dt; }
+    const uint64_t nowc = static_cast<uint64_t>(GetTickCount64());
+    if (s_lastms == 0ull) { s_lastms = nowc; }
+    if (nowc - s_lastms >= 1000ull) {
+        const double dt_s = static_cast<double>(nowc - s_lastms) / 1000.0;
+        char cb[256];
+        std::snprintf(cb, sizeof(cb),
+            "[colour] stream(P): n=%llu fail=0 bytes_mb=%.2f bw_mb_s=%.1f "
+            "cpu_us=%.0f cpu_max_us=%llu slots=%u len=%u colour_only=%llu",
+            static_cast<unsigned long long>(s_n),
+            static_cast<double>(s_bytes) / 1048576.0 / dt_s,
+            static_cast<double>(s_bytes) / 1048576.0 / dt_s,
+            s_n ? (static_cast<double>(s_us) / static_cast<double>(s_n)) : 0.0,
+            static_cast<unsigned long long>(s_max),
+            static_cast<unsigned>(g_c->streams[xm::kStreamHudless].slots),
+            static_cast<unsigned>(mgpu::fg::xm::plan_lane(
+                mgpu::fg::xm::tx::spec(mgpu::fg::xm::kStreamColour))),
+            static_cast<unsigned long long>(s_co));
+        dbg(cb);
+        s_n = 0; s_bytes = 0; s_us = 0; s_max = 0; s_co = 0; s_lastms = nowc;
+    }
+    if (fg_on_frame) {
+        // ★ 2026-12-19：逐流帧号统计 —— 比较 Present 键 与 最近 record 的 MV 键
+        {
+            static uint64_t s_n = 0, s_mis = 0; static DWORD s_t = 0;
+            ++s_n;
+            if (g_meta.rec_key_mv != 0ull && g_meta.rec_key_mv != g_seq) { ++s_mis; }
+            const DWORD nowt = GetTickCount();
+            if (s_t == 0) { s_t = nowt; }
+            else if (nowt - s_t >= 1000u) {
+                std::printf("[keys] pres=%llu rec_mv=%llu mismatch=%llu/%llu\n",
+                            static_cast<unsigned long long>(g_pres_key),
+                            static_cast<unsigned long long>(g_meta.rec_key_mv),
+                            static_cast<unsigned long long>(s_mis),
+                            static_cast<unsigned long long>(s_n));
+                std::fflush(stdout);
+                s_n = 0; s_mis = 0; s_t = nowt;
+            }
+        }
+        // ★ FG-on：颜色已写入槽 slot（与 api_present 将选的是同一槽：同 g_seq 同 pick_slot）；
+        //   发布（元数据 + 槽 fence）交给 api_present/submit_streams（同队列：颜色拷贝先于
+        //   submit_streams 的 game frame fence Signal ⇒ 在 MV/DP DMA 之前落地）。
+        g_pcol_slot = slot; g_pcol_seq = g_seq; g_pcol_valid = true;
+        return;
+    }
+    // ---- 菜单/FG-off：colour-only publication（独立发布）----
+    const uint64_t pval = ++g_fv[slot];
+    xm::XmFrameShared fm{};
+    fm.frame_id  = static_cast<uint32_t>(g_seq & 0xFFFu);
+    fm.frame_key = g_seq;
+    fm.pub_seq   = ++g_pub_seq;
+    fm.qpc_ms    = static_cast<uint64_t>(GetTickCount64());
+    fm.qpc_us    = qpc_us_now();
+    fm.render_w  = w; fm.render_h = h;
+    fm.output_w  = w; fm.output_h = h;
+    fm.flags     = xm::kFrameColourOnly;
+    fm.pres_key  = g_seq;
+    fm.published = pval;
+    g_c->frames[slot] = fm;
+    g_c->frames_published = g_seq;
+    MemoryBarrier();
+    (void)queue->Signal(g_slot[slot].fence.Get(), pval);
+    g_last_pub_ms = static_cast<uint64_t>(GetTickCount64());
+    ++g_m.pub;
+    ++g_seq;
+    s_last_us = now_us;
+}
+}  // namespace
+
+void MGPU_PRODUCER_CALL api_present_marker(void* queue_raw, void* swapchain_raw) {
+    if (queue_raw == nullptr || swapchain_raw == nullptr) { return; }
+    // ★ 2026-12-19：菜单/FG-off 从第 0 帧开始（从未 record）时 g_dev 还是空 —— 从 present
+    //   队列取设备（与 record 的 lazy 初始化同义），否则 stream present 钩子无法建槽。
+    if (g_dev == nullptr) {
+        Microsoft::WRL::ComPtr<ID3D12Device> qd;
+        if (SUCCEEDED(static_cast<ID3D12CommandQueue*>(queue_raw)->GetDevice(
+                IID_PPV_ARGS(&qd))) && qd) {
+            g_dev = qd.Detach();
+            stage::bind_device(g_dev);
+            dbg("dev: from present queue (no record yet)");
+        }
+    }
+    if (g_dev == nullptr) { return; }
+    // ★ 2026-12-15（协议驱动）：marker 只在消费者已连接且有计划时盖章；消费者退出后
+    //   生产者退回独立运行态 —— 不再往游戏后缓冲/队列插任何 pass（原本独立跑也会每帧
+    //   多一条小 command list + 屏障，可能影响游戏稳定性）。
+    if (!mgpu::fg::xm::tx::plan_ready()) { return; }
+    {
+        const uint64_t now_hb = static_cast<uint64_t>(GetTickCount64());
+        const uint64_t hb_raw = (g_sync != nullptr) ? g_sync->hb_consumer_ms : 0ull;
+        const uint64_t hb_app = mgpu::fg::xm::tx::last_apply_ms();
+        const bool hb_dead_mark = (hb_raw == 0ull || hb_raw <= 1ull);
+        const bool hb_fresh = (!hb_dead_mark) && (now_hb <= hb_raw + 1000ull);
+        const bool plan_grace = (hb_app != 0ull) && (now_hb <= hb_app + 2000ull);
+        if (g_sync == nullptr || (!hb_fresh && !plan_grace)) {
+            return;
+        }
+    }
+    // ★ 2026-12-19：stream 颜色协议 —— Present 钩子负责菜单/FG-off 的 colour-only
+    //   publication（FG-on 时本帧由 api_present 走 record 路径，hook 内部直接返回）。
+    if (mgpu::fg::xm::tx::proto_is_colour_stream()) {
+        stream_colour_present_hook(static_cast<ID3D12CommandQueue*>(queue_raw),
+                                   static_cast<IDXGISwapChain*>(swapchain_raw));
+        return;
+    }
+    if (!g_marker_on) { return; }
+    if (!mgpu::fg::marker_ready()) { (void)mgpu::fg::marker_init(g_dev); }
+    if (!mgpu::fg::marker_ready()) { return; }
+    if (!g_pmr.inited && !pmr_init(g_dev)) { return; }
+    auto* queue = static_cast<ID3D12CommandQueue*>(queue_raw);
+    auto* sc    = static_cast<IDXGISwapChain*>(swapchain_raw);
+    UINT bi = 0u;
+    {
+        ComPtr<IDXGISwapChain3> s3;
+        if (SUCCEEDED(sc->QueryInterface(IID_PPV_ARGS(&s3))) && s3 != nullptr) {
+            bi = s3->GetCurrentBackBufferIndex();
+        }
+    }
+    ComPtr<ID3D12Resource> bb;
+    if (FAILED(sc->GetBuffer(bi, IID_PPV_ARGS(&bb))) || bb == nullptr) { return; }
+    const D3D12_RESOURCE_DESC bd = bb->GetDesc();
+    const uint32_t w = static_cast<uint32_t>(bd.Width);
+    const uint32_t h = static_cast<uint32_t>(bd.Height);
+    const int s = g_pmr.idx;
+    g_pmr.idx = (g_pmr.idx + 1) & 3;
+    if (g_pmr.slotFv[s] != 0ull && g_pmr.fence->GetCompletedValue() < g_pmr.slotFv[s]) {
+        (void)g_pmr.fence->SetEventOnCompletion(g_pmr.slotFv[s], g_pmr.ev);
+        (void)WaitForSingleObject(g_pmr.ev, 200u);
+    }
+    if (FAILED(g_pmr.alloc[s]->Reset())) { return; }
+    if (FAILED(g_pmr.list[s]->Reset(g_pmr.alloc[s], nullptr))) { return; }
+    // Present 入口后缓冲状态按 DXGI 契约是 PRESENT；marker_stamp 会 PRESENT→RT→PRESENT。
+    const bool ok = mgpu::fg::marker_stamp(g_pmr.list[s], bb.Get(),
+                                           static_cast<uint32_t>(bd.Format),
+                                           D3D12_RESOURCE_STATE_PRESENT,
+                                           g_meta, w, h);
+    if (FAILED(g_pmr.list[s]->Close())) { return; }
+    if (ok) {
+        ID3D12CommandList* ls[1] = { g_pmr.list[s] };
+        queue->ExecuteCommandLists(1, ls);
+        ++g_pmr.fv;
+        (void)queue->Signal(g_pmr.fence, g_pmr.fv);
+        g_pmr.slotFv[s] = g_pmr.fv;
+        static int told_pm = 0;
+        if (told_pm < 3) { ++told_pm; dbg("present_marker: stamped on final backbuffer"); }
+    }
+}
+
 MgpuProducerApi g_api{ sizeof(MgpuProducerApi), MGPU_PRODUCER_VERSION,
                        &api_start, &api_present, nullptr, nullptr, &api_shutdown,
-                       &api_ui_tag, &api_set_game_fg, &api_frame_begin };
+                       &api_ui_tag, &api_set_game_fg, &api_frame_begin,
+                       &api_present_marker };
 
 }  // namespace
 
@@ -456,6 +862,28 @@ MgpuProducerGetApi(uint32_t, uint32_t) { return &g_api; }
 //  注意：这里只"作废"，不重建（重建必须在游戏线程的 on_record 里做）。
 // ============================================================================
 namespace mgpu::fg::xm::tx {
+// ★ 2026-12-19 FramePacket：打包条件（stream 颜色 fr + MV/DP/UI fr_direct）
+bool packet_mode_enabled() {
+    if (!plan_ready() || !proto_is_colour_stream()) { return false; }
+    if (!colour_stream_is_fr()) { return false; }
+    if (!(impl_is_fr_direct(kStreamMv) && impl_is_fr_direct(kStreamDepth))) { return false; }
+    if (spec(kStreamUi).slots != 0u && !impl_is_fr_direct(kStreamUi)) { return false; }
+    return true;
+}
+ID3D12GraphicsCommandList* packet_take_colour_list() {
+    if (!g_pkt_pending || g_pkt_pmr_s < 0 || g_pkt_pmr_s > 3) { return nullptr; }
+    g_pkt_pending = false;
+    g_pkt_taken_s = g_pkt_pmr_s;
+    return g_pmr.list[g_pkt_taken_s];
+}
+void packet_release_colour(ID3D12CommandQueue* q) {
+    if (q == nullptr || g_pkt_taken_s < 0) { return; }
+    ++g_pmr.fv;
+    (void)q->Signal(g_pmr.fence, g_pmr.fv);
+    g_pmr.slotFv[g_pkt_taken_s] = g_pmr.fv;
+    g_pkt_taken_s = -1;
+}
+
 void on_relayout_request() {
     g_pending.valid = false;
     // resample 是显式降级形态：它影响 patch/H 车道的既有 gate，需要同步 g_transport。
@@ -517,6 +945,14 @@ ID3D12Resource* slot_mv(uint32_t s) {
 }
 ID3D12Resource* slot_dp(uint32_t s) {
     return (s < static_cast<uint32_t>(N)) ? g_slot[s].dp.Get() : nullptr;
+}
+// ★ 2026-12-16：颜色流共享槽。颜色只需要短环（默认 3 槽），槽号按流槽数取模。
+ID3D12Resource* slot_col(uint32_t s) {
+    if (g_c == nullptr) { return nullptr; }
+    const uint32_t n = g_c->streams[xm::kStreamHudless].slots;
+    if (n == 0u) { return nullptr; }
+    const uint32_t i = s % n;
+    return (i < static_cast<uint32_t>(N)) ? g_slot[i].col.Get() : nullptr;
 }
 uint64_t slot_width(uint32_t s) {
     ID3D12Resource* r = slot_mv(s);

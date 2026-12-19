@@ -759,23 +759,39 @@ int host_init_chain(HostCtx& h, HostInitParams& p, HostSetup& s) {
         // ★ S2（2026-12-11）：ours 模式在这里建**自持 presenter**（内部 Execute + k 次按序 Present）。
         //   失败即整体退回 library 形态（own_mode=false），不影响其它一切。
         if (h.own_mode) {
-            const unsigned kk = static_cast<unsigned>(h.fg_k > 1 ? h.fg_k : 2);
+            // ★★ 2026-12-15（动态 k）：OwnPresenter 支持 own_presenter_set_k()（create 按容量
+            //   分配 outputs，运行时只改 k）。自动档保留 k_auto：先以 k=2 建（MEASURE 期），
+            //   之后 stage_record_own 每批把 h.fg_k 下发 set_k；固定档用显式 k 或 OWNP_K。
+            unsigned own_k = (h.fg_k > 1) ? static_cast<unsigned>(h.fg_k) : 4u;
+            if (const char* e = std::getenv("MGPU_PRESENT_OWNER_K")) {
+                const int v = std::atoi(e);
+                if (v >= 2 && v <= 6) { own_k = static_cast<unsigned>(v); }
+            }
+            if (own_k < 2u) { own_k = 2u; }
+            if (own_k > 6u) { own_k = 6u; }
+            const unsigned init_k = h.k_auto ? 2u : own_k;
+            if (!h.k_auto) {
+                h.fg_k = static_cast<int>(own_k);
+                h.fg_target_k = h.fg_k;
+            }
             h.own_presenter = mgpu::host::own_presenter_create(h.dev.Get(), h.queue.Get(),
                                                                h.swap.Get(),
-                                                               s.scd.Width, s.scd.Height, kk);
+                                                               s.scd.Width, s.scd.Height, init_k);
             if (h.own_presenter == nullptr) {
                 std::printf("[host] own presenter create FAILED -> fallback to library\n");
                 h.own_mode = false;
             } else {
                 h.fg_k = static_cast<int>(mgpu::host::own_presenter_k(
                     static_cast<const mgpu::host::OwnPresenter*>(h.own_presenter)));
+                h.fg_target_k = h.fg_k;
+                std::printf("[host] own presenter live: k=%d (init%s) bufs=%u %ux%u copy_q=%d\n",
+                            h.fg_k, h.k_auto ? ", auto dynamic" : ", fixed",
+                            h.bufs, s.scd.Width, s.scd.Height,
+                            (h.own_copy_q && h.q_copy != nullptr) ? 1 : 0);
                 // ★ L4：两张 scratch 全程 COMMON（拷贝在 COPY 队列上做，靠 fence 排序）
                 mgpu::host::own_presenter_set_common_scratch(
                     static_cast<mgpu::host::OwnPresenter*>(h.own_presenter),
                     h.own_copy_q && h.q_copy != nullptr);
-                std::printf("[host] own presenter live: k=%d bufs=%u %ux%u copy_q=%d\n",
-                            h.fg_k, h.bufs, s.scd.Width, s.scd.Height,
-                            (h.own_copy_q && h.q_copy != nullptr) ? 1 : 0);
             }
             std::fflush(stdout);
         }
@@ -1069,6 +1085,12 @@ int host_init_inputs(HostCtx& h, HostInitParams& p, HostSetup& s) {
             std::printf("[host] xm producer not ready (start 03_run_game first)\n");
             return 9;
         }
+        // ★ 2026-12-16（配对协议版本化）：环就绪后把消费者选定的配对协议写入控制块（与生产者能力协商）。
+        h.ring.pair_select(h.tp_plan.pair);
+        h.pair_spec = h.ring.pair_spec();
+        h.pair_proto_id = h.pair_spec.protocol;
+        h.pair_proto_flags = h.pair_spec.flags;
+        h.pair_proto = &mgpu_pair_proto::select_protocol(h.pair_spec);
         h.ssw = h.ring.stream_width(mgpu::fg::xm::kStreamMv);
         h.ssh = h.ring.stream_height(mgpu::fg::xm::kStreamMv);
         if (h.ssw == 0u || h.ssh == 0u) {
@@ -1407,67 +1429,36 @@ int host_init_capture(HostCtx& h, HostInitParams& p, HostSetup& s) {
         // ★ 不做任何 SetForegroundWindow/BringWindowToTop/keybd_event：实测这会
         //   （a）画面跳回游戏自己的窗口，（b）游戏被激活后 WGC 交付节奏变化 -> fg out
         //   从稳定 120Hz 变抖（present 21ms / out_meas 23~43）。VRR 覆盖层永远 NOACTIVATE。
-        const UINT flags11 = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
-        std::printf("[init] d3d11 create dev ... (tid=%lu)\n",
-                    static_cast<unsigned long>(GetCurrentThreadId()));
-        std::fflush(stdout);
-        if (h.d11 == nullptr &&
-            FAILED(D3D11CreateDevice(s.pick.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr, flags11,
-                                     nullptr, 0, D3D11_SDK_VERSION, &h.d11, nullptr,
-                                     &h.d11ctx))) {
-            std::printf("[host] D3D11CreateDevice failed\n");
-            return 3;
-        }
-        std::printf("[init] wgc capture init ... win=%p\n", static_cast<void*>(h.game));
-        std::fflush(stdout);
-        if (!h.cap.init(h.game, h.d11.Get(), 4u)) {
-            std::printf("[host] WgcCapture::init failed\n");
-            return 6;
-        }
-        std::printf("[init] colour bridge init %ux%u ...\n", h.W, h.H);
-        std::fflush(stdout);
-        // sink 尺寸 = 我们的后缓冲（转换 pass 会把源缩放到这个尺寸）
-        if (!h.colour.init(h.dev.Get(), h.d11.Get(), h.W, h.H)) {
-            std::printf("[host] ColourBridge::init failed\n");
-            return 6;
-        }
-        // ★ init() 内部会用 MGPU_HDR 覆盖 mode —— 必须在 init **之后**再设一次，
-        //   否则 HDR 输出下 sink 仍是 SDR sRGB（实测：链是 G2084，sink 打 "SDR sRGB"）。
-        h.colour.set_mode(h.colour_mode_force);
-        std::printf("[host] colour bridge mode=%u (%s)\n", h.colour_mode_force,
-                    (h.colour_mode_force == 1u) ? "HDR10 PQ"
-                    : ((h.colour_mode_force == 2u) ? "SDR sRGB" : "passthrough"));
-        h.game_mode = true;
-        std::printf("[host] capture ready (sink %ux%u R10G10B10A2, k=1 passthrough)\n",
-                    h.W, h.H);
-        // ★★ 2026-12-13（**握手/MEASURE 阶段预热**，按"三态以 1X 为底座"的设计）：
-        //   冷启动时如果第一条颜色要等主循环第一圈才来，`have_content` 一直是 false，
-        //   在 MEASURE 之前会白等好几百毫秒（RTSS 读 0），并且 WGC/颜色桥的
-        //   首帧路径（frame pool、D3D11→D3D12 共享纹理）没被跑热。
-        //   这里主动**同步等第一帧颜色**（最多 3 s），把
-        //     · WGC frame pool 第一帧、
-        //     · 颜色桥 update（共享纹理首用，D3D11 flush + 打开共享句柄）
-        //   全部在 MEASURE 之前做完 ⇒ 后面的 1X 呈现从第一拍就是热的。
         {
-            const unsigned long long t0 = GetTickCount64();
-            mgpu::fg::FrameArrival fa{};
-            bool got = false;
-            while ((GetTickCount64() - t0) < 3000ull) {
-                if (h.cap.next(fa)) {
-                    if (fa.native != nullptr) {
-                        h.colour.update(static_cast<ID3D11Texture2D*>(fa.native));
-                        got = true;
-                    }
-                    break;
-                }
-                Sleep(1);
-            }
-            std::printf("[host] warmup: first WGC colour %s in %llums%s\n",
-                        got ? "OK" : "MISSING",
-                        static_cast<unsigned long long>(GetTickCount64() - t0),
-                        got ? "" : "  (源窗口可能被覆盖层完全遮挡 -> WGC 不出帧)");
+            const UINT flags11 = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
+            std::printf("[init] d3d11 create dev ... (tid=%lu)\n",
+                        static_cast<unsigned long>(GetCurrentThreadId()));
             std::fflush(stdout);
+            if (h.d11 == nullptr &&
+                FAILED(D3D11CreateDevice(s.pick.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr, flags11,
+                                         nullptr, 0, D3D11_SDK_VERSION, &h.d11, nullptr,
+                                         &h.d11ctx))) {
+                std::printf("[host] D3D11CreateDevice failed\n");
+                return 3;
+            }
         }
+        // ★ 2026-12-18：颜色来源双实现隔离 —— 初始化（WGC: WgcCapture+ColourBridge；
+        //   stream: 仅 ColourBridge）与首帧预热全部由 IColourSource 自己负责。
+        if (h.colour_source == nullptr) {
+            std::printf("[host] colour source missing (host_run 未构造)\n");
+            return 6;
+        }
+        std::printf("[init] colour source init: %s ...\n", h.colour_source->name());
+        std::fflush(stdout);
+        if (!h.colour_source->init(h)) {
+            std::printf("[host] colour source init failed\n");
+            return 6;
+        }
+        h.game_mode = true;
+        std::printf("[host] capture ready (sink %ux%u R10G10B10A2, k=1 passthrough, colour=%s)\n",
+                    h.W, h.H, h.colour_source->name());
+        // 首帧预热（WGC: 同步等第一帧；stream: 空操作）
+        h.colour_source->warmup(h);
     }
 
     return 0;

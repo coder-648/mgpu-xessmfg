@@ -19,6 +19,7 @@ static void hard_exit(const char* why);
 // Every exit path goes through hard_exit(), so the z-order repair lives there too.
 static void restore_game_zorder(const char* why);   // 020_state_overlay.inc
 static void restore_game_foreground(const char* why);   // 020_state_overlay.inc
+static void hand_back_present_ownership();          // 020_state_overlay.inc（v0.1.123）
 
 // Line output. Every logf_ used to fflush(stdout), which is one write syscall per line and
 // shows up in CPU time as soon as a diagnostic mode prints per frame (--dump, --fg-probe,
@@ -60,6 +61,7 @@ static void dm_close();
 static void hard_exit(const char* why)
 {
     logf_("[lock] %s - exiting now\n", why);
+    hand_back_present_ownership();     // v0.1.123：先交还 flip，再恢复 z-order/前台
     restore_game_zorder(why);
     // v0.1.84（R82）：把前台还给游戏。实测：consumer 退出后 cmd 窗口在前台，它盖在
     // 游戏窗口上 -> DWM 必须合成 -> 面板离开 independent flip -> **VRR 黑闪继续存在**，

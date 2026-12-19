@@ -92,7 +92,8 @@ check('L"--df-beat"' in s160 and "bm[9] != L'-'" in s160,
       "开关在 160，且不会误匹配 --df-beat-max")
 check("beat_period_ms = static_cast<double>(n) * vb;" in s160,
       "tick 周期 = 本批张数 x vblank（否则幅度/相位对不上）")
-check("const double slot = (beat_period_ms > 0.5) ? beat_period_ms" in s160,
+check("const double slot = (beat_period_ms > 0.5)" in s160 and
+      "beat_period_ms" in s160.split("const double slot = (beat_period_ms > 0.5)")[1][:200],
       "slot 走 beat 的周期")
 check("if (g_df_beat && g_df_beat_kmin >= 1) { cur = g_df_beat_kmin; }" in s160,
       "控制器的 k 用基准档（否则 content 随 3/4 交替抖 ±33%）")
@@ -105,15 +106,17 @@ check("g_ctl->df_k >= 2" in s160 and "? static_cast<UINT>(g_ctl->df_k)" in s160,
       "kmin 取控制器决定的 k（真机 86：取 g_fg_interp_actual 会棘轮，36 fps 也回不到 3）")
 check("df beat warm-up" in s160 and "g_df_beat_warmed" in s160,
       "一次性预热（第一次切到某档 16.4 ms、启动时切 2 只要 5 us，必须分开量）")
-# v0.1.62（R59）：VRR 的 pacing 公式与 Present 同步间隔
-check("p = 1000.0 / f_in_hz;" in s040 and "p < k * vmin" in s040 and "p > k * vmax" in s040,
-      "VRR 周期 = 1000/f_in（一批=一个输入间隔），窗口按单帧周期 p/k 夹取")
-check("1000.0 / (k * f_in_hz)" not in s040,
-      "旧的 1000/(k*f_in) 已删除（它会 3 倍超供）")
+# v0.1.149：VRR 的周期也锚在**面板网格**上（p = k*vblank），不再跟 1/f_in 走。
+# 旧公式 `p = 1/f_in` 与 credit 的 C/k 形成自引用（真机 k=2 落到 28 ms → 输出 71fps）。
+check("p = (k >= 2.0) ? (k * refresh_ms_) : refresh_ms_;" in s040 and
+      "p < k * vmin" in s040 and "p > k * vmax" in s040,
+      "VRR 周期 = k*vblank（面板网格），窗口按单帧周期 p/k 夹取")
+check("1000.0 / f_in_hz" not in s040 and "1000.0 / (k * f_in_hz)" not in s040,
+      "旧的 1000/f_in 与 1000/(k*f_in) 都已删除（前者自引用，后者 3 倍超供）")
 check("g_df_present_sync()" in s100 and "g_df_present_sync()" in s140,
-      "Present 走 g_df_present_sync()（vrr 用 SyncInterval 1）")
-check("g_df_pace_mode == 1 && !g_tearing" in s040,
-      "ALLOW_TEARING 与 SyncInterval 1 互斥（DXGI 规定）")
+      "Present 走 g_df_present_sync()（v0.1.162 起 VRR 默认 sync=0 自定时）")
+check("if (g_df_pace_mode == 1) { return g_tearing ? 0u : 1u; }" in s040,
+      "v0.1.176：VRR 用 SyncInterval 1（每帧等自己的 vblank），且与 tearing 互斥")
 # v0.1.64（R61）：VRR 与固定刷新的处理必须**明确隔离**，而且只能有一处。
 # 真机 88（0.1.62）就是把这唯一一处写进了 paced 路径（g_pace_ms=0，永不执行）
 # -> K_vrr_skips=0、K_hold_frames 48/s。
@@ -122,22 +125,25 @@ check(s160.count("++g_df_vrr_skips;") == 1,
 i_skip = s160.find("++g_df_vrr_skips;")
 i_main = s160.find("if (!g_df_ready.empty()) {")
 check(0 < i_skip < i_main, "它在**主路径**里（在 ready 分支之前，paced 路径之前不算）")
-check("(g_df_pace_mode == 1) ? 0.0 : g_df_pace_period_ms" in s160,
-      "VRR 的 slot = 0（arrival-driven，含 1X），固定刷新用 g_df_pace_period_ms")
+check("g_df_pace_mode == 1 && g_df_vrr_arrival" in s160 and
+      "? 0.0 : g_df_pace_period_ms" in s160,
+      "v0.1.162：VRR 默认走面板网格（slot=k*vblank）；--df-vrr-arrival 才回到 slot=0")
 check("g_df_tick_late_ms = (g_df_pace_mode == 1)" in s160,
       "vblank 迟到契约只在 fixed 下统计（VRR 的 next_tick 就是上一帧完成时刻）")
 # v0.1.59（R56）：实测平均张数只用于**上报**，不能再进 k 的回路。
 check('j.Num("K_beat_n_avg"' in s140 and "frames_per_batch" not in s160,
       'n-bar 只上报；content 不读 n-bar（否则 k 与 beat 又会打结）')
-check("k pinned to %u (round(C/f_cap)" in s160,
-      "beat 下 k = round(C/f_cap)（35-40 输入 -> k=3，不退到 30x4）")
-check("if (g_df_supervisor == 1 && !g_df_beat && !g_df_k_pin) {" in s160 and
-      "} else if (f_cap > 1.0 && !g_df_beat && !g_df_k_pin) {" in s160,
-      "beat/k-pin 开启时两个 k 控制器都停 -> 双向耦合被切断（单向：k 只当 beat 的下限）")
-check('L"--df-k-pin"' in s160 and "g_df_k_pin = true;" in s160,
-      "--df-k-pin 在源码里（非 VRR 的输入优先 k 策略）")
-check('g_df_k_pin = true;' in s160 and 'k now uses --df-k-pin' in s160,
-      'beat 自动关闭时退回到 k-pin（而不是让 AIMD 把 k 推到 4）')
+# v0.1.120：决策块（f 与 T_k 的比较 + 归因）在 actuator 写盘之前。
+check("// ================= v0.1.148：MEASURE -> DECIDE -> RUN" in s160 and
+      s160.index("// ================= v0.1.148：MEASURE -> DECIDE -> RUN") <
+      s160.index("g_ctl->df_k = "),
+      "决策在 actuator 写盘之前（96_cap 极限环回归）")
+check("df_cap_gear_pick(level" not in s160 and "df_k_pin_pick" not in s160,
+      "160 里不再有第二个 k 控制器（k-pin/区间都删了）")
+check('L"--df-k-pin"' in s160 and "are retired (0.1.134)" in s160,
+      "--df-k-pin 仍被识别，但明确提示已退役（0.1.134 起不改变行为）")
+check('k keeps using the closed form' in s160 and "g_df_k_pin = true;" not in s160,
+      'beat 自动关闭时退回单一档位核（g_df_k_pin 已删除，不再有第二条路径）')
 check("a steady-state switch cost %u us" in s160,
       "稳态切换 > 2 ms 自动放弃 beat（回到固定张数，不再抖）")
 
@@ -247,8 +253,8 @@ print("== F. v0.1.66（R63）：基线默认 = VRR + k-pin（实测形态就是�
 # 每组都要复制参数，漏一个就退回 0.1.59 之前的行为。
 check("static int    g_df_pace_mode    = 1;" in s040,
       "040: pace 默认 = vrr（基线）")
-check("static bool      g_df_k_pin = true;" in s040,
-      "040: k-pin 默认 = ON（基线）")
+check("static bool      g_df_k_pin" not in s040 and "static double    g_df_k_pin_band" not in s040,
+      "040: k-pin 已退役（不再有开关变量，只留一行说明）")
 check("static double g_df_vrr_min_ms   = 0.0;" in s040 and
       "static UINT      g_df_k_max = 0;" in s040,
       "040: vmin 是 auto 哨兵、k-max 默认 0（= 提供方上限）")
@@ -256,14 +262,12 @@ check("if (vmin <= 0.0) { vmin = refresh_ms_; }" in s040 and
       "if (vmax <= 0.0) { vmax = 1000.0 / 48.0; }" in s040,
       "040: df_pace_period 自己解析 auto 窗口（纯函数，120/240 Hz 自适应）")
 check('L"--df-pace=fixed"' in s160 and
-      "g_df_pace_mode = 0; g_df_k_pin = false;" in s160,
-      "160: --df-pace=fixed 显式退回固定刷新，并把 k 交回控制器")
-check("kp[10] == L'=' && kp[11] == L'0'" in s160 and 'L"--df-no-k-pin"' in s160,
-      "160: --df-k-pin=0 / --df-no-k-pin 是 k-pin 的显式退出口")
-check("supervisor_explicit" in s160,
-      "160: 显式 --df-supervisor=... 时不让 k-pin 短路控制器（历史脚本可复现）")
-check('L"--df-k-max="' in s160 and "if (g_df_k_max >= 2 && kc > g_df_k_max)" in s160,
-      "160: --df-k-max=N 硬上限在 k 的 pin 点生效（P2：低输入不再 pin 到 4）")
+      "g_df_pace_mode = (p_fixed != nullptr" in s160,
+      "160: --df-pace=fixed 显式退回固定刷新（k 归属已与 pace 解耦）")
+check('L"--df-no-k-pin"' in s160 and "are retired (0.1.134)" in s160,
+      "160: --df-k-pin=0 / --df-no-k-pin 仍被识别，但只提示已退役")
+check('L"--df-k-max="' in s160 and "if (g_df_k_max >= 2u && k > g_df_k_max)" in s160,
+      "160: --df-k-max=N 硬上限在决策之后生效（P2：低输入不再 pin 到 4）")
 check("if (g_df_beat && g_df_pace_mode == 1)" in s160 and
       "pace forced to fixed" in s160,
       "160: --df-beat 自动把 pace 按回 fixed（不变量 3：两种机制不混用）")
@@ -271,7 +275,7 @@ check("if (!g_df_presenter || g_fg_colour_shared)" in s160,
       "160: 默认 VRR 只作用于 DF presenter；普通 Present 仍是 SyncInterval 0")
 check("p_fixed > p_vrr" in s160 and "last_wcs" in s160,
       "160: 开关按命令行最后一次出现生效（DF_EXTRA 能覆盖脚本里的显式参数）")
-check('j.Int("K_k_pin"' in s140 and 'j.Int("K_k_max"' in s140 and
+check('j.Int("K_k_max"' in s140 and
       'j.Num("K_vrr_min_hz"' in s140 and 'j.Num("K_vrr_max_hz"' in s140,
       "140: 默认值本身进入 metrics（df_89 可与 df_88 逐列对比）")
 check(s160.count("++g_df_vrr_skips;") == 1,
@@ -331,8 +335,8 @@ check("static bool fg_set_enabled" in s030 and
       'fg_set_enabled(true, "FSM RUN")' in s160 and
       '"FSM OFF"' in s160 and '"FSM FAULT"' in s160,
       "R68/R73: 1X 各状态 SetEnabled(0)，只有 RUN 才 SetEnabled(1)（避免 XeFG 分配）")
-check("if (g_df_1x_mode) { return; }" in s030,
-      "R68: 1X 期间 fg_set_interp 直接拒绝（不重初始化 XeFG）")
+check("if (g_df_1x_mode) {\n        // v0.1.101：拒绝是设计" in s030,
+      "R68: 1X 期间 fg_set_interp 拒绝并留痕（不重初始化 XeFG）")
 check("if (g_df_1x_mode) { return; }   // v0.1.71：1X 门控优先于 dyn-mfg" in s040,
       "R68: 1X 期间 dyn-mfg 不动 SetEnabled")
 check("if (!g_df_1x_mode) { prefetch_publications(); }" in s160 and
@@ -342,11 +346,16 @@ check("if (!g_df_1x_mode) { prefetch_publications(); }" in s160 and
 check("if (g_df_1x_mode && g_ctl != nullptr)" in s140 and
       "g_ctl->request_mask = 0;" in s140,
       "R68: 1X 时请求掩码清零（producer 不再拷 MV/depth/colour）")
+check("const bool want_bp = !g_df_no_bp &&" in s160 and
+      "(g_df_state == mgpu::kDfStateRun)" in s160 and
+      "if (g_df_1x_mode || g_df_fg_off) { g_df_kernel_depth_eff = 0; }" in s160,
+      "v0.1.101/145: 1X 与自由测量窗里反压/深度门全部关闭")
 check("g_upsample && pf_hit && !g_df_1x_mode" in s140,
       "R68: 1X 跳过 upsample 重建")
 g_fg_interp_force = ("g_fg_interp_force = true;" in s160 and
-                     'fg_set_interp(static_cast<UINT>(k - 1), "FSM RUN")' in s160)
-check(g_fg_interp_force, "R68: 进入 RUN 强制恢复当前 interp（SetEnabled(1) 后）")
+                     "g_df_k_want" in s160 and
+                     'fg_set_interp(want_k - 1u, "FSM RUN")' in s160)
+check(g_fg_interp_force, "v0.1.101: 进入 RUN 按控制器档位恢复 interp（不是 interp_actual+1）")
 check("static bool g_df_1x_mode = true;" in s020,
       "R68: g_df_1x_mode 在 020（030 的 fg_set_interp 可见）")
 check("if (g_xell && !g_reuse_frame && !g_df_1x_mode)" in s140,
@@ -513,18 +522,22 @@ s115 = _read("dynamic_frame", "modules", "115_marker.inc")
 check("uint32_t fg_enabled;" in sinc and "uint32_t fg_valid;" in sinc and
       "kDfFgFlagValid" in sinc,
       "shared: DfSync 追加 fg_enabled/fg_epoch/fg_valid（偏移不变，老 producer 全零）")
-check("#define MGPU_PRODUCER_VERSION      5u" in sapi and
-      "void (*set_game_fg)(int enabled);" in sapi,
-      "producer api v5：追加 set_game_fg（老 producer 没有 -> 消费者退回停发推断）")
+check("#define MGPU_PRODUCER_VERSION      6u" in sapi and
+      "void (*set_game_fg)(int enabled);" in sapi and
+      "void (*frame_begin)(void* queue);" in sapi,
+      "producer api v6：追加 frame_begin（能力区间；老 producer 没有 -> cap.valid 不置）")
 check("df_set_game_fg(1);" in sprod and "MgpuProducerSetGameFg" in sprod and
       "api.set_game_fg = &MgpuProducerSetGameFg;" in sprod,
       "producer: 每次发布置 1，并导出门控入口（fakerFG 的 OFF 边沿）")
 check("producer_game_fg(false);" in sbe and "producer_game_fg(true)" in ssl and
       "g_producer_api->version >= 5" in slink,
       "fakerFG: set_options 的 OFF/ON 都广播（版本检查让老 producer 安全跳过）")
+# v0.1.132：静默兜底 + 去抖（游戏运行中会短暂 SetOptions(off)）。
+# v0.1.143：`silent > 1500 ms` 那道门已随 SHIFT 取消逻辑删除；现在入口去抖是
+# `s_off_since >= 300 ms`（v0.1.135 的菜单修复），"缺数据"由 starved 判据承担。
 check("g_df_sync->fg_valid == mgpu::kDfFgFlagValid" in s160 and
-      "game DLSS-G flag = off" in s160 and "silent_ms > 500.0" in s160,
-      "consumer: 只在 fg_valid 成立时才相信标志；ON 时保留 500 ms 停发兜底")
+      "s_off_since" in s160 and ">= 300.0" in s160,
+      "consumer: 只在 fg_valid 成立时才相信标志；入口 300 ms 去抖")
 check("if (g_df_1x_mode) { return true; }" in s115 and
       "lock_marker_repair_allowed" in s115,
       "1X 盲填四角时空码（HDR 编码本来就在同一个 convert pass，不随 1X 关闭）")
@@ -637,6 +650,13 @@ check("df_report_windows_above_overlay(ovl);" in s070,
       "070: assert_topmost 里调用")
 check("now > hb + 500" in sprod and "df_present_credit_wait" in sprod,
       "producer: 没有 consumer 心跳时 credit 回压自动关闭（只跑游戏不会被拖慢）")
+# v0.1.194：限帧器只有一条推进规则 —— 等待路径和零等待快路径都做 `s_next += tick`。
+# 曾经等待路径是 `s_next = now + tick`（0.179 残留），把唤醒过冲折进下一拍、限速稳态
+# 因此被系统性压到 C/k 之下。这里锁住"两路径一致"，防止再被改回。
+check("if (have_grid) { s_next = df_qpc_ticks() + tick; }" not in sprod,
+      "producer: 等待路径不再用 s_next = now + tick（限帧器必须绝对累加）")
+check("s_next += tick;" in sprod and "now_done" in sprod,
+      "producer: 两条路径共用 s_next += tick（累加 + 迟到 clamp）")
 
 print("\n== T. v0.1.86（R84）：没有 consumer 时 Present 钩子纯透传（归因用） ==")
 # 实测：DLL 全关 + 真 nvngx → 不闪。说明闪与我们注入的东西相关。这一版把"没有 consumer"
@@ -777,124 +797,40 @@ check("ResizeBuffers allows ALLOW_TEARING" in shook and
       "if (((desc.Flags ^ flags) & ~tear) == 0" in shook,
       "keep_flags: 允许 ALLOW_TEARING 位变化（其余位仍钉住）")
 
-print("\n== G. v0.1.67（R64）：k-pin 的迟滞（边界抖动不再翻档） ==")
+print("\n== G. v0.1.114：唯一的档位核（自由样本 + 非对称迟滞） ==")
 
-# 探针单次噪声 37–43（±8%），k=3/4 的边界在 f_cap≈34.3。纯 round 会在边界来回翻；
-# 这里要求 want 越过 (k±0.5±band) 才换档。
-def k_pin_pick(want, k_prev, kmin, kmax, band):
-    if not (want > 0.5):
-        return k_prev if k_prev >= kmin else kmin
-    nearest = int(want + 0.5)
-    nearest = max(kmin, min(kmax, nearest))
-    if k_prev < kmin or k_prev > kmax:
-        return nearest
-    if nearest == k_prev:
-        return k_prev
-    band = max(0.0, band)
-    if nearest > k_prev:
-        if want < k_prev + 0.5 + band:
-            return k_prev
-    else:
-        if want > k_prev - 0.5 - band:
-            return k_prev
-    return nearest
+# v0.1.160：档位 = ceil(out_min*C*w/1000)（040 df_k_from_w 的 Python 复述）。
+# 旧 gear_pick（level -> want=C/level + 非对称迟滞）已随决策核一起删除。
+def gear_from_w(w_ms, c=120.0, out_min=0.85, kmin=2, kmax=4):
+    import math
+    if not (w_ms > 0.5) or not (c > 1.0):
+        return kmin                      # 无样本 -> 最低档（与 C++ 一致）
+    k = math.ceil(out_min * c * w_ms / 1000.0)
+    return max(kmin, min(kmax, k))
 
-PICK_K = [
-    (3.07, 3, 2, 4, 0.15, 3),   # 实测稳态（f_cap 39.1）-> 保持 3
-    (3.60, 3, 2, 4, 0.15, 3),   # 边界内 -> 迟滞保住 3
-    (3.70, 3, 2, 4, 0.15, 4),   # 越过 3.65 -> 4
-    (2.40, 3, 2, 4, 0.15, 3),   # 下边界内 -> 保持 3
-    (2.30, 3, 2, 4, 0.15, 2),   # 越过 2.35 -> 2
-    (5.00, 3, 2, 4, 0.15, 4),   # 大于 kmax -> 4
-    (1.00, 3, 2, 4, 0.15, 2),   # 小于 kmin -> 2
-    (3.60, 3, 2, 4, 0.00, 4),   # band=0 -> 纯 round
-    (2.40, 3, 2, 4, 0.00, 2),
-    (3.40, 4, 2, 4, 0.15, 4),   # 从 4 降到 3 需 want <= 3.35 -> 保持 4
-    (3.30, 4, 2, 4, 0.15, 3),   # 越过 3.35 -> 3
-    (0.00, 3, 2, 4, 0.15, 3),   # 无测量 -> 保持
-    # band=0（默认）：纯 round，不损失输出
-    (3.60, 3, 2, 4, 0.00, 4),
-    (3.50, 3, 2, 4, 0.00, 4),
-    (3.49, 3, 2, 4, 0.00, 3),
-    (3.50, 4, 2, 4, 0.00, 4),
-    (3.49, 4, 2, 4, 0.00, 3),
-    (2.49, 3, 2, 4, 0.00, 2),
+# 真机锚点：97_vrrfill 实测 w（DLAA 25.0 / Quality 13.7~19.5 / 30fps 场景 33）
+GEAR = [
+    (13.7, 2),   # Quality 轻载
+    (11.5, 2),   # 启动 DLAA 第一次决策
+    (16.9, 2),   # Quality 稳态
+    (19.5, 2),   # 刚好在 x2 预算内（19.61）
+    (19.7, 3),   # 越过 x2 预算 -> x3
+    (25.0, 3),   # DLAA k=3
+    (29.3, 3),   # 刚好在 x3 预算内（29.41）
+    (33.0, 4),   # 30fps 场景 -> x4
+    (43.4, 4),   # 公式给 5，夹到 kmax=4
+    (0.0, 2),    # 无样本 -> kmin
 ]
-for want, kp, kmin, kmax, band, want_k in PICK_K:
-    got = k_pin_pick(want, kp, kmin, kmax, band)
-    check(got == want_k, "k_pin_pick(want=%.2f,k=%d,band=%.2f) -> %d（期望 %d）"
-          % (want, kp, band, got, want_k))
-check("static inline UINT df_k_pin_pick(" in s040,
-      "df_k_pin_pick 在 040（纯函数，可离线编译）")
-check("static double    g_df_k_pin_band = 0.0;" in s040,
-      "040: 迟滞默认关（band=0 = 纯 round，不牺牲输出；--df-k-pin-band 仅用于 A/B）")
-check("static uint32_t  g_df_probe_starts" in s040 and
-      "static uint32_t  g_df_k_pin_holds" in s040 and
-      "static uint32_t  g_df_probe_interval_ms" in s040,
-      "R64 的探针/迟滞计数器在 040")
-check('L"--df-k-pin-band="' in s160 and
-      "df_k_pin_pick(want, k, 2, kmax, g_df_k_pin_band)" in s160,
-      "160: k-pin 走迟滞函数（--df-k-pin-band=0 可退回纯 round）")
-check("now_ms < dwell_until" in s160 and "++g_df_k_pin_holds" in s160,
-      "160: k-pin 服从 dwell，并记录迟滞保住 k 的次数")
-check("const double frac = std::fabs(want_probe - std::floor(want_probe + 0.5));" in s160 and
-      "const bool near_boundary = (frac > 0.30);" in s160 and
-      "const ULONGLONG cap = 20000;" in s160,
-      "160: 探针退避改为边界感知（稳态 20 s，边界 8 s）")
-check("const UINT ttl_interval = (probe_interval_ms > 0) ? probe_interval_ms" in s160 and
-      "probe_ttl_ms = static_cast<ULONGLONG>(ttl_interval) + 15000;" in s160,
-      "160: f_cap 的 TTL 跟实际探针间隔（旧版用基准 8 s，退避后会过期）")
-check("(g_df_pace_idle == 0)" in s160,
-      "160: idle（菜单/加载）不探针")
-check('j.Int("K_probe_starts"' in s140 and 'j.Int("K_k_pin_holds"' in s140 and
-      'j.Int("K_probe_interval_ms"' in s140 and 'j.Num("K_f_cap_age_ms"' in s140,
-      "140: 探针调度/迟滞进入 metrics")
-
-if CXX is not None:
-    print("\n== H. 把 df_k_pin_pick 原文抽出来编译，逐例对照 ==")
-    start = s040.index("static inline UINT df_k_pin_pick(")
-    open_idx = s040.index("{", start)
-    depth = 0
-    end = None
-    for i in range(open_idx, len(s040)):
-        if s040[i] == "{":
-            depth += 1
-        elif s040[i] == "}":
-            depth -= 1
-            if depth == 0:
-                end = i + 1
-                break
-    fn = s040[start:end]
-    cases_k = [(w, kp, kmin, kmax, band) for w, kp, kmin, kmax, band, _ in PICK_K]
-    probe = """
-#include <cstdio>
-typedef unsigned int UINT;
-%s
-int main() {
-    const double cases[][5] = {
-%s
-    };
-    for (unsigned c = 0; c < sizeof(cases)/sizeof(cases[0]); ++c) {
-        printf("%%u\\n", df_k_pin_pick(cases[c][0], (UINT)cases[c][1],
-               (UINT)cases[c][2], (UINT)cases[c][3], cases[c][4]));
-    }
-    return 0;
-}
-""" % (fn, ",\n".join("        {%.17g, %.1f, %.1f, %.1f, %.17g}" % t for t in cases_k))
-    with tempfile.TemporaryDirectory() as td:
-        srcf = os.path.join(td, "kpin.cpp")
-        exe = os.path.join(td, "kpin.exe" if os.name == "nt" else "kpin.out")
-        open(srcf, "w", encoding="utf-8").write(probe)
-        r = subprocess.run([CXX, "-O0", "-std=c++17", srcf, "-o", exe],
-                           capture_output=True, text=True)
-        if r.returncode != 0:
-            check(False, "df_k_pin_pick 编译失败：%s"
-                  % (r.stderr.strip().splitlines()[-3:] or ""))
-        else:
-            out = subprocess.run([exe], capture_output=True, text=True).stdout.split()
-            got = [int(x) for x in out]
-            want = [k_pin_pick(*c) for c in cases_k]
-            check(got == want, "C++ 与 Python 逐例一致（%d 例）" % len(want))
+for w_ms, want_k in GEAR:
+    got = gear_from_w(w_ms)
+    check(got == want_k, "w=%.1fms -> k=%d（期望 %d）" % (w_ms, got, want_k))
+check("static inline UINT df_k_from_w" in s040 and
+      "df_k_feasible" not in s040,
+      "决策核在 040（df_k_from_w，纯函数，可离线编译）")
+check("probe_decide_value" not in s160 and "probe_ttl_ms" not in s160,
+      "探针不再测量（读数/TTL 已删除）")
+check("probe_until" not in s160 and "K_cap_free_n" not in s140,
+      "探针与自由样本环已整体删除（0.1.137：决策只读 w）")
 
 print("\n%d checks, %d failure(s)" % (checks, fails))
 sys.exit(1 if fails else 0)

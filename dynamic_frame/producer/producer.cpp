@@ -17,6 +17,7 @@
 // ============================================================================
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <timeapi.h>   // v0.1.192: timeBeginPeriod（RTSS 式限帧器的定时器分辨率）
 #include <d3d12.h>
 #include <dxgi1_6.h>
 
@@ -5102,9 +5103,68 @@ static void df_ack_event_reopen()
     g_df_ack_tried = false;
 }
 
+// v0.1.193：**精确等待**（移植 OptiScaler `ll_util.h::eepy` 的做法）。
+//
+// OptiScaler 的 FpsLimiter 只做两件事：绝对累加 `next += interval`（迟到就重同步），
+// 以及用"高分辨率 waitable timer + 末段忙等 + 残差补偿"来睡。
+// 这比自己拼 timeBeginPeriod + Sleep 精确得多（timer 误差 ~0.5 ms，残差再忙等吃掉），
+// 而我们的 x2 场景（原生 88 fps 被限到 60）正是**全程依赖这份精度**。
+static HANDLE df_hr_timer()
+{
+    static HANDLE s_timer = CreateWaitableTimerExW(
+        nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+    return s_timer;
+}
+
+static void df_busy_until(uint64_t target_qpc)
+{
+    while (df_qpc_ticks() < target_qpc) { YieldProcessor(); }
+}
+
+static void df_wait_until_qpc(uint64_t target_qpc)
+{
+    if (target_qpc == 0ull) { return; }
+    const uint64_t freq = (g_qpc_freq != 0ull) ? g_qpc_freq : 10000000ull;
+    const uint64_t now = df_qpc_ticks();
+    if (now >= target_qpc) { return; }
+    uint64_t delta_ns = (target_qpc - now) * 1000000000ull / freq;
+    const uint64_t spin_ns = 2000000ull;              // 末段 2 ms 忙等（与 OptiScaler 一致）
+    if (delta_ns > spin_ns) {
+        const HANDLE t = df_hr_timer();
+        if (t != nullptr) {
+            LARGE_INTEGER due{};
+            due.QuadPart = -static_cast<LONGLONG>((delta_ns - spin_ns) / 100ull);
+            if (SetWaitableTimerEx(t, &due, 0, nullptr, nullptr, nullptr, 0)) {
+                WaitForSingleObject(t, 20);
+            }
+        }
+    }
+    df_busy_until(target_qpc);                        // 残差忙等补偿
+}
+
 static void df_present_credit_wait(mgpu::SharedControl* c)
 {
     if (c == nullptr) { return; }
+    // v0.1.194：**限帧器真实发布间隔**（CPU QPC，相邻两次 credit 调用）。
+    // `K_cap_period_ms` 取的是 GPU present 时间戳，≈ I_game（游戏自身节奏），
+    // 不能证明限帧器；这里才是限帧器真正的输出速率（log 里的 acc_p50/acc_p90）。
+    static uint64_t s_acc[64] = {};
+    static uint32_t s_acc_n = 0u, s_acc_i = 0u;
+    static uint64_t s_acc_last = 0ull;
+    {
+        const uint64_t n = static_cast<uint64_t>(df_qpc_ticks());
+        if (s_acc_last != 0ull && n > s_acc_last) {
+            s_acc[s_acc_i] = n - s_acc_last;
+            s_acc_i = (s_acc_i + 1u) & 63u;
+            if (s_acc_n < 64u) { ++s_acc_n; }
+        }
+        s_acc_last = n;
+    }
+    // v0.1.192：提高系统定时器分辨率（RTSS 也这么做），让 Sleep(1) 真正 ≈1 ms
+    {
+        static bool s_tbp = false;
+        if (!s_tbp) { s_tbp = true; timeBeginPeriod(1); }
+    }
     if ((c->df_caps & mgpu::kDfCapBackpressure) == 0) { return; }
     if ((c->df_flags & mgpu::kDfFlagBackpressure) == 0) { return; }
     // Only credit a session both sides agree on: the consumer writes its df_* state
@@ -5135,104 +5195,300 @@ static void df_present_credit_wait(mgpu::SharedControl* c)
     // rest pass untouched. Same throughput, no drops, no publication gaps - and the wait
     // is paid by ~3.6% of frames instead of ~49%. The consumer's slot_gate_drop() already
     // decimates if the producer still runs ahead (it did not need to: q = 40/41.5 = 0.964).
-    uint32_t rate_out_hz = 0, rate_k = 0;
-    if (sy_ok) { rate_out_hz = g_df_sync->target_out; rate_k = g_df_sync->k; }
-    if (rate_out_hz == 0) { rate_out_hz = static_cast<uint32_t>(c->df_target_out); }
-    if (rate_k == 0) { rate_k = static_cast<uint32_t>(c->df_k); }
-    if (rate_out_hz < 30 || rate_k < 2) {
-        // Startup (or a controller that has not run yet): `df_k` is only written by the
-        // C-target controller, so pacing on it here would disable the credit entirely and
-        // let the producer run free - which is what deadlocked the 03:20 df_09 run
-        // (pending 10, k never set, F_xn 1.0). Pace by DEPTH until k exists; that is the
-        // behaviour the credit had before rate pacing, and it only runs for a few seconds.
-        uint64_t tgt = c->df_queue_target ? c->df_queue_target : 2;
-        if (sy_ok && g_df_sync->queue_target != 0) { tgt = g_df_sync->queue_target; }
-        if (tgt > 4) { tgt = 4; }
-        if (!(g_pub_seq > presented() && (g_pub_seq - presented()) > tgt)) { return; }
-        ++g_df_wait_calls;
-        const ULONGLONG t_end = now + 32;      // never spin longer than one 30 fps frame
-        const HANDLE ev0 = df_ack_event();
-        while (g_pub_seq > presented() && (g_pub_seq - presented()) > tgt &&
-               GetTickCount64() < t_end) {
-            if (ev0 != nullptr) { WaitForSingleObject(ev0, 8); } else { Sleep(1); }
+    // v0.1.118：**面板网格是主时钟**，槽位信用降级为安全边界。
+    //
+    // 117 的教训（96_cap 实测）：
+    //   · 能力 72 > 预算 60 时，ack 按 145/s 前进 -> 输出 145 > 面板 120（超供/抖动）；
+    //   · 消费者停顿时 ack 停在 5/s -> 我们用 200 ms 安全阀兜底 -> 游戏被冻到 5 fps。
+    // 所以速率不能由"消费确认"定义，只能由**面板**定义：
+    //     due = phase + n x (k x qpc_period)      绝对网格，零漂移、相位锁在 vblank
+    //     落后 > 2 拍 -> 重锚到下一个网格点（绝不补账）
+    //     等待上限 = 2 拍（有网格）或 70 ms（无网格）；槽位仍是硬边界
+    // v0.1.159：**移除 0.122 的 Little 定律"安全容量"**。
+    //
+    // 它的注释写着"速率由面板网格负责，这个数在稳态永远不该生效；只防跑飞/覆盖槽位"。
+    // 但真机（00:20 那轮）`K_pending == K_pace_inflight_max == 6` —— **它成了唯一**
+    // 限定输入速率的东西，把 credit 网格（k·vblank = 16.67 ms）整个绕过：
+    //
+    //     消费者 ack 慢（=它 present 一批的时长）
+    //        -> inflight 顶到上限 -> 生产者不能发布
+    //        -> 实际输入间隔变长
+    //        -> XeFG 按"实测输入间隔"摊帧 -> present 更慢 -> ack 更慢（自确认）
+    //
+    // 而按设计，执行链应该只有一件事：**credit 把渲染卡的输出限在 C/k，XeFG 无脑 x2**。
+    // 所以这里只保留**环容量**作为安全边界（ring-2，防覆盖），速率由网格唯一决定。
+    // 消费者偶尔慢一拍时由环吸收；真的长期跟不上，才由 slot gate 丢帧（既有的安全阀）。
+    uint32_t slots = 3u;
+    if (ring_slots() > 4u) { slots = ring_slots() - 2u; }
+
+    uint32_t kk = 0u;
+    uint64_t per_qpc = 0ull, phase_qpc = 0ull;
+    uint32_t pgen = 0u;
+    uint32_t pstate = mgpu::kDfStateRun;
+    bool     pace_valid = false;
+    if (sy_ok) {
+        kk = g_df_sync->k;
+        if (g_df_sync->pace.valid == mgpu::kDfPaceClockValid) {
+            // v0.1.173：**(state, k, period, phase) 同一次 gen 双读**。
+            // 之前 k 在 DfSync 根上单独写、state 在另一处写，换档那一拍可能读到
+            // "新 state + 旧 k"，于是用旧倍率跑一个网格 tick。
+            const uint32_t pg0 = g_df_sync->pace.gen;
+            const uint32_t pk  = g_df_sync->pace.k;
+            const uint32_t ps  = g_df_sync->pace.state;
+            const uint64_t pp  = g_df_sync->pace.qpc_period;
+            const uint64_t ph  = g_df_sync->pace.qpc_phase;
+            pgen = g_df_sync->pace.gen;
+            if (pg0 == pgen) {
+                per_qpc   = pp;
+                phase_qpc = ph;
+                pstate    = ps;
+                pace_valid = true;
+                if (pk >= 1u) { kk = pk; }
+            }
+            if (g_df_sync->pace.k_target != 0u) { kk = g_df_sync->pace.k_target; }
         }
+    }
+    if (g_qpc_freq == 0ull) {
+        LARGE_INTEGER fq{};
+        if (QueryPerformanceFrequency(&fq)) {
+            g_qpc_freq = static_cast<uint64_t>(fq.QuadPart);
+        }
+    }
+    // v0.1.119：周期必须落在 [2 ms, 50 ms] 才可信（撕裂读/异常值会把一拍算成 490 ms，
+    // 直接把游戏冻住 —— 96_cap 实测）。超出范围就当没有网格。
+    // v0.1.171：**网格周期在渲染卡本地推导**，不读面板、不读 DWM。
+    //
+    // 用户的原则：决策点已经给出 k，消费者又给出了面板的**最大**刷新率，那么
+    //   供给速率 = refresh / k     （每帧间隔 = k · (1/refresh)）
+    // 这是纯常数，与 VRR 当下在做什么无关 —— 面板不能反过来决定渲染卡的供给。
+    // 所以这里直接用 `per = freq / refresh_hz` 覆盖消费者送来的 qpc_period
+    //（那个值历史上被 DWM 的"当前刷新率"污染过：117 Hz、60 Hz 都出现过）。
+    if (sy_ok && g_qpc_freq != 0ull) {
+        const uint32_t rhz = g_df_sync->pace.refresh_hz;
+        if (rhz >= 20u && rhz <= 500u) {
+            const uint64_t local_per = g_qpc_freq / static_cast<uint64_t>(rhz);
+            if (local_per != per_qpc) {
+                static uint64_t s_told_local = 0ull;
+                if (s_told_local != local_per) {
+                    s_told_local = local_per;
+                    logf("df pace: grid from local constants - refresh=%u Hz per=%llu us"
+                         " (ignoring DWM %llu us)\n",
+                         rhz,
+                         static_cast<unsigned long long>(local_per * 1000000ull / g_qpc_freq),
+                         static_cast<unsigned long long>(per_qpc * 1000000ull / g_qpc_freq));
+                }
+            }
+            per_qpc = local_per;
+            if (phase_qpc != 0ull) {
+                // 相位只用于对齐；period 变了就重锚（下面 have_grid 的重锚也会兜住）。
+            }
+        }
+    }
+    bool per_ok = (per_qpc != 0ull && g_qpc_freq != 0ull);
+    if (per_ok) {
+        const uint64_t lo = g_qpc_freq / 500ull;      // 2 ms
+        const uint64_t hi = g_qpc_freq / 20ull;       // 50 ms
+        if (per_qpc < lo || per_qpc > hi) { per_ok = false; }
+    }
+    // v0.1.179：**纯限速器（leaky bucket）**，没有网格、没有相位、没有累积。
+    //
+    // 用户对反压的定义：k 确定后，反压只做一件事 —— 让渲染卡的输出**不超过 C/k**，
+    // 不去规定输出本身的间隔。等价于：两帧之间至少间隔 tick，多出来的时间不管。
+    //   · 游戏比 C/k 快  -> 被限到恰好 tick（这就是自动限帧）
+    //   · 游戏比 C/k 慢  -> **完全不干预**，间隔就是游戏自己的
+    // 旧实现用"绝对网格 s_due"：错过一拍就把相位留在过去，于是出现 33.3 ms 的空洞
+    // 和追赶；正确性上它是"要求"而不是"上限"，与反压的定义不符。
+    static uint64_t s_next = 0ull;
+    static uint32_t s_pgen = 0u;
+    static uint32_t s_sgen = 0u;        // v0.1.127：换档世代（消费者 pace.shift_gen）
+    // v0.1.194：重锚只看"参数是否真的变了"。pace.gen 每 500 ms 无条件自增，
+    // 拿它清 s_next 会让限帧器每 500 ms 放松一次（仿真：60 目标 -> 62fps 过供）。
+    static uint32_t s_k_seen = 0u;
+    static uint64_t s_per_seen = 0ull;
+    const bool have_grid = (per_ok && kk >= 1u);
+    // 网格 = **整数个 vblank**（k · vblank）。这是面板的量子，也是唯一能让
+    // XeFG 把一批 k 帧铺满整数 vblank 的形式。
+    // v0.1.155 曾把它抬到 `max(k·vblank, work)`，结果 k=2 时网格变成 2.15 个 vblank
+    // → 一批只能铺 2 或 3 → "2,3,2,3" 交替 → 输出 120/80 摆、渲染卡占用 55%/85% 跳
+    // （00:09 那轮）。**网格不允许非整数 vblank**，已撤回。
+    // 若 work 真的超过 k·vblank，那是"这一档装不下"的信息，属于决策（k 只能由 w 决定），
+    // 不该由执行器偷偷改网格。
+    const uint64_t tick = have_grid ? (per_qpc * static_cast<uint64_t>(kk)) : 0ull;
+    const uint64_t nowq = static_cast<uint64_t>(df_qpc_ticks());
+    if (have_grid) {
+        const uint32_t sgen = (sy_ok && g_df_sync->pace.valid == mgpu::kDfPaceClockValid)
+                                  ? g_df_sync->pace.shift_gen : 0u;
+        // v0.1.194：**只有真参数/世代变化才重锚**（kk / per / shift_gen）。
+        // 不再因 pace.gen（每 500 ms 自增）清 s_next —— 否则限帧器每 0.5 s 被放开一次。
+        if (sgen != s_sgen || kk != s_k_seen || per_qpc != s_per_seen) {
+            s_sgen = sgen;
+            s_k_seen = kk;
+            s_per_seen = per_qpc;
+            s_pgen = pgen;
+            s_next = 0ull;                     // 参数变了：重新开始计时
+        }
+    }
+
+    auto inflight_now = [&]() -> uint64_t {
+        return (g_pub_seq > presented()) ? (g_pub_seq - presented()) : 0ull;
+    };
+    const bool near_overflow = (ring_slots() > 2) &&
+                               (inflight_now() + 2ull > ring_slots());
+
+    // v0.1.167：**启动豁免只给开头几帧**。
+    //
+    // 旧写法 `presented()==0 || inflight_now()==0` 把"消费者把所有帧都 ack 了"也当成
+    // 启动豁免 —— 而 0.1.166 改成"空拍跳过、有多少交多少"之后，消费者一拿到帧就立刻
+    // 上屏并 ack，于是 inflight 每帧都会瞬间回到 0，生产者**每帧都走这条豁免分支**，
+    // 网格被完全旁路：
+    //   真机（02:00 那轮）I_game_ms p50 = 14.13 ms（= 70.8/s），而网格是 16.667（60/s）
+    //   -> 输入过供 18% -> 队列溢出 / I_arr_drops 2~6 每窗 -> out_vb 4 vb（27% 的批）
+    // 这就是"表现异常"的全部原因：不是补/不补帧，而是 credit 网格失效了。
+    //
+    // 现在：豁免只覆盖启动的头几帧（presented 还没建立起来时），之后一律走网格。
+    // v0.1.170：**豁免按"时态"判，不按帧号/ack 时间猜**。
+    //
+    // 消费者已经通过 `pace.state` 告诉我们它现在处于哪个时态（0=RUN 1=MEASURE 2=1X）。
+    //   · 1X / MEASURE（还没进入持续态）-> 绝不等待：这段的发布是给配对用的，
+    //     一等待就会让 colour/marker 落后几十帧，pairing 永远 no_slot，FG 起不来。
+    //     （0.167/0.169 的两次收窄都是这样把 FG 饿死的：marker 落后 800~3700 ms。）
+    //   · RUN -> 走网格（否则 0.166 的输入过供 18% 会回来）。
+    // 只有"pace 时钟有效 且 消费者明确在 RUN"时才让网格限速；其它情况一律豁免
+    // （未知时态也豁免 —— 宁可少限一帧，也不能让配对起不来）。
+    // v0.1.187：**消费者心跳门**。
+    //
+    // 真机（07:41 那轮）：末尾 `frame_published` 冻在 2369，而 marker 已到 2400
+    // （游戏还在渲染、只是被我们的 credit 拦住）→ 发布停止 → 配对永远 no_slot → 1X 卡死。
+    // 原因：`presented()` 不再前进（消费者停在 1X / present 卡住），而 state 可能是**上一拍**
+    // 发布的 RUN（500 ms 才更新一次），于是 `iq >= slots` 把我们自己锁住。
+    // 老版本（0.119）有这条心跳门，后来被当成"启动豁免"一起删掉了。
+    static uint64_t s_ack_seen = 0ull;
+    static uint64_t s_ack_qpc  = 0ull;
+    {
+        const uint64_t a = presented();
+        if (a != s_ack_seen) { s_ack_seen = a; s_ack_qpc = nowq; }
+    }
+    // v0.1.194：**`>` 改成 `>=`**。原来当 presented 在"这一帧"推进时 `s_ack_qpc = nowq`，
+    // 紧接着 `nowq > s_ack_qpc` 恒为假 —— 于是"消费者每帧都 ack（最健康的情况）"反而让
+    // ack_live 恒 false，限帧器被关掉（实测 df bp: ack=0 running=0，过供到 65/s）。
+    // 用 `>=` 后，同一帧 ack（差 0 < 200ms）也算活；只有真的 >200ms 没推进才失效。
+    const bool ack_live = (s_ack_qpc != 0ull && nowq >= s_ack_qpc &&
+                           (nowq - s_ack_qpc) < (g_qpc_freq / 5ull));   // 200 ms
+    const bool running = pace_valid && (pstate == mgpu::kDfStateRun) && ack_live;
+    // v0.1.194 diag：每 300 次信用调用打一行，直接暴露限帧器为什么"没在限速"。
+    // running=false => 走上面/下面的豁免早退 => 不等待 => 输入过供。四个子项哪个为 0 一目了然。
+    {
+        static UINT32 s_bp_diag = 0;
+        if (++s_bp_diag >= 300u) {
+            s_bp_diag = 0;
+            logf("df bp: pv=%d pstate=%u ack=%d running=%d grid=%d pres=%llu pend=%llu tick=%llu us\n",
+                 pace_valid ? 1 : 0, pstate, ack_live ? 1 : 0, running ? 1 : 0,
+                 have_grid ? 1 : 0,
+                 static_cast<unsigned long long>(presented()),
+                 static_cast<unsigned long long>(inflight_now()),
+                 static_cast<unsigned long long>(
+                     (g_qpc_freq != 0ull) ? (tick * 1000000ull / g_qpc_freq) : 0ull));
+        }
+    }
+    // v0.1.175：`s_due` 用 **max(due+tick, now)** 推进 —— 网格是"上限"不是"要求"。
+    //
+    // 真机（04:23 那轮）：网格 16.667，但游戏只能给 57~59 fps（I_game_ms p50 17.38），
+    // 于是 233 次 K_vrr_skips + 133 次 I_arr_drops，每个 skip 就是一个 3 vb 空洞
+    // （out_vb > k+0.5 = 21%）。原因是 `s_due += tick` 让**错过的拍留在过去**，
+    // 积压之后要么连发（追赶）要么丢帧。
+    // 现在：never schedule in the past —— 迟到的拍把相位推到"现在"，
+    // 游戏慢就自然变慢（面板跟着走），游戏快就被 tick 卡住（不超过 C/k）。
+    // 最小间隔判定：这一帧距离上一帧是否已经 >= tick。
+    auto rate_ok = [&]() -> bool {
+        if (!have_grid) { return true; }              // 没有网格 = 不限速
+        return (s_next == 0ull) || (nowq >= s_next);
+    };
+    auto accept = [&]() {
+        if (!have_grid) { return; }
+        // v0.1.192：**RTSS 式累加**：due += period（误差不漂移），迟到超过一拍才重同步。
+        // 旧写法 `now + tick` 会把每次等待的过冲写进下一拍，形成 16.67+0~2 ms 的抖动。
+        s_next += tick;
+        if (s_next < nowq) { s_next = nowq; }   // 迟到：不追赶（burst），只把相位推到现在
+    };
+    // v0.1.184：**`inflight_now()==0` 不能再当豁免**。
+    //
+    // 它意味着"消费者已经把在飞的帧全部 ack 完" —— 而我们的呈现变快之后这几乎每帧都成立，
+    // 于是每帧都走这条 return，**限速被完全旁路**：
+    //   真机（07:28 那轮，k=3）：I_game_ms = 24.67 ms（= 40.5 fps），而 tick = 25.0（= 40.0）
+    //   → 输出 3/0.02467 = **121.6 fps > 面板 120** → 每秒多出 1.6 帧被合成器丢弃
+    //   → "连续顿挫"就是这么来的（并不需要任何抖动源）。
+    // 现在：只有"消费者还没建立起来"（presented==0）或"不在 RUN 态"才豁免。
+    if (presented() == 0ull || !running) {
+        if (rate_ok()) { accept(); }
         return;
     }
-    const double rate_hz = static_cast<double>(rate_out_hz) / static_cast<double>(rate_k);
-    const double rate_tick_ms = 1000.0 / rate_hz;
-    static double s_tokens = 1.0;
-    static double s_tokens_ms = 0.0;          // v3.9/A17a：QPC 毫秒（原来 ULONGLONG 是 GetTickCount64）
-    const double now_q = df_qpc_ms2();
-    if (s_tokens_ms == 0.0) { s_tokens_ms = now_q; }
-    s_tokens += (now_q - s_tokens_ms) * rate_hz / 1000.0;
-    s_tokens_ms = now_q;
-    // v3/D6（2026-11-28）：深度门在场时把突发收紧到 1 帧 —— 两条准入策略（速率 bucket 与
-    // 深度上限）不再互相抵消；深度关着时保持旧的 2 帧突发。
-    const double burst_max = (sy_ok && g_df_sync->kernel_depth > 0) ? 1.0 : 2.0;
-    if (s_tokens > burst_max) { s_tokens = burst_max; }
-    // Keep the depth only as a diagnostic and as an absolute overflow guard: if the ring
-    // is one publication from wrapping, the token bucket is not allowed to say "go".
-    uint64_t pending = (g_pub_seq > presented()) ? (g_pub_seq - presented()) : 0;
 
-    // ---- 阶段 A（2026-11-28）：深度硬边界 -------------------------------------
-    // 速率发牌（下面的 token bucket）只保证"平均速率 = C/k"，允许积压 4-6 帧；实测
-    // 那是 100-150 ms 的输入延迟，是我们这边最大的延迟单项（第五轮 T1 估算 174 ms）。
-    // AMD 的 FI swapchain 把 app 的领先量钉在 1 帧（Present 等上一帧插值完成），这里
-    // 用同样的结构约束，不动速率：
-    //     --df-kernel-depth N  →  pending >= N 就不许再发布，等 presented_seq 前进
-    // 两者取更严。N=0（默认）保持旧行为。
-    {
-        const uint32_t kd = (sy_ok ? g_df_sync->kernel_depth : 0u);
-        if (kd > 0 && pending >= static_cast<uint64_t>(kd)) {
-            ++g_df_wait_calls;
-            const ULONGLONG t_end2 = now + 32;   // 不 spin 超过一个 30 fps 帧
-            const HANDLE ev2 = df_ack_event();
-            while (g_pub_seq > presented() &&
-                   (g_pub_seq - presented()) >= static_cast<uint64_t>(kd) &&
-                   GetTickCount64() < t_end2) {
-                if (ev2 != nullptr) { WaitForSingleObject(ev2, 4); } else { Sleep(1); }
-            }
-            pending = (g_pub_seq > presented()) ? (g_pub_seq - presented()) : 0;
-            static bool told_kd = false;
-            if (!told_kd) {
-                told_kd = true;
-                logf("df: kernel depth %u active (pending now %llu) - Present waits for the"
-                     " consumer instead of queueing ahead (stage A, latency)\n",
-                     kd, static_cast<unsigned long long>(pending));
-            }
-            if (pending >= static_cast<uint64_t>(kd)) { return; }
-        }
+    // 常规帧：网格已到点且有空槽 -> 零等待
+    if (rate_ok() && inflight_now() < slots && !near_overflow) {
+        accept();
+        return;
     }
-
-    const bool near_overflow = (ring_slots() > 2) && (pending + 2 > ring_slots());
-    if (s_tokens >= 1.0 && !near_overflow) { s_tokens -= 1.0; return; }
-
-    // How long until one token is available (at most one tick).
-    double budget = (1.0 - s_tokens) * rate_tick_ms + 4.0;
-    if (budget < 8.0) { budget = 8.0; }
-    if (budget > 2.0 * rate_tick_ms) { budget = 2.0 * rate_tick_ms; }
-    const double deadline = now_q + budget;      // v3.9/A17a：QPC 毫秒
 
     ++g_df_wait_calls;
     ++g_pace_waits;
-    static bool told = false;
-    if (!told) {
-        told = true;
-        logf("df: Present credit active (rate-paced: %.2f Hz = C/k, tick %.2f ms,"
-             " pending=%llu, budget=%.1fms)\n", rate_hz, rate_tick_ms,
-             static_cast<unsigned long long>(pending), budget);
+    // v0.1.180：**按原因计数**，并**彻底删掉 ack 等待**。
+    //   s_w_grid : 网格没到点（真正的限速，应该只在游戏比 C/k 快时出现）
+    //   s_w_slot : 环/容量（inflight/slots/near_overflow）
+    // 老版本（v0.1.9 的 token bucket）记录过：等待只应发生在 ~3.6% 的帧上；
+    // 现在实测 K_cap_wait_pct=100%、dfms 8.5 ms —— 说明等待来自容量/ack，不是限速。
+    static uint64_t s_w_grid = 0ull, s_w_slot = 0ull;
+    // v0.1.122：每 300 帧报一次网格状态（旧版只在 600 次等待时打，短跑根本不出现），
+    // 并在 grid 由 0 -> 1 时补一条 —— 这是排查"网格有没有接管"的唯一可靠信号。
+    {
+        static UINT32 s_frame_log = 0;
+        static int    s_last_grid = -1;
+        if (++s_frame_log >= 300u || s_last_grid != (have_grid ? 1 : 0)) {
+            s_frame_log = 0;
+            s_last_grid = have_grid ? 1 : 0;
+            uint64_t a50 = 0ull, a90 = 0ull;
+            if (s_acc_n >= 8u && g_qpc_freq != 0ull) {
+                uint64_t tmp[64];
+                for (uint32_t i = 0; i < s_acc_n; ++i) {
+                    tmp[i] = s_acc[i] * 1000000ull / g_qpc_freq;
+                }
+                for (uint32_t a = 1; a < s_acc_n; ++a) {
+                    uint64_t v = tmp[a]; uint32_t b = a;
+                    while (b > 0u && tmp[b - 1u] > v) { tmp[b] = tmp[b - 1u]; --b; }
+                    tmp[b] = v;
+                }
+                a50 = tmp[s_acc_n / 2u];
+                const uint32_t i90 = (s_acc_n * 9u / 10u < s_acc_n) ? (s_acc_n * 9u / 10u)
+                                                                    : (s_acc_n - 1u);
+                a90 = tmp[i90];
+            }
+            logf("df pace: grid=%d tick=%llu us per=%llu us k=%u slots=%u due_off=%lld us"
+                 " wait[grid=%llu slot=%llu] acc_p50=%llu us acc_p90=%llu us\n",
+                 have_grid ? 1 : 0,
+                 static_cast<unsigned long long>(
+                     (g_qpc_freq != 0ull) ? (tick * 1000000ull / g_qpc_freq) : 0ull),
+                 static_cast<unsigned long long>(
+                     (g_qpc_freq != 0ull) ? (per_qpc * 1000000ull / g_qpc_freq) : 0ull),
+                 kk, slots,
+                 static_cast<long long>(
+                     (s_next != 0ull && nowq != 0ull && g_qpc_freq != 0ull)
+                         ? ((static_cast<long long>(s_next) - static_cast<long long>(nowq)) *
+                            1000000ll / static_cast<long long>(g_qpc_freq)) : 0ll),
+                 static_cast<unsigned long long>(s_w_grid),
+                 static_cast<unsigned long long>(s_w_slot),
+                 static_cast<unsigned long long>(a50),
+                 static_cast<unsigned long long>(a90));
+        }
+    }
+    static bool told_slot = false;
+    if (!told_slot) {
+        told_slot = true;
+        logf("df: Present credit = %s (%u slots, grid %llu us): the panel paces the game"
+             " (rate = C/k is a consequence, not an integral)\n",
+             have_grid ? "PANEL GRID + slot safety" : "SLOT credit only", slots,
+             static_cast<unsigned long long>(
+                 have_grid ? (tick * 1000000ull / g_qpc_freq) : 0ull));
     }
 
-    // Two-phase wait. A Sleep(1) poll here is the only millisecond-scale hop in the whole
-    // control plane, and it runs on the TITLE'S PRESENT THREAD: the 1-2 ms scheduler
-    // quantum (occasionally much worse) lands directly on the game's frame time and then
-    // gets measured back as "the game is slow".
-    //
-    //   phase 1: spin ~120 us. The consumer normally presents within a few tens of us of
-    //            our request, so the credit lands without a kernel transition at all.
-    //   phase 2: block on the ack event until the deadline (us wake-up, no polling).
-    //
-    // A lost SetEvent is harmless (auto-reset): every wake re-reads the counter.
     const ULONGLONG t_wait0 = GetTickCount64();
     LARGE_INTEGER q0{}, qn{};
     QueryPerformanceCounter(&q0);
@@ -5243,44 +5499,69 @@ static void df_present_credit_wait(mgpu::SharedControl* c)
     }
     const HANDLE ack = df_ack_event();
     bool timed_out = false;
+    double cap_ms = have_grid
+        ? (2.0 * static_cast<double>(tick) * 1000.0 / static_cast<double>(g_qpc_freq))
+        : 25.0;
+    if (cap_ms > 50.0) { cap_ms = 50.0; }
+    // v0.1.121：没有网格时（pace 还没发布/被合法性检查挡掉）不要死等 —— 25 ms 已经
+    // 超过一个 30 fps 批周期的一半，继续等只会把游戏拖进 11–21 fps。
+    const ULONGLONG t_end = t_wait0 + static_cast<ULONGLONG>(cap_ms) + 2ull;
+    bool counted = false;
     for (;;) {
-        const double now2 = df_qpc_ms2();
-        // Token check replaces the old depth check: wait only until the bucket refills.
-        const double accrued = s_tokens + (now2 - s_tokens_ms) * rate_hz / 1000.0;
-        if (accrued >= 1.0) {
-            s_tokens = accrued - 1.0;
-            if (s_tokens > burst_max) { s_tokens = burst_max; }
-            s_tokens_ms = now2;
-            break;
+        const uint64_t iq = inflight_now();
+        if (iq > g_df_pending_max) { g_df_pending_max = iq; }
+        const bool grid_ok = (!have_grid) ||
+                             (static_cast<uint64_t>(df_qpc_ticks()) >=
+                              ((s_next == 0ull) ? 1ull : s_next));
+        if (grid_ok && iq < slots && !near_overflow) { break; }
+        if (!counted) {                       // v0.1.181：每次等待只记一次（不是每次自旋）
+            counted = true;
+            if (grid_ok) { ++s_w_slot; } else { ++s_w_grid; }
         }
-        const uint64_t p = (g_pub_seq > presented()) ? (g_pub_seq - presented()) : 0;
-        if (p > g_df_pending_max) { g_df_pending_max = p; }
-        if (now2 >= deadline) {
-            s_tokens = accrued;           // keep what accrued; do not lose the frame
-            s_tokens_ms = now2;
+        if (GetTickCount64() >= t_end) {
             ++c->df_bp_timeout;
             ++g_df_timeouts;
             timed_out = true;
             static unsigned told_timeout = 0;
             if (told_timeout++ < 5) {
-                logf("df: Present credit timeout pending=%llu rate=%.2f Hz (no token)\n",
-                     static_cast<unsigned long long>((g_pub_seq > presented())
-                                                     ? (g_pub_seq - presented()) : 0),
-                     rate_hz);
+                logf("df: Present credit timeout pending=%llu slots=%u grid=%d (cap %.0f ms)\n",
+                     static_cast<unsigned long long>(iq), slots, have_grid ? 1 : 0, cap_ms);
             }
             break;
         }
+        // v0.1.191：**按"剩余时间"决定自旋还是让出**。
+        //
+        // 旧写法是"前 120 µs 自旋、之后一律 Sleep(0)" —— 而 Sleep(0) 的让出粒度受调度影响，
+        // 实测会过冲 0.5–2 ms；过冲又直接写进 `s_next = now + tick`，于是
+        //   x2（原生 88 fps、一直被限到 60）时输入间隔变成 16.67 + 0~2 ms 的抖动
+        //   → 库按 2.0~2.1 vb 摊 2 帧 → 偶尔 3 vb → 就是你看到的"x2 一直卡"。
+        // 现在：距目标 ≤1.5 ms 纯自旋，其它时间 Sleep(0)：间隔能稳在 ±50 µs。
         QueryPerformanceCounter(&qn);
-        const double spin_us = (g_qpc_freq != 0)
-            ? (1e6 * static_cast<double>(qn.QuadPart - q0.QuadPart) /
-               static_cast<double>(g_qpc_freq)) : 1e6;
-        if (spin_us < 120.0) { YieldProcessor(); continue; }
-        const double left_ms = deadline - now2;
-        if (ack != nullptr) {
-            WaitForSingleObject(ack, static_cast<DWORD>(left_ms > 1.0 ? left_ms : 1.0));
+        const double now_us = (g_qpc_freq != 0)
+            ? (1e6 * static_cast<double>(qn.QuadPart) / static_cast<double>(g_qpc_freq)) : 0.0;
+        const double target_us = (s_next != 0ull && g_qpc_freq != 0ull)
+            ? (1e6 * static_cast<double>(s_next) / static_cast<double>(g_qpc_freq)) : 0.0;
+        (void)now_us;
+        (void)ack;
+        if (!grid_ok) {
+            // v0.1.193：网格未到 -> 用 eepy 式精确等待（timer + 末段忙等 + 残差）
+            df_wait_until_qpc((s_next == 0ull) ? 1ull : s_next);
         } else {
-            Sleep(1);
+            Sleep(0);          // 容量条件：让出即可（实测从不发生）
         }
+    }
+    // 等待结束：**按 tick 累加推进**（与零等待快路径的 accept() 同一规则）。
+    //
+    // v0.1.194：这里原先写的是 `s_next = now + tick`（0.179 的"重同步"残留），
+    // 而快路径 accept() 早就是 `s_next += tick`（0.192 的 RTSS 式绝对累加）。真正限速
+    // （游戏比 C/k 快，如 x2 原生 88→60）时走的**正是这条等待路径**，于是"绝对累加、
+    // 误差不漂移"被绕过：每帧的唤醒过冲/循环开销都被折进下一拍，平均输入间隔 ≈ tick+ε，
+    // 输出被系统性压到 C/k 之下一点点。限帧器只有一条语义——累加，迟到才把相位推到
+    // 现在、绝不追赶（clamp 保证不会把错过的拍留在过去）。
+    if (have_grid) {
+        s_next += tick;
+        const uint64_t now_done = df_qpc_ticks();
+        if (s_next < now_done) { s_next = now_done; }
     }
 
     {
@@ -5660,6 +5941,8 @@ extern "C" __declspec(dllexport) int __cdecl MgpuProducerStart(const void* fg_ap
 // 失败时静默禁用（present 路径绝不能因此出错）。
 // ============================================================================
 namespace {
+// v0.1.140：时间戳**装配槽**数（与 8 个提交槽解耦）。见 DfGpuTs::begin_ts 的注释。
+const UINT32 kGtsSlots = 64u;
 struct DfGpuTs {
     Microsoft::WRL::ComPtr<ID3D12QueryHeap>           heap;
     Microsoft::WRL::ComPtr<ID3D12Resource>            buf;
@@ -5677,8 +5960,82 @@ struct DfGpuTs {
     UINT64 sp[8] = {};
     UINT   sp_n = 0;
     UINT   sp_i = 0;
+    // ---- v0.1.99: 能力区间（帧首/帧尾成对时间戳 + 1 s 窗口）-------------------
+    // kind/fid 与 fv[] 同槽：GPU 完成、fv 可见时，kind/fid 一定已经写好（先写它们、
+    // 最后写 fv）。两个入口（帧首 ECL 线程 / Present 线程）用 g_gts_lock 串行化。
+    UINT8  kind[8] = {};        // 1 = frame begin, 2 = endw, 3 = present（**提交槽**，8 个在飞查询）
+    UINT32 fid[8] = {};         // 这一槽属于哪一帧
+    // v0.1.140：**装配槽与提交槽解耦，8 -> 64**。
+    //   0.1.134-0.1.139 用 `fid & 7` 装配。真机实测（07:12 那轮 97_vrrfill）：
+    //     `df gts: drop fid=9 begin=…539266560 endw=…396406272` -> begin 比 endw 晚
+    //     **142.9 ms**，而那一刻输入帧间隔 17.9 ms -> 正好 **8 帧**。
+    //   也就是 GPU 队列把 CPU 甩开 8 帧（k=3、79% 占用的正常深度），
+    //   同一槽被 fid+8 的 begin 覆写，`endw<=begin` 恒成立 -> 三元组被丢。
+    //   代价：bad_order 5619/6599 = **85% 的帧采不到 w**，于是
+    //     生产者 64 帧环要 8 倍时间才刷新、发布门 `win_n>=16` 有时 11 s 不满足
+    //     -> 消费者 cap 快照过期 -> `no-w` -> 决策失明（真机表现为"菜单/切画质后
+    //     很长一段时间停在错误档位"）。
+    //   64 槽 = 1.3 s @50 fps 的余量，远超实测的 8 帧滞后。
+    static const UINT32 kGtsSlots = 64u;
+    UINT64 begin_ts[kGtsSlots] = {};
+    UINT8  have_b[kGtsSlots] = {};
+    // v0.1.140：**每个槽记住它属于哪一帧**。三个标记来自不同 harvest 批次时，
+    // `begin/fid + endw/fid-1` 那种"跨帧拼接"能骗过 `endw>begin`（会得到 8 倍
+    // 周期的假样本）—— 只有 fid 三者相等才是同一帧的三个标记。
+    UINT32 bfid[kGtsSlots] = {};
+    UINT32 wfid[kGtsSlots] = {};
+    UINT32 pfid[kGtsSlots] = {};
+    UINT32 frame_id = 0;
+    UINT32 cur_fid = 0;
+    UINT32 last_fid = 0;        // 上一帧的 fid（要求连续，丢了样本不污染 period）
+
+    bool   frame_open = false;
+    UINT32 win_busy[64] = {};   // 每帧 GPU 忙时（µs）
+    UINT32 win_period[64] = {}; // 每帧交付间隔（µs）
+    UINT32 win_n = 0;
+    UINT32 win_i = 0;
+    // v0.1.104：credit **未绑定**的帧单独进一个环（与 k 无关，无塑形）。
+    // v0.1.116：三个标记成一组 -> work（纯工作）/ wait（我们加的等待）/ outside。
+    UINT64 endw_ts[kGtsSlots] = {};      // 2 = Present 入口、任何等待之前
+    UINT64 pres_ts[kGtsSlots] = {};      // 3 = 等待之后（真正的 Present 时刻）
+    UINT8  have_w[kGtsSlots] = {};
+    UINT8  have_p[kGtsSlots] = {};
+    UINT64 prev_pres_ts = 0;     // period 的基准（present，而不是工作结束）
+    UINT32 pend_fid = 0;         // end_work 写过、present 还没用的 fid
+    UINT32 win_work[64] = {};
+    UINT32 win_wait[64] = {};
+    UINT32 win_out[64] = {};
+    UINT32 win_w_n = 0;
+    UINT32 win_w_i = 0;
+    UINT32 k_meas = 0;          // throttled 环对应的 credit k（k 变即清空）
+    UINT64 k_since_ms = 0;
+    UINT32 cnt_frames = 0;      // 本次发布窗内的帧数
+    UINT32 cnt_wait = 0;        // 其中 credit 在等待（我们在节流）的帧数
+    UINT32 cnt_backlog = 0;     // 其中队列有积压（GPU 饱和）的帧数
+    UINT64 next_pub_ms = 0;
+    UINT32 pub_gen = 0;
+    // v0.1.117b：诊断计数器（每条标记各一个 + 三元组成组数）
+    UINT32 cnt_b = 0, cnt_w = 0, cnt_p = 0, cnt_triple = 0;
+    // v0.1.135：三元组被丢弃的原因计数（0.1.134 真机出现过 triples 永久停摆，
+    // 而 b/w/p 继续增长 —— 说明每一帧都在下面这两个分支里被丢掉）。
+    UINT32 cnt_bad_order = 0;    // endw<=begin 或 pres<endw（时间基准错乱）
+    UINT32 cnt_crossfid = 0;     // v0.1.140：三个槽的 fid 不一致（跨帧残片，拒绝）
+    // v0.1.147：消费者可以让环作废 —— `pace.shift_gen` 一变就重头攒样本。
+    // 没有它的话，"开菜单（k 不变）→ 关菜单"之后环里仍是**菜单前**的节流样本，
+    // 与新开的自由窗样本混在一起（22:04 那轮 `settled=3594ms` 的 w=13.6 就是这么来的）。
+    UINT32 shift_gen_seen = 0;
+    UINT32 cnt_noncontig = 0;    // fid 跳号（丢了一帧的标记）
 };
 DfGpuTs g_gts;
+// v0.1.104：本帧 Present 的 credit 等待（µs），由 MgpuProducerPresent 写。
+// 0 = 没等 -> 这一帧是**自由**样本（与 k 无关）。它只用于给能力样本分类。
+static UINT32 g_cap_last_wait_us = 0;
+// 帧首标记在游戏的 ECL 线程上、Present 标记在 Present 线程上：两者会并发改 g_gts。
+SRWLOCK g_gts_lock = SRWLOCK_INIT;
+// 同线程重入保护：df_gts_frame 提交 mini-list 时会再次进入 ECL 观察者；如果这一帧
+// 没有过 ECL，观察者会把它当成"帧首"回调 MgpuProducerFrameBegin -> 同线程再次
+// AcquireSRWLockExclusive(非递归) -> 死锁。这个 thread_local 让重入直接返回。
+thread_local bool t_gts_busy = false;
 
 // v0.1.56：把一个合法的 span 推进环里，返回中位数（µs）。
 static UINT32 gts_span_median(UINT64 us)
@@ -5697,7 +6054,7 @@ static UINT32 gts_span_median(UINT64 us)
     return static_cast<UINT32>(v[g_gts.sp_n / 2]);
 }
 
-bool df_gts_init(ID3D12CommandQueue* q)
+bool df_gts_init_locked(ID3D12CommandQueue* q)
 {
     if (g_gts.tried) { return g_gts.heap != nullptr; }
     g_gts.tried = true;
@@ -5746,24 +6103,86 @@ bool df_gts_init(ID3D12CommandQueue* q)
     return true;
 }
 
-void df_gts_frame(ID3D12CommandQueue* q)
+// ============================================================================
+// v0.1.99：能力区间 —— 帧首/帧尾成对时间戳 -> busy/period 窗口 -> DfSync::cap
+//
+// 与旧 span 的区别（这就是"对 credit 免疫"的来源）：
+//   旧：相邻两次 Present 之后的 timestamp 之差 = **交付间隔**（含被我们节流出来的
+//       GPU 空闲），所以它在 k-pin 下永远等于目标速率，看不到真实能力；
+//   新：同一帧"第一段命令之前"与"Present 之后"之差 = 该帧的 **GPU 忙时**。
+//       节流只让 GPU 在帧间空转，帧内工作量不变 -> busy 与 credit 无关。
+// 两个入口分别在 ECL 线程和 Present 线程上，用 g_gts_lock 串行化；任何一步失败都
+// 静默降级（老 fakerFG 没有帧首标记 -> 只有旧 span，cap.valid 不会被写）。
+// ============================================================================
+static UINT32 gts_pct(const UINT32* a, UINT n, double q)
 {
-    if (!df_gts_init(q)) { return; }
+    if (n == 0u) { return 0u; }
+    if (n > 64u) { n = 64u; }
+    UINT32 t[64];
+    for (UINT i = 0; i < n; ++i) { t[i] = a[i]; }
+    for (UINT i = 1; i < n; ++i) {
+        const UINT32 v = t[i];
+        UINT j = i;
+        while (j > 0 && t[j - 1] > v) { t[j] = t[j - 1]; --j; }
+        t[j] = v;
+    }
+    UINT idx = static_cast<UINT>(q * static_cast<double>(n - 1) + 0.5);
+    if (idx >= n) { idx = n - 1; }
+    return t[idx];
+}
+
+// 槽被占用就跳过（绝不阻塞）：丢一个样本远好于卡住 Present / ECL。
+static bool gts_submit_locked(ID3D12CommandQueue* q, UINT8 kind, UINT32 fid)
+{
+    if (q == nullptr || g_gts.heap == nullptr) { return false; }
+    const UINT32 slot = static_cast<UINT32>(g_gts.n & 7ull);
+    if (g_gts.fv[slot] != 0) { return false; }
+    if (FAILED(g_gts.alloc[slot]->Reset())) { return false; }
+    if (FAILED(g_gts.list[slot]->Reset(g_gts.alloc[slot].Get(), nullptr))) { return false; }
+    g_gts.list[slot]->EndQuery(g_gts.heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, slot);
+    g_gts.list[slot]->ResolveQueryData(g_gts.heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP,
+                                       slot, 1, g_gts.buf.Get(), slot * sizeof(UINT64));
+    if (FAILED(g_gts.list[slot]->Close())) { return false; }
+    g_gts.kind[slot] = kind;      // 先写 kind/fid，最后写 fv（收割端只看 fv）
+    g_gts.fid[slot] = fid;
+    ID3D12CommandList* lists[1] = { g_gts.list[slot].Get() };
+    q->ExecuteCommandLists(1, lists);
+    g_gts.n += 1;
+    g_gts.fv[slot] = g_gts.n;
+    q->Signal(g_gts.fence.Get(), g_gts.n);
+    return true;
+}
+
+static void gts_harvest_locked()
+{
+    if (g_gts.fence == nullptr) { return; }
     const UINT64 done = g_gts.fence->GetCompletedValue();
-    // 收割已完成的槽
-    for (UINT32 i = 0; i < 8; ++i) {
-        if (g_gts.fv[i] == 0 || g_gts.fv[i] > done) { continue; }
-        const UINT64 ts = g_gts.map[i];
+    // 按 fence 值（= 提交顺序）处理：period 与 fid 连续性依赖"先 N 后 N+1"。
+    // 槽号是环形的，直接按 i 升序会在回绕时把 N+1 排在 N 前面 -> 丢样本。
+    UINT32 order[8];
+    UINT32 n_order = 0;
+    for (UINT32 i = 0; i < 8u; ++i) {
+        if (g_gts.fv[i] != 0 && g_gts.fv[i] <= done) { order[n_order++] = i; }
+    }
+    for (UINT32 a = 1; a < n_order; ++a) {
+        const UINT32 v = order[a];
+        UINT32 b = a;
+        while (b > 0 && g_gts.fv[order[b - 1]] > g_gts.fv[v]) { order[b] = order[b - 1]; --b; }
+        order[b] = v;
+    }
+    for (UINT32 t = 0; t < n_order; ++t) {
+        const UINT32 i = order[t];
+        const UINT64 ts   = g_gts.map[i];
+        const UINT8  kind = g_gts.kind[i];
+        const UINT32 fid  = g_gts.fid[i];
         g_gts.fv[i] = 0;
-        if (ts == 0) { continue; }
-        if (g_gts.prev_ts != 0 && ts > g_gts.prev_ts && g_gts.freq != 0) {
+        if (ts == 0 || g_gts.freq == 0) { continue; }
+
+        // 旧口径（交付间隔，K_gpu_frame_ms 继续用它）：语义不变。
+        if (g_gts.prev_ts != 0 && ts > g_gts.prev_ts) {
             const UINT64 span_us = (ts - g_gts.prev_ts) * 1000000ull / g_gts.freq;
-            // 合理区间：1-200 ms（1000 fps ~ 5 fps）。v0.1.56：下限从 3 ms 放宽到 1 ms ——
-            // 1080p / k=1 的轻场景会超过 333 fps，旧下限会把那些样本全部丢掉。
-            // 超出说明采样有缺口，丢弃。
             if (span_us >= 1000ull && span_us <= 200000ull && g_df_sync != nullptr &&
                 g_df_sync->magic == mgpu::kDfSyncMagic) {
-                // v0.1.56：报**中位**（单个间隔有 ±1 帧噪声），而不是最后一个样本。
                 g_df_sync->gpu_frame_span_us = gts_span_median(span_us);
                 g_df_sync->gpu_frame_freq_khz = static_cast<uint32_t>(g_gts.freq / 1000ull);
                 g_df_sync->gpu_frame_valid = 1;
@@ -5771,23 +6190,279 @@ void df_gts_frame(ID3D12CommandQueue* q)
             }
         }
         g_gts.prev_ts = ts;
+
+        // v0.1.116：三个标记成一组
+        //   1 = begin（本帧第一条 ECL 之前）
+        //   2 = endw （Present 入口、任何等待之前）  -> work = endw - begin
+        //   3 = present（等待之后）                   -> wait = present - endw
+        //   period = present(n) - present(n-1)，outside = period - work - wait
+        const UINT32 s = fid & (kGtsSlots - 1u);
+        if (kind == 1u)      { g_gts.begin_ts[s] = ts; g_gts.have_b[s] = 1u; g_gts.bfid[s] = fid; ++g_gts.cnt_b; }
+        else if (kind == 2u) { g_gts.endw_ts[s]  = ts; g_gts.have_w[s] = 1u; g_gts.wfid[s] = fid; ++g_gts.cnt_w; }
+        else if (kind == 3u) { g_gts.pres_ts[s]  = ts; g_gts.have_p[s] = 1u; g_gts.pfid[s] = fid; ++g_gts.cnt_p; }
+        else { continue; }
+        if (!g_gts.have_b[s] || !g_gts.have_w[s] || !g_gts.have_p[s]) { continue; }
+        // v0.1.140：三个槽必须属于**同一帧**。旧版只比时间顺序，于是
+        // `begin(fid N) + endw(fid N-8) + pres(fid N-8)` 这种跨帧残片能被拼成
+        // 一个"看起来合法"的样本（w = 8 个周期）。现在是显式拒绝，等真值补齐。
+        if (g_gts.bfid[s] != fid || g_gts.wfid[s] != fid || g_gts.pfid[s] != fid) {
+            ++g_gts.cnt_crossfid;
+            continue;
+        }
+        if (g_gts.endw_ts[s] <= g_gts.begin_ts[s] || g_gts.pres_ts[s] < g_gts.endw_ts[s]) {
+            // v0.1.135：**推进基准再丢**。旧写法在这里只清 have_*，不动 last_fid/
+            // prev_pres_ts —— 于是一帧坏序之后，后续每一帧都因为 fid 跳号被当成
+            // non-contiguous，三个环全停、`triples` 永久冻结（0.1.134 真机实测：
+            // b/w/p 涨到 19200 而 triples 停在 1762，work/free/period 全部冻死）。
+            ++g_gts.cnt_bad_order;
+            if (g_gts.cnt_bad_order <= 3u) {
+                logf("df gts: drop fid=%u (begin=%llu endw=%llu pres=%llu) - order broken\n",
+                     fid,
+                     static_cast<unsigned long long>(g_gts.begin_ts[s]),
+                     static_cast<unsigned long long>(g_gts.endw_ts[s]),
+                     static_cast<unsigned long long>(g_gts.pres_ts[s]));
+            }
+            g_gts.have_b[s] = 0; g_gts.have_w[s] = 0; g_gts.have_p[s] = 0;
+            g_gts.prev_pres_ts = g_gts.pres_ts[s];
+            g_gts.last_fid = fid;
+            continue;
+        }
+        ++g_gts.cnt_triple;
+        const UINT64 work_us = (g_gts.endw_ts[s] - g_gts.begin_ts[s]) * 1000000ull / g_gts.freq;
+        const UINT64 wait_us = (g_gts.pres_ts[s] - g_gts.endw_ts[s]) * 1000000ull / g_gts.freq;
+        const UINT64 busy_us = work_us + wait_us;      // 兼容旧语义（含等待）
+        // 要求 fid 连续：丢了一个样本就不要拿 2 帧的间隔冒充 period。
+        const bool contiguous = (g_gts.last_fid != 0u) && (fid == g_gts.last_fid + 1u);
+        if (!contiguous) { ++g_gts.cnt_noncontig; }
+        if (contiguous && g_gts.prev_pres_ts != 0 && g_gts.pres_ts[s] > g_gts.prev_pres_ts) {
+            const UINT64 per_us = (g_gts.pres_ts[s] - g_gts.prev_pres_ts) * 1000000ull / g_gts.freq;
+            if (busy_us >= 200ull && busy_us <= 200000ull &&
+                per_us >= 1000ull && per_us <= 200000ull) {
+                // v0.1.116：work/wait/outside 全量记录（与 free/throttled 分类无关）。
+                const UINT64 out_us = (per_us > work_us + wait_us)
+                                          ? (per_us - work_us - wait_us) : 0ull;
+                g_gts.win_work[g_gts.win_w_i] = static_cast<UINT32>(work_us);
+                g_gts.win_wait[g_gts.win_w_i] = static_cast<UINT32>(wait_us);
+                g_gts.win_out[g_gts.win_w_i]  = static_cast<UINT32>(out_us);
+                g_gts.win_w_i = (g_gts.win_w_i + 1u) & 63u;
+                if (g_gts.win_w_n < 64u) { ++g_gts.win_w_n; }
+                // v0.1.104：按**这一帧有没有被 credit 等**分成两个环。
+                //   free 环：与 k 无关，无塑形 -> 直接就是"能力"；
+                //   throttled 环：只在同一个 credit k 内聚合（k 变了就清空）。
+                // 以前两者混在一个 64 帧 p50 里，换档后是"旧 k + 新 k"的混合，
+                // p50 会在混合比例跨 50% 时跳变 —— 那正是 dwell 依赖的错误数据。
+                // v0.1.137：**只剩一个环**（按 credit k 同质，k 变即清空）。
+                // 原来的 free 环（wait<0.5 ms 的帧）随"自由速率"一起删除 —— 决策只用
+                // w（每帧 GPU 工作），没有任何代码再读自由速率。
+                {
+                    const UINT32 k_now = (g_df_sync != nullptr &&
+                                          g_df_sync->magic == mgpu::kDfSyncMagic)
+                                             ? g_df_sync->k : 0u;
+                    if (k_now != 0u && k_now != g_gts.k_meas) {
+                        g_gts.k_meas = k_now;
+                        g_gts.win_n = 0;
+                        g_gts.win_i = 0;
+                        g_gts.k_since_ms = GetTickCount64();
+                    }
+                    // v0.1.147：`pace.shift_gen` 变了 = 消费者要求"从头攒"。
+                    // 事件（自由测量窗）与换档都会 bump 它 —— 否则环里会混着上一个
+                    // 工作点的样本，p50 落在两者之间，决策就拿到一个不存在的数。
+                    {
+                        const uint32_t sgen_now =
+                            (g_df_sync != nullptr && g_df_sync->magic == mgpu::kDfSyncMagic)
+                                ? g_df_sync->pace.shift_gen : 0u;
+                        if (sgen_now != g_gts.shift_gen_seen) {
+                            g_gts.shift_gen_seen = sgen_now;
+                            g_gts.win_n = 0;
+                            g_gts.win_i = 0;
+                            g_gts.k_since_ms = GetTickCount64();
+                        }
+                    }
+                    // v0.1.154：**恢复全程采集**（0.148 收窄成"只在 MEASURE 采集"过头了）。
+                    //   代价是连带把交付间隔环（win_busy/win_period）也关了 → `win_n` 在 RUN
+                    //   恒为 0 → `have_at = win_n>=8` 不成立 → **RUN 期根本不发布 cap** →
+                    //   `K_cap_*` 全部缺失，看不到"输入到底有没有被 credit 钉在 C/k"。
+                    //   那正是判断"输出下限 = k × f_in"所需的唯一证据。
+                    //   安全性：环在 `shift_gen` 变化时清空，而消费者**进入 MEASURE 时** bump
+                    //   它 → DECIDE 那一刻环里 100% 是 MEASURE 样本（~72 fps × 0.9 s ≈ 64）；
+                    //   RUN 期的样本只进诊断，不参与决策。
+                    g_gts.win_busy[g_gts.win_i]   = static_cast<UINT32>(busy_us);
+                    g_gts.win_period[g_gts.win_i] = static_cast<UINT32>(per_us);
+                    g_gts.win_i = (g_gts.win_i + 1u) & 63u;
+                    if (g_gts.win_n < 64u) { ++g_gts.win_n; }
+                }
+            }
+        }
+        g_gts.prev_pres_ts = g_gts.pres_ts[s];
+        g_gts.last_fid = fid;
+        g_gts.have_b[s] = 0; g_gts.have_w[s] = 0; g_gts.have_p[s] = 0;
     }
-    // 落这一帧的时间戳（槽被占用就跳过，绝不阻塞 Present）
-    const UINT32 slot = static_cast<UINT32>(g_gts.n & 7ull);
-    if (g_gts.fv[slot] != 0) { return; }
-    if (FAILED(g_gts.alloc[slot]->Reset())) { return; }
-    if (FAILED(g_gts.list[slot]->Reset(g_gts.alloc[slot].Get(), nullptr))) { return; }
-    g_gts.list[slot]->EndQuery(g_gts.heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, slot);
-    g_gts.list[slot]->ResolveQueryData(g_gts.heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP,
-                                       slot, 1, g_gts.buf.Get(), slot * sizeof(UINT64));
-    if (FAILED(g_gts.list[slot]->Close())) { return; }
-    ID3D12CommandList* lists[1] = { g_gts.list[slot].Get() };
-    q->ExecuteCommandLists(1, lists);
-    g_gts.n += 1;
-    g_gts.fv[slot] = g_gts.n;
-    q->Signal(g_gts.fence.Get(), g_gts.n);
 }
+// 每秒最多发布一次：p50/p90 + 分类 + lo/hi，写入 DfSync::cap（gen 最后写）。
+static void gts_publish_locked()
+{
+    // v0.1.140：8（原 16）。16 是为了"p50 有足够样本"，但配合 0.1.134 的 85% 丢帧
+    // 会让发布门在换档清环后 **11 s** 不满足 —— 消费者 cap 快照 3 s 过期 -> `no-w`
+    // -> 决策失明。现在装配修复后样本率回到 ~100%，8 个样本 = 0.16 s；保持与消费者的
+    // `work_n >= 8` 门槛一致。
+    const bool have_at   = (g_gts.win_n >= 8u);
+    if (!have_at) { return; }
+    const ULONGLONG now = GetTickCount64();
+    if (now < g_gts.next_pub_ms) { return; }
+    // v0.1.108：2 次/秒发布（决策的采样延迟减半；自由样本的 p50 本来就是慢变量）。
+    g_gts.next_pub_ms = now + 500ull;
+
+    UINT32 busy50 = 0u, busy90 = 0u, per50 = 0u, per90 = 0u;
+    if (have_at) {
+        const UINT n = g_gts.win_n;
+        busy50 = gts_pct(g_gts.win_busy, n, 0.50);
+        busy90 = gts_pct(g_gts.win_busy, n, 0.90);
+        per50  = gts_pct(g_gts.win_period, n, 0.50);
+        per90  = gts_pct(g_gts.win_period, n, 0.90);
+    }
+    // v0.1.116：work / wait / outside（与 free 环独立采样）
+    UINT32 work50 = 0u, wait50 = 0u, out50 = 0u;
+    UINT32 work95 = 0u, work_mean = 0u;
+    if (g_gts.win_w_n >= 8u) {
+        work50 = gts_pct(g_gts.win_work, g_gts.win_w_n, 0.50);
+        wait50 = gts_pct(g_gts.win_wait, g_gts.win_w_n, 0.50);
+        out50  = gts_pct(g_gts.win_out,  g_gts.win_w_n, 0.50);
+        work95 = gts_pct(g_gts.win_work, g_gts.win_w_n, 0.95);
+        // v0.1.120：服务率用 mean（吞吐 = 1/mean(w)），余量用 p95。
+        uint64_t acc = 0ull;
+        for (UINT32 i = 0; i < g_gts.win_w_n; ++i) { acc += g_gts.win_work[i]; }
+        work_mean = static_cast<UINT32>(acc / g_gts.win_w_n);
+    }
+
+    UINT32 waitp = 0u, backp = 0u;
+    if (g_gts.cnt_frames > 0u) {
+        waitp = 100u * g_gts.cnt_wait / g_gts.cnt_frames;
+        backp = 100u * g_gts.cnt_backlog / g_gts.cnt_frames;
+    }
+    // v0.1.118：bind 改用 **GPU 利用率 = work / period**。
+    // 旧的 backlog 判据在网格节拍下恒为 0（pending 被压到 0–2），会把 GPU-bound
+    // 场景误判成 cpu/limiter。work 是纯渲染工作量，util 才是"卡有没有被吃满"。
+    UINT32 bind = mgpu::kDfCapBindUnknown;
+    if (work50 > 0u && per50 > 0u) {
+        const uint64_t util = static_cast<uint64_t>(work50) * 100ull / per50;
+        if (util >= 90ull)              { bind = mgpu::kDfCapBindGpu; }
+        else if (waitp <= 10u)          { bind = mgpu::kDfCapBindLimiter; }
+        else                            { bind = mgpu::kDfCapBindCpu; }
+    }
+    mgpu::DfSync* s = g_df_sync;
+    if (s != nullptr && s->magic == mgpu::kDfSyncMagic) {
+        s->cap.valid            = mgpu::kDfSyncCapability;
+        s->cap.qpc_ms           = static_cast<UINT32>(df_qpc_ms2());
+        s->cap.bind             = bind;
+        s->cap.lo_hz_x100       = (per50  > 0u) ? static_cast<UINT32>(100000000ull / per50)  : 0u;
+        s->cap.hi_hz_x100       = (busy50 > 0u) ? static_cast<UINT32>(100000000ull / busy50) : 0u;
+        s->cap.busy_p50_us      = busy50;
+        s->cap.busy_p90_us      = busy90;
+        s->cap.period_p50_us    = per50;
+        s->cap.jitter_us        = (per90 > per50) ? (per90 - per50) : 0u;
+        s->cap.samples          = have_at ? g_gts.win_n : 0u;
+        s->cap.wait_frac_pct    = waitp;
+        s->cap.backlog_frac_pct = backp;
+        s->cap.conf_pct         = (have_at && g_gts.win_n >= 48u) ? 90u : (have_at ? g_gts.win_n * 2u : 0u);
+        s->cap.k_measured       = g_gts.k_meas;
+        s->cap.settled_ms       = (have_at && g_gts.k_since_ms != 0u && now >= g_gts.k_since_ms)
+                                      ? static_cast<UINT32>(now - g_gts.k_since_ms) : 0u;
+        // v0.1.116：把我们的等待从工作里分离出来（真上界用 work，不用 busy）
+        s->cap.work_p50_us      = work50;
+        s->cap.work_mean_us     = work_mean;
+        s->cap.work_p95_us      = work95;
+        s->cap.wait_p50_us      = wait50;
+        s->cap.outside_p50_us   = out50;
+        s->cap.work_n           = g_gts.win_w_n;
+        if (work50 > 0u) {
+            s->cap.hi_hz_x100 = static_cast<UINT32>(100000000ull / work50);
+        }
+        s->cap.gen              = ++g_gts.pub_gen;      // 最后写（释放）
+    }
+    g_gts.cnt_frames = 0u; g_gts.cnt_wait = 0u; g_gts.cnt_backlog = 0u;
+}
+
 } // namespace
+
+// v0.1.99：帧首标记（fakerFG 的 ExecuteCommandLists 观察者调用，api v6）。
+// 只提交一条只含 EndQuery 的 mini-list，不改游戏 list / 参数 / 状态。
+extern "C" __declspec(dllexport) void __cdecl MgpuProducerFrameBegin(void* queue)
+{
+    if (t_gts_busy) { return; }          // 我们自己的 mini-list 提交重入：忽略
+    t_gts_busy = true;
+    ID3D12CommandQueue* q = static_cast<ID3D12CommandQueue*>(queue);
+    AcquireSRWLockExclusive(&g_gts_lock);
+    if (df_gts_init_locked(q) && !g_gts.frame_open) {
+        gts_harvest_locked();
+        g_gts.frame_open = true;
+        g_gts.cur_fid = ++g_gts.frame_id;
+        gts_submit_locked(q, 1u, g_gts.cur_fid);
+        gts_publish_locked();
+    }
+    ReleaseSRWLockExclusive(&g_gts_lock);
+    t_gts_busy = false;
+}
+
+// v0.1.116：Present 入口、**任何等待之前** —— 本帧的工作已经全部提交。
+// 这一条标记让 work 与 wait 分离：work = endw - begin，wait = present - endw。
+// 之前帧尾标记落在 credit 等待之后，于是 busy == period、1000/busy 只是我们自己的目标。
+static void df_gts_end_work(ID3D12CommandQueue* q)
+{
+    if (t_gts_busy) { return; }
+    t_gts_busy = true;
+    AcquireSRWLockExclusive(&g_gts_lock);
+    if (df_gts_init_locked(q)) {
+        gts_harvest_locked();
+        const UINT32 fid = g_gts.frame_open ? g_gts.cur_fid : ++g_gts.frame_id;
+        gts_submit_locked(q, 2u, fid);     // 2 = 工作结束
+        g_gts.pend_fid = fid;
+        g_gts.frame_open = false;
+    }
+    ReleaseSRWLockExclusive(&g_gts_lock);
+    t_gts_busy = false;
+}
+
+// Present 的帧尾（等待之后）：保留旧 span（K_gpu_frame_ms），并完成 work/wait/period 样本。
+static void df_gts_frame(ID3D12CommandQueue* q)
+{
+    t_gts_busy = true;                   // 同线程重入保护（见 t_gts_busy 注释）
+    AcquireSRWLockExclusive(&g_gts_lock);
+    if (!df_gts_init_locked(q)) {
+        ReleaseSRWLockExclusive(&g_gts_lock);
+        t_gts_busy = false;
+        return;
+    }
+    gts_harvest_locked();
+    const UINT32 fid = (g_gts.pend_fid != 0u) ? g_gts.pend_fid
+                      : (g_gts.frame_open ? g_gts.cur_fid : ++g_gts.frame_id);
+    g_gts.pend_fid = 0u;
+    gts_submit_locked(q, 3u, fid);       // 3 = present（等待之后）
+    if (g_df_sync != nullptr && g_df_sync->magic == mgpu::kDfSyncMagic) {
+        ++g_gts.cnt_frames;
+        if (g_df_sync->bp_wait_us_ema > 500u) { ++g_gts.cnt_wait; }
+        if (g_df_sync->pub_seq > g_df_sync->presented_seq) { ++g_gts.cnt_backlog; }
+    }
+    g_gts.frame_open = false;
+    gts_publish_locked();
+    // v0.1.117b：每 600 帧（30 fps 下约 20 s）报一次标记/三元组计数，
+    // 用来判定 work/wait 样本为什么(没)出现。
+    {
+        static UINT32 told_gts = 0;
+        if (++told_gts >= 600u) {
+            told_gts = 0;
+            logf("df gts: markers b=%u w=%u p=%u, triples=%u (%.1f%% of frames),"
+                 " work_n=%u win_n=%u (bad_order=%u crossfid=%u noncontig=%u)\n",
+                 g_gts.cnt_b, g_gts.cnt_w, g_gts.cnt_p, g_gts.cnt_triple,
+                 (g_gts.cnt_p > 0u)
+                     ? (100.0 * static_cast<double>(g_gts.cnt_triple) /
+                        static_cast<double>(g_gts.cnt_p)) : 0.0,
+                 g_gts.win_w_n, g_gts.win_n,
+                 g_gts.cnt_bad_order, g_gts.cnt_crossfid, g_gts.cnt_noncontig);
+        }
+    }
+    ReleaseSRWLockExclusive(&g_gts_lock);
+    t_gts_busy = false;
+}
 
 extern "C" __declspec(dllexport) void __cdecl MgpuProducerPresent(void* queue)
 {
@@ -5798,9 +6473,16 @@ extern "C" __declspec(dllexport) void __cdecl MgpuProducerPresent(void* queue)
     // 它在游戏的 Present 线程上，所以这个数直接进游戏帧时间。
     const uint64_t dm_t0 = df_qpc_ticks();
     ++g_present_calls;
+    // v0.1.104：这一帧默认是"自由"样本；下面 credit 等了多久会覆盖它。
+    g_cap_last_wait_us = 0;
     mgpu::SharedControl* c = ctl();
     const uint64_t before = (c != nullptr) ? c->frame_published : 0;
     publish_frame(queue);
+    // v0.1.117b："工作结束"标记必须**每帧**都落，不能挂在 publish 分支里 ——
+    // DLSS-G 走 staged 路径时 `frame_published` 不变（实测 staged_skipped=5424 >>
+    // publish calls=1200），于是 kind=2 大部分帧被跳过，三元组永远凑不齐（work/wait 无样本）。
+    // publish_frame() 里的 scar 拷贝是在本队列上提交的，所以它之后才是"工作结束"。
+    df_gts_end_work(static_cast<ID3D12CommandQueue*>(queue));
     if (c != nullptr && c->frame_published != before) {
         // v0.1.77：这一帧真的发布了 -> 游戏侧 DLSS-G 必然是开着的（显式门控置 1）。
         df_set_game_fg(1);
@@ -5833,6 +6515,7 @@ extern "C" __declspec(dllexport) void __cdecl MgpuProducerPresent(void* queue)
         df_present_credit_wait(c);
         const uint32_t wait_us = df_qpc_us(df_qpc_ticks(), dm_w0);
         g_dm_wait_us += wait_us;
+        g_cap_last_wait_us = wait_us;      // v0.1.104：给能力样本分类
         // v0.1.11：这次等待发生在 **publish 之后**，它拖慢的是**下一次**发布。
         // 所以把它挂起到下一帧的环条目上；消费者用 f = 1/(Δt_pub − wait) 时减的是
         // "本帧被我们拖了多久"，与语义一致。
@@ -5845,6 +6528,15 @@ extern "C" __declspec(dllexport) void __cdecl MgpuProducerPresent(void* queue)
             g_df_sync->bp_wait_us_ema = (old == 0) ? wait_us
                                                    : (old - old / 10 + wait_us / 10);
             if (wait_us > g_df_sync->bp_wait_us_max) { g_df_sync->bp_wait_us_max = wait_us; }
+        } else if (g_df_sync != nullptr &&
+                   (g_df_sync->flags & mgpu::kDfFlagBackpressure) == 0) {
+            // v0.1.147：**反压关掉时 EMA 必须衰减**。旧写法在 bp=off 时完全不更新，
+            // EMA 冻结在最后一次节流的值 —— 22:04 那轮的后果：消费者开的"自由测量窗"
+            // 里 `wait_frac_pct` 一直报 100%，被判成"样本不干净"，3 次重试全失败，
+            // 最后拿**混合环**的 w 决策。这里按同一时间常数快速衰减到 0
+            // （/4 → 从 5 ms 到 <0.5 ms 只要 6 帧，1 s 窗口足够）。
+            const uint32_t old = g_df_sync->bp_wait_us_ema;
+            if (old != 0u) { g_df_sync->bp_wait_us_ema = old - old / 4u; }
         }
     }
     // v0.1.51：在游戏的队列上落一个 timestamp（收上一帧的完成时间）
@@ -5900,6 +6592,7 @@ extern "C" __declspec(dllexport) MgpuProducerApi* __cdecl MgpuProducerGetApi(
     api.shutdown = &MgpuProducerShutdown;
     api.ui_tag = &MgpuProducerUiTag;
     api.set_game_fg = &MgpuProducerSetGameFg;   // v5：游戏侧 FG 门控
+    api.frame_begin = &MgpuProducerFrameBegin;  // v6：帧首标记（能力区间）
     return &api;
 }
 

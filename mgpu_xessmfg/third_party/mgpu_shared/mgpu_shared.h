@@ -992,17 +992,22 @@ struct alignas(64) DfSync
     uint64_t tp_plan_ack;
     uint32_t tp_plan_state;       // kTpState{0 pending,1 applied,2 rejected}
     uint32_t tp_plan_gen;         // 生产者每次应用 +1
-    uint32_t tp_plan_count;       // = 3
+    uint32_t tp_plan_count;       // = 4 (mv/dp/ui/colour)
     uint32_t tp_plan_version;     // kPlanVersion
-    uint32_t tp_s_proto[3];
-    uint32_t tp_s_impl[3];
-    uint32_t tp_s_w[3];
-    uint32_t tp_s_h[3];
-    uint32_t tp_s_pct[3];
-    uint32_t tp_s_slots[3];
-    uint32_t tp_s_flags[3];
+    uint32_t tp_s_proto[4];
+    uint32_t tp_s_impl[4];
+    uint32_t tp_s_w[4];
+    uint32_t tp_s_h[4];
+    uint32_t tp_s_pct[4];
+    uint32_t tp_s_slots[4];
+    uint32_t tp_s_flags[4];
     uint32_t tp_plan_crc;
-    uint32_t _pad_plan[3];
+    // ---- 配对协议（versioned PairProtocolSpec；消费者写，生产者按它交互）----
+    uint32_t tp_pair_version;     // PairProtocolSpec.version
+    uint32_t tp_pair_proto;       // 1=v1(marker/timestamp) 2=v2(WGC-anchor/watermark)
+    uint32_t tp_pair_flags;       // kPairFlag*
+    uint32_t tp_pair_miss;        // kMissDrop / kMissReanchor
+    uint32_t _pad_plan[2];
 };
 
 static_assert(sizeof(DfSync) <= kDfSyncBytes, "DfSync must fit in one 4 KiB page");

@@ -26,6 +26,7 @@
 #endif
 
 #include "mgpu/transport/xm_protocol.h"   // kStreamMv / kStreamDepth / kStreamUi
+#include "mgpu/transport/pair_protocol.h" // 版本化配对协议（随 plan 下发）
 
 namespace mgpu::fg::xm {
 
@@ -42,23 +43,31 @@ enum TransportLane : uint32_t {
     kLaneRawTexture   = 3,   // 共享纹理槽（直接 2D 纹理）
     kLaneRawBuffer    = 4,   // ★ 2026-12-14：raw 以 **buffer** 承载（任意尺寸都安全）
     kLaneFrCodecDirect = 5,  // ★ 2026-12-14：lock_frame 式 fr——UAV 直写共享槽 / 直读共享槽解码（无 staging/DMA）
+    kLaneWindowCapture = 6,  // ★ 2026-12-16：颜色流协议 = WGC 窗口抓取（不走环；生产者无数据工作）
+    kLaneColourFr      = 7,  // ★ 2026-12-19：颜色流 = fr 无损码流（R10 full-frame；共享槽=码流 buffer）
 };
 
 inline constexpr uint32_t kTpMagic = 0x4D525054u;   // 'TPRM'
 inline constexpr uint32_t kPlanMagic = 0x4E414C50u; // 'PLAN'（0x504C414E? 小端）
-inline constexpr uint32_t kPlanVersion = 1u;
+inline constexpr uint32_t kPlanVersion = 2u;   // v2: + versioned pairing protocol
 inline constexpr uint32_t kTpStatePending   = 0;
 inline constexpr uint32_t kTpStateApplied   = 1;
 inline constexpr uint32_t kTpStateRejected  = 2;
 
-// ---- 按流（per-stream）协议：MV / Depth / UI patch 各自独立选择 ----
-//   流 id 复用 xm_protocol.h 的 kStreamMv/kStreamDepth/kStreamUi；这里只加计数常量。
-inline constexpr uint32_t kStreamCount = 3u;
+// ---- 按流（per-stream）协议：MV / Depth / UI patch / Colour 各自独立选择 ----
+//   流 id 复用 xm_protocol.h 的 kStreamMv/kStreamDepth/kStreamUi；
+//   ★ 2026-12-16：第 4 条流 = **colour**（与 xm::kStreamHudless 共用同一控制槽位 3；
+//   legacy HUDless 流已由 UI patch 取代、不再使用）。
+inline constexpr uint32_t kStreamCount = 4u;
+inline constexpr uint32_t kStreamColour = 3u;
 
 enum StreamProtocol : uint32_t {
     kSpCodec      = 1,   // 码流（buffer 槽）
     kSpRawTexture = 2,   // raw 纹理槽
     kSpResample   = 3,   // 升降采样纹理槽
+    // ★ 2026-12-16（颜色流专用协议，两种互斥实现；由消费者选择）：
+    kSpWgc        = 4,   // 窗口抓取（WRG/DWM；生产者不建颜色槽，只在环里声明 lane）
+    kSpStream     = 5,   // 跨卡流：生产者把 backbuffer 写进共享 raw buffer 槽（与 MV/DP 同环）
 };
 
 enum StreamImpl : uint32_t {
@@ -84,7 +93,12 @@ struct TransportPlan {
     uint32_t count   = kStreamCount;
     uint32_t reserved = 0;
     StreamSpec s[kStreamCount];
+    // ★ 2026-12-16（配对协议版本化）：消费者选择配对协议（v1/v2），
+    //   与流传输计划一起随 DfSync 下发；生产者按该 spec 行为（v2 水位窗口等）。
+    mgpu_pair_proto::PairProtocolSpec pair{};
     uint32_t crc = 0;
+    // ★ 2026-12-16：默认颜色流协议 = WGC（保持旧行为；stream 由消费者显式选择）。
+    TransportPlan() { s[kStreamColour].protocol = kSpWgc; s[kStreamColour].impl = kImplLegacy; }
 };
 
 inline uint32_t plan_crc(const TransportPlan& p) {
@@ -108,7 +122,11 @@ inline bool plan_validate(TransportPlan& p) {
     p.crc = got;
     return (want == 0u) || (want == got);
 }
-inline bool plan_valid_proto(uint32_t p) { return p >= kSpCodec && p <= kSpResample; }
+inline bool plan_valid_proto(uint32_t p) { return p >= kSpCodec && p <= kSpStream; }
+// ★ 2026-12-15：流关闭标志（消费者明确不需要这条流 ⇒ 生产者不做任何采集/合成/编码）。
+//   目前用于 ui 流：own presenter uiMode=NONE 时消费者不再请求 HUDless/UI（省游戏 GPU ~10ms）。
+inline constexpr uint32_t kStreamFlagOff = 1u << 0;
+inline bool stream_off(const struct StreamSpec& s) { return (s.flags & kStreamFlagOff) != 0u; }
 inline bool plan_valid_impl(uint32_t i) {
     return i == kImplLegacy || i == kImplFr || i == kImplFrDirect;
 }
@@ -123,8 +141,19 @@ inline uint32_t plan_lane(const StreamSpec& s) {
     }
     if (s.protocol == kSpRawTexture) { return kLaneRawBuffer; }  // raw 统一 buffer 承载
     if (s.protocol == kSpResample)   { return kLaneRawTexture; } // 降级：纹理拷贝
+    // ★ 2026-12-16（颜色流协议）
+    if (s.protocol == kSpWgc)        { return kLaneWindowCapture; } // 窗口抓取（无环数据）
+    if (s.protocol == kSpStream) {
+        // ★ 2026-12-19：impl fr/fr_direct = R10 无损码流（颜色压缩）；legacy = raw buffer
+        if (s.impl == kImplFr || s.impl == kImplFrDirect) { return kLaneColourFr; }
+        return kLaneRawBuffer;
+    }
     return kLaneUnknown;
 }
+
+// ★ 2026-12-16：颜色流协议判定（生产端/消费端共用同一份规则）。
+inline bool colour_proto_is_wgc(const StreamSpec& s) { return s.protocol == kSpWgc; }
+inline bool colour_proto_is_stream(const StreamSpec& s) { return s.protocol == kSpStream; }
 
 // 语义校验（与 CRC 分开）：协议/实现/lane/几何/槽数是否自洽。
 //   err（可空）返回第一条失败原因，便于两端打印同一个理由。
@@ -133,14 +162,27 @@ inline bool plan_check(const TransportPlan& p, const char** err) {
     if (p.magic != kPlanMagic)   { return fail("magic"); }
     if (p.version != kPlanVersion) { return fail("version"); }
     if (p.count != kStreamCount) { return fail("count"); }
-    static const char* kNames[kStreamCount] = { "mv", "dp", "ui" };
+    if (!mgpu_pair_proto::valid_spec(p.pair)) { return fail("pair"); }
+    static const char* kNames[kStreamCount] = { "mv", "dp", "ui", "colour" };
     for (uint32_t i = 0; i < kStreamCount; ++i) {
         const StreamSpec& s = p.s[i];
         (void)kNames;
         if (!plan_valid_proto(s.protocol)) { return fail("protocol"); }
         if (!plan_valid_impl(s.impl))      { return fail("impl"); }
-        // fr 只对 codec 有意义；raw/resample 必须 legacy（impl 字段无意义但必须规范）
-        if (s.protocol != kSpCodec && s.impl != kImplLegacy) { return fail("impl-not-codec"); }
+        // ★ 2026-12-16：颜色流只接受 kSpWgc / kSpStream；其它流不接受这两种协议。
+        const bool is_colour = (i == kStreamColour);
+        if (is_colour != (s.protocol == kSpWgc || s.protocol == kSpStream)) {
+            return fail(is_colour ? "colour-proto" : "colour-proto-on-other-stream");
+        }
+        // fr 只对 codec 有意义；raw/resample 必须 legacy。
+        // ★ 颜色 stream 例外：impl=fr/fr_direct 表示 R10 无损码流（颜色压缩）。
+        if (is_colour && s.protocol == kSpStream) {
+            if (!(s.impl == kImplLegacy || s.impl == kImplFr || s.impl == kImplFrDirect)) {
+                return fail("colour-impl");
+            }
+        } else if (s.protocol != kSpCodec && s.impl != kImplLegacy) {
+            return fail("impl-not-codec");
+        }
         if (s.pct > 100u)                  { return fail("pct"); }
         if (s.slots > kMaxSlots)           { return fail("slots"); }
         if ((s.width == 0u) != (s.height == 0u)) { return fail("wh-pair"); }
@@ -156,7 +198,7 @@ inline bool plan_check(const TransportPlan& p, const char** err) {
 inline void plan_format(const TransportPlan& p, char* out, size_t n) {
     if (out == nullptr || n == 0u) { return; }
     out[0] = '\0';
-    const char* names[kStreamCount] = { "mv", "dp", "ui" };
+    const char* names[kStreamCount] = { "mv", "dp", "ui", "colour" };
     size_t used = 0;
     for (uint32_t i = 0; i < kStreamCount; ++i) {
         const StreamSpec& s = p.s[i];
@@ -192,7 +234,8 @@ inline StreamImpl impl_from_name(const char* v, StreamImpl def) {
     if (plan_stricmp(v, "fr") == 0) { return kImplFr; }
     if (plan_stricmp(v, "fr_direct") == 0 || plan_stricmp(v, "frdirect") == 0 ||
         plan_stricmp(v, "frd") == 0) { return kImplFrDirect; }
-    if (plan_stricmp(v, "legacy") == 0 || plan_stricmp(v, "lossless") == 0) { return kImplLegacy; }
+    if (plan_stricmp(v, "legacy") == 0 || plan_stricmp(v, "lossless") == 0 ||
+        plan_stricmp(v, "raw") == 0) { return kImplLegacy; }
     return def;
 }
 
@@ -228,6 +271,9 @@ inline TransportPlan plan_from_env() {
             mv_p = dp_p = ui_p = kSpCodec;
         }
     }
+    if (const char* e = std::getenv("MGPU_UI_OFF")) {
+        if (e[0] == '1') { p.s[kStreamUi].flags |= kStreamFlagOff; }
+    }
     p.s[kStreamMv].protocol    = sp_from_name(std::getenv("MGPU_MV_PROTO"), mv_p);
     p.s[kStreamMv].impl        = impl_from_name(std::getenv("MGPU_MV_IMPL"), mv_impl);
     p.s[kStreamDepth].protocol = sp_from_name(std::getenv("MGPU_DP_PROTO"), dp_p);
@@ -235,11 +281,52 @@ inline TransportPlan plan_from_env() {
     p.s[kStreamUi].protocol    = sp_from_name(std::getenv("MGPU_UI_PROTO"), ui_p);
     p.s[kStreamUi].impl        = impl_from_name(std::getenv("MGPU_UI_IMPL"), ui_impl);
 
+    // ★★ 2026-12-16（颜色流协议）：第 4 条流 = colour，由消费者选择
+    //   MGPU_COLOUR_PROTO=wgc|stream（默认 **wgc** = 窗口抓取路径；★2026-12-19 实测确认
+    //   WGC 在渲染卡侧零额外跨卡流量，恢复为默认；stream 仅保留为 opt-in A/B）。
+    //   · wgc    -> kSpWgc / lane=kLaneWindowCapture：生产者不建颜色槽、不拷贝
+    //   · stream -> kSpStream / lane=kLaneRawBuffer：生产者把 backbuffer 拷进共享槽
+    //   MGPU_COLOUR_SLOTS 控制 stream 槽数（★2026-12-19：默认/必须 = 16 = 主环槽数。
+    //   之前默认 3：颜色槽按 slot%3 与 16 槽发布环共址 ⇒ 消费端滞后 >3 帧或 GPU 拷贝
+    //   异步执行时，颜色缓冲已被后续帧覆盖 ⇒ 颜色与 MV/DP/元数据不同帧（残影/边缘伪影）。
+    //   改成与主环同深度后，每发布槽一份颜色缓冲，由该槽 fence 保护。）。
+    {
+        const char* cp = std::getenv("MGPU_COLOUR_PROTO");
+        const bool want_stream = (cp != nullptr) &&
+            (plan_stricmp(cp, "stream") == 0 || plan_stricmp(cp, "raw") == 0);
+        p.s[kStreamColour].protocol = want_stream ? kSpStream : kSpWgc;
+        p.s[kStreamColour].impl     = kImplLegacy;
+        if (want_stream) {
+            // ★ 2026-12-19（性能 A/B 结论）：默认改回 **raw**（共享槽里是最终 R10 像素，
+            //   消费端 CopyTextureRegion 跨卡拷 33MB ≈ 3.3ms）。fr_direct 只省 ~7MB/帧 PCIe
+            //   (26 vs 33MB)，但消费端 fr 解码从**跨卡共享槽散读** ≈ 7.3ms/批（比 raw 慢 ~4ms），
+            //   直接把 33.3ms 的 4x120Hz 批预算挤爆；生产端还要多做一次 GPU 编码。
+            //   MGPU_COLOUR_IMPL=fr_direct|fr 可切回颜色压缩做 A/B。
+            p.s[kStreamColour].impl = impl_from_name(std::getenv("MGPU_COLOUR_IMPL"), kImplLegacy);
+        }
+        p.s[kStreamColour].width    = 0u;
+        p.s[kStreamColour].height   = 0u;
+        p.s[kStreamColour].pct      = 0u;
+        p.s[kStreamColour].slots    = want_stream ? 16u : 0u;
+        if (want_stream) {
+            if (const char* e = std::getenv("MGPU_COLOUR_SLOTS")) {
+                const int v = std::atoi(e);
+                if (v >= 2 && v <= 16) { p.s[kStreamColour].slots = static_cast<uint32_t>(v); }
+            }
+            // 小于主环槽数（16）会把颜色缓冲与其它发布槽共址 → 强制回 16（防误配置）。
+            if (p.s[kStreamColour].slots < 16u) { p.s[kStreamColour].slots = 16u; }
+        }
+    }
+
     // ★ 规范化：非码流（raw/resample）没有 impl 语义 -> 一律 legacy。
     //   （否则 MGPU_FR_CODEC=d 之类会给 raw 流留下 impl=fr，计划自相矛盾；
     //     plan_check() 会直接拒绝。）
     for (uint32_t i = 0; i < kStreamCount; ++i) {
-        if (p.s[i].protocol != kSpCodec) { p.s[i].impl = kImplLegacy; }
+        if (p.s[i].protocol != kSpCodec) {
+            const bool colour_fr = (i == kStreamColour && p.s[i].protocol == kSpStream &&
+                                    (p.s[i].impl == kImplFr || p.s[i].impl == kImplFrDirect));
+            if (!colour_fr) { p.s[i].impl = kImplLegacy; }
+        }
     }
 
     // 尺寸/比例（0 = 自动）。兼容 MGPU_MV_SCALE_PCT 作用于 MV/DP 两条。
@@ -259,6 +346,8 @@ inline TransportPlan plan_from_env() {
     if (const char* e = std::getenv("MGPU_FUSE_ENC")) {
         if (e[0] == '1') { p.s[kStreamMv].flags |= 1u; p.s[kStreamDepth].flags |= 1u; }
     }
+    // ★ 2026-12-16：配对协议也由消费者选择（默认 v1；MGPU_PAIR_PROTO=v2 切 lock_frame 锚定）。
+    p.pair = mgpu_pair_proto::spec_from_env();
     (void)plan_seal(p);
     return p;
 }

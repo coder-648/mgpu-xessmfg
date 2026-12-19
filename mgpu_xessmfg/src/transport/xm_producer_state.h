@@ -56,6 +56,7 @@ extern uint32_t g_gen;
 extern volatile LONG g_init_pending;
 struct Slot {
     ComPtr<ID3D12Resource> mv, dp, ui, dh;
+    ComPtr<ID3D12Resource> col;   // ★ 2026-12-16：颜色流槽（raw buffer，kStreamHudless 描述）
     ComPtr<ID3D12Fence>    fence;
     HANDLE mv_h = nullptr, dp_h = nullptr, fe_h = nullptr;
     uint32_t w = 0, h = 0;
@@ -123,6 +124,7 @@ extern bool g_credit_starve;
 extern xm::Layout g_layout;
 extern bool g_ui_patch;
 extern bool g_marker_on;
+extern uint64_t g_last_pub_ms;   // 最近一次发布/提交 GPU 工作时刻（teardown 前等 GPU 静默用）
 extern uint64_t g_dbg_rec;
 extern uint64_t g_dbg_stamp_ok;
 extern uint64_t g_dbg_skip_fmt;

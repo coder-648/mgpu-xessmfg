@@ -109,9 +109,20 @@ bool own_presenter_present_frame(OwnPresenter* p, IDXGISwapChain* chain,
 int      own_presenter_last_result(const OwnPresenter* p);
 double   own_presenter_last_ms(const OwnPresenter* p);
 unsigned own_presenter_k(const OwnPresenter* p);
+// ★ 2026-12-15：动态改 k（2..cap+1，cap 默认至少到 4）。OwnPresenter 预先按容量分配
+//   outputs（k-1 张），改 k 只改下次 Execute/present 的插值张数，不重建 context/资源。
+//   返回 false 表示 k 超出容量被 clamp；实际生效值用 own_presenter_k() 查。
+bool     own_presenter_set_k(OwnPresenter* p, unsigned k);
+// ★ 2026-12-15：自持呈现是否会消费 HUDless 资源。
+//   uiMode==AUTO(0) / BACKBUFFER_HUDLESS(4) 才会在 Execute 里传 hudless + 开 uiComposition；
+//   其他模式（NONE=1 等）OwnPresenter 完全不看 hudless ⇒ 宿主 prep 侧不必重建（真机省 2~5.5ms/批）。
+bool     own_presenter_wants_hudless(const OwnPresenter* p);
 // ★★ 2026-12-14：1X（菜单/无 MV/库关 FG）时只呈现真实帧一次（k 临时=1）。
 //   进入 1X 设 true，回 FG 设 false；可在每批 present 前调用（幂等）。
 void own_presenter_set_real_only(OwnPresenter* p, bool on);
+// ★ 2026-12-16（帧序列 gap → 自配对）：当前帧与上一 Execute 帧不连续（接收侧丢帧/skip）时，
+//   单帧 MV 不能用于跳帧插值（会幽灵/残影）；置位后下一次 Execute 整帧自配对（previous=current）。
+void own_presenter_set_force_self_pair(OwnPresenter* p, bool on);
 
 }  // namespace mgpu::host
 #endif  // _WIN32

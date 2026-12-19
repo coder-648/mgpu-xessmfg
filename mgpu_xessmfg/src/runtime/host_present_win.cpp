@@ -7,8 +7,42 @@
 // ============================================================================
 #include "mgpu/runtime/host_ctx.h"
 #include "mgpu/runtime/own_presenter_win.h"
+#include <cstdlib>
+#include <cstring>
 
 namespace mgpu::host {
+
+// ★ 2026-12-19：XeFG 帧常量约定 A/B 开关（复现台逐项对照；**默认无操作**，生产路径不变）。
+//   MGPU_XEFG_TRANSPOSE=1           view/projection 转置（行/列主序约定 A/B）
+//   MGPU_JITTER_SIGN_X/Y=±1         jitter 符号 A/B
+//   MGPU_JITTER_SCALE=<f>           jitter 缩放（0 = 关掉 jitter）
+//   MGPU_MV_SIGN_X/Y=±1             MV 符号（乘到 mv_scale 上）
+static void host_consts_apply_env(mgpu::fg::XefgFrameConstants& k) {
+    const char* e = nullptr;
+    if ((e = std::getenv("MGPU_XEFG_TRANSPOSE")) != nullptr && std::atoi(e) != 0) {
+        float t[16];
+        mgpu::fg::mat4_transpose(k.view, t);
+        std::memcpy(k.view, t, sizeof(t));
+        mgpu::fg::mat4_transpose(k.projection, t);
+        std::memcpy(k.projection, t, sizeof(t));
+    }
+    if ((e = std::getenv("MGPU_JITTER_SIGN_X")) != nullptr && e[0] != 0) {
+        k.jitter_x *= static_cast<float>(std::atof(e));
+    }
+    if ((e = std::getenv("MGPU_JITTER_SIGN_Y")) != nullptr && e[0] != 0) {
+        k.jitter_y *= static_cast<float>(std::atof(e));
+    }
+    if ((e = std::getenv("MGPU_JITTER_SCALE")) != nullptr && e[0] != 0) {
+        const float sv = static_cast<float>(std::atof(e));
+        k.jitter_x *= sv; k.jitter_y *= sv;
+    }
+    if ((e = std::getenv("MGPU_MV_SIGN_X")) != nullptr && e[0] != 0) {
+        k.mv_scale_x *= static_cast<float>(std::atof(e));
+    }
+    if ((e = std::getenv("MGPU_MV_SIGN_Y")) != nullptr && e[0] != 0) {
+        k.mv_scale_y *= static_cast<float>(std::atof(e));
+    }
+}
 
 // 呈现侧的护栏：离开 stage_present 的**任何**路径都要把槽还回去（§3.4-1：
 //   present 必须先于下一批的资源准备）。RAII 比在每个 return 前手写 release 稳，
@@ -36,6 +70,9 @@ StageResult stage_record_own(LoopState& lc, PrepSlot& sl, bool do_exec) {
     HostCtx& h = lc.h;
     if (sl.sink == nullptr || h.own_presenter == nullptr) { return StageResult::Skip; }
     auto* own = static_cast<mgpu::host::OwnPresenter*>(h.own_presenter);
+    // ★ 2026-12-16（帧序列 gap）：记录上一次 Execute 的 marker seq，用于检测接收侧丢帧(void skip / next_latest drain)。
+    //   gap 时 XeFG 拿到的是非连续对（MV 仅描述相邻两帧）⇒ 插值幽灵/残影；因此本批强制自配对。
+    static uint64_t s_last_exec_seq = 0ull;
 
     // 懒建：专用于 sink→scratch 拷贝的 allocator/list
     if (h.own_cp_alloc == nullptr) {
@@ -121,6 +158,43 @@ StageResult stage_record_own(LoopState& lc, PrepSlot& sl, bool do_exec) {
     //   worker 上，会在第 N 批的 4 帧还没上屏时就跑完 Execute(N+1) ⇒ 库的 history
     //   跑到屏幕前面 ⇒ 重影/闪烁/撕裂（正是 39 §16 "呈现必须与库严格串行"）。
     if (!do_exec) { return StageResult::Ok; }
+    // ★ 2026-12-16（菜单卡死/1X 态修复）：1X（菜单/加载/生产者停发）时**不做 XeFG Execute**。
+    //   原来即使 fg1x/starve1x、present 只呈真帧，这里仍每批用陈旧 MV/depth 跑 k-1 帧插值：
+    //   ① 菜单 60fps 时每帧 28ms GPU 直接把显示卡压死（画面冻住）；
+    //   ② XeFG history 被『陈旧 MV + 新颜色』污染，退出菜单/回来时 -4 或花屏。
+    //   1X 只需要 worker A 段把新颜色拷进 realTex，present 的 realOnly 单帧呈现即可。
+    static const bool s_force_real_only = []() {
+        const char* e = std::getenv("MGPU_OWN_REAL_ONLY");
+        return (e != nullptr) && (e[0] == '1');
+    }();
+    if (!sl.tag_mv || h.fg1x || h.mv_starve1x || h.frame_colour_only || s_force_real_only) {
+        // ★ 2026-12-19（菜单 1X 画面错序/撕裂）：presenter 接下来要做的
+        //   realTex[own_real] → 后缓冲 CopyFull 必须排在 worker A 段（COPY 队列：
+        //   sink → realTex）之后。原来这里直接 return，present 队列与 COPY 队列之间
+        //   没有任何排序 ⇒ 会读到 4 批前的旧 realTex 或半更新的帧（菜单/1X 看起来
+        //   "帧顺序错乱 / 撕裂"）。这里补 GPU 侧 Wait（不阻塞 CPU）。
+        //   同时做自检计数：提交时 copy 若尚未完成 ⇒ 本批必然等过（曾观察到旧帧）。
+        if (h.copy_val_pending != 0ull && h.copy_fence != nullptr) {
+            static uint64_t s_n = 0ull, s_pend = 0ull;
+            static double s_pend_ms = 0.0, s_last_log = 0.0;
+            ++s_n;
+            const double tw0 = now_ms();
+            if (h.copy_fence->GetCompletedValue() < h.copy_val_pending) { ++s_pend; }
+            h.queue->Wait(h.copy_fence.Get(), h.copy_val_pending);
+            s_pend_ms += (now_ms() - tw0);
+            const double tnow = now_ms();
+            if (s_last_log == 0.0) { s_last_log = tnow; }
+            else if (tnow - s_last_log >= 1000.0) {
+                std::printf("[own] 1X order: batches=%llu copy_pending_at_present=%llu wait_sum=%.1fms\n",
+                            static_cast<unsigned long long>(s_n),
+                            static_cast<unsigned long long>(s_pend), s_pend_ms);
+                std::fflush(stdout);
+                s_n = 0ull; s_pend = 0ull; s_pend_ms = 0.0; s_last_log = tnow;
+            }
+        }
+        s_last_exec_seq = 0ull;   // 1X/无 MV 后恢复时首帧自配对
+        return StageResult::Ok;
+    }
     HRESULT ha = h.alloc->Reset();
     HRESULT hl = SUCCEEDED(ha) ? h.list->Reset(h.alloc.Get(), nullptr) : ha;
     h.gt_pres.begin_frame();
@@ -188,6 +262,38 @@ StageResult stage_record_own(LoopState& lc, PrepSlot& sl, bool do_exec) {
         direct = true;
     }
 
+    // ★ 2026-12-16（v2 miss DEGRADED）：最后验证成功槽的 MV/depth + FFX OF
+    //   （当前颜色 + depth 引导）生成更新运动场；失败则回退 last-slot MV/depth。
+    bool of_fb_used = false;
+    if (sl.fallback_degraded && h.ssw == h.W && h.ssh == h.H) {
+        ID3D12Resource* const last_mv = h.ring.mv_local_at(sl.mv_slot);
+        ID3D12Resource* const last_dp = h.ring.depth_local_at(sl.mv_slot);
+        if (last_mv != nullptr && last_dp != nullptr && sl.sink != nullptr) {
+            if (!h.of_fb.ready()) {
+                if (!h.of_fb.init(h.dev.Get(), h.W, h.H)) {
+                    static bool told_of_fail = false;
+                    if (!told_of_fail) {
+                        told_of_fail = true;
+                        std::printf("[of] fallback unavailable -> last-slot MV/depth only\n");
+                        std::fflush(stdout);
+                    }
+                }
+            }
+            if (h.of_fb.ready() &&
+                h.of_fb.record(h.list.Get(), sl.sink, h.colour_mode_force,
+                               last_dp, sl.mv_slot)) {
+                mvRes = h.of_fb.mv();
+                dpRes = last_dp;
+                of_fb_used = true;
+                ++h.n_of_fb_ok;
+            } else {
+                ++h.n_of_fb_fail;
+                mvRes = last_mv;
+                dpRes = last_dp;
+            }
+        }
+    }
+
     // ★ 2026-12-12 诊断：槽位是否真的推进、本地纹理是否每槽独立（每 240 批一行）
     {
         static int dbg_slot_n = 0;
@@ -214,7 +320,21 @@ StageResult stage_record_own(LoopState& lc, PrepSlot& sl, bool do_exec) {
             std::fflush(stdout);
         }
     }
-    const unsigned mw = h.W, mh = h.H, dw = h.W, dh = h.H;
+    // ★ 2026-12-19：MV/DP 纹理尺寸按**实际资源**传给 XeFG（MV_SCALE_PCT<100 时槽更小；
+    //   之前硬写 W×H 会把 1267×712 的 MV 当 4K 传给库 ⇒ 降档的 Execute 收益失效）。
+    unsigned mw = h.W, mh = h.H, dw = h.W, dh = h.H;
+    if (mvRes != nullptr) {
+        const D3D12_RESOURCE_DESC md = mvRes->GetDesc();
+        if (md.Width != 0ull && md.Height != 0u) {
+            mw = static_cast<unsigned>(md.Width); mh = static_cast<unsigned>(md.Height);
+        }
+    }
+    if (dpRes != nullptr) {
+        const D3D12_RESOURCE_DESC dd = dpRes->GetDesc();
+        if (dd.Width != 0ull && dd.Height != 0u) {
+            dw = static_cast<unsigned>(dd.Width); dh = static_cast<unsigned>(dd.Height);
+        }
+    }
     (void)direct;
 
     ID3D12Resource* hudCur = (sl.hud_ok && h.hud.out != nullptr) ? h.hud.out.Get() : nullptr;
@@ -226,12 +346,30 @@ StageResult stage_record_own(LoopState& lc, PrepSlot& sl, bool do_exec) {
         kconsts = mgpu::fg::make_xefg_constants(cam, xcfg);
         mgpu::fg::xm::XmFrameShared fm{};
         if (h.ring.frame_meta(sl.mv_slot, &fm)) {
-            if (kconsts.mv_scale_x == 0.0f) { kconsts.mv_scale_x = fm.mv_scale_x; }
-            if (kconsts.mv_scale_y == 0.0f) { kconsts.mv_scale_y = fm.mv_scale_y; }
-            if (kconsts.jitter_x == 0.0f) { kconsts.jitter_x = fm.jitter_x; }
-            if (kconsts.jitter_y == 0.0f) { kconsts.jitter_y = fm.jitter_y; }
+            // ★ 2026-12-15（真机伪影根因）：**帧元数据优先**。
+            if (fm.mv_scale_x > 0.0f) { kconsts.mv_scale_x = fm.mv_scale_x; }
+            if (fm.mv_scale_y > 0.0f) { kconsts.mv_scale_y = fm.mv_scale_y; }
+            // ★ 2026-12-19：mv_scale 归一到**输出版**（mvecScale × outputW/renderW）。
+            //   producer 的 mv_scale = mvecScale × 游戏 MV 纹理宽 ≈ mvecScale×render_w；
+            //   这样 MV_SCALE_PCT<100（槽被重采样变小）时仍保持正确的像素位移缩放。
+            if (fm.mv_scale_x > 0.0f && fm.render_w != 0u && fm.render_w != h.W) {
+                kconsts.mv_scale_x = fm.mv_scale_x *
+                    (static_cast<float>(h.W) / static_cast<float>(fm.render_w));
+            }
+            if (fm.mv_scale_y > 0.0f && fm.render_h != 0u && fm.render_h != h.H) {
+                kconsts.mv_scale_y = fm.mv_scale_y *
+                    (static_cast<float>(h.H) / static_cast<float>(fm.render_h));
+            }
+            kconsts.jitter_x = fm.jitter_x;
+            kconsts.jitter_y = fm.jitter_y;
         }
     }
+    if (of_fb_used) {
+        // OF MV 按 lock_frame 约定：XeFG 乘以 OF 输出纹理尺寸。
+        kconsts.mv_scale_x = static_cast<float>(h.W);
+        kconsts.mv_scale_y = static_cast<float>(h.H);
+    }
+    host_consts_apply_env(kconsts);
     // ★ 2026-12-12 诊断②：读回**生产者的槽**前 16 字节（码流模式下它是 buffer），
     //   与 `mv_local_` 的读数一起判定：槽里有数据 ⇒ 消费者解码坏了；槽里全 0 ⇒ 生产者没发。
     {
@@ -330,6 +468,13 @@ StageResult stage_record_own(LoopState& lc, PrepSlot& sl, bool do_exec) {
         }();
         static int d_n = 0;
         if (d_on && ++d_n == 120) {
+            {
+                mgpu::fg::xm::XmFrameShared fmd{};
+                const bool fmd_ok = h.ring.frame_meta(sl.mv_slot, &fmd);
+                std::printf("[diag3] fm.mv_scale=(%.4f,%.4f) ok=%d\n",
+                            static_cast<double>(fmd.mv_scale_x), static_cast<double>(fmd.mv_scale_y),
+                            fmd_ok ? 1 : 0);
+            }
             std::printf("[diag3] consts: mv_scale=(%.4f,%.4f) jitter=(%.4f,%.4f) "
                         "render_ms=%.2f view0=%.3f proj0=%.3f proj5=%.3f\n",
                         static_cast<double>(kconsts.mv_scale_x),
@@ -348,6 +493,24 @@ StageResult stage_record_own(LoopState& lc, PrepSlot& sl, bool do_exec) {
         }
     }
     h.gt_pres.stamp(h.list.Get());                       // [1] copy+tag 之后
+    // ★ 2026-12-15（动态 k）：本批 Execute 前把 host 生效的 k 下发 OwnPresenter。
+    //   h.fg_k<=1（自动档 MEASURE/1X 占位）时传 2；真正的 1X 呈现由 present 的 realOnly 降为 1 帧。
+    {
+        const unsigned okk = (h.fg_k >= 2) ? static_cast<unsigned>(h.fg_k) : 2u;
+        (void)mgpu::host::own_presenter_set_k(own, okk);
+    }
+    if (!sl.fallback_degraded && sl.mv_seq != 0ull && s_last_exec_seq != 0ull &&
+        sl.mv_seq != s_last_exec_seq + 1ull) {
+        mgpu::host::own_presenter_set_force_self_pair(own, true);
+        static uint32_t gap_n = 0u; ++gap_n;
+        if ((gap_n <= 5u) || ((gap_n % 60u) == 0u)) {
+            std::printf("[own] pair gap seq %llu -> %llu : self-pair (no interp this batch, gap_n=%u)\n",
+                        static_cast<unsigned long long>(s_last_exec_seq),
+                        static_cast<unsigned long long>(sl.mv_seq), gap_n);
+            std::fflush(stdout);
+        }
+    }
+    s_last_exec_seq = sl.mv_seq;
     const bool ok = mgpu::host::own_presenter_execute(
         own, h.list.Get(), sl.own_real, dpRes, mvRes, dpPrev, mvPrev,
         mw, mh, dw, dh, hudCur, nullptr, &kconsts);
@@ -610,10 +773,19 @@ StageResult stage_record_submit(LoopState& lc, PrepSlot& sl) {
             kconsts = mgpu::fg::make_xefg_constants(cam, xcfg);
             mgpu::fg::xm::XmFrameShared fm{};
             if (h.ring.frame_meta(sl.mv_slot, &fm)) {
-                if (kconsts.mv_scale_x == 0.0f) { kconsts.mv_scale_x = fm.mv_scale_x; }
-                if (kconsts.mv_scale_y == 0.0f) { kconsts.mv_scale_y = fm.mv_scale_y; }
-                if (kconsts.jitter_x == 0.0f) { kconsts.jitter_x = fm.jitter_x; }
-                if (kconsts.jitter_y == 0.0f) { kconsts.jitter_y = fm.jitter_y; }
+                // 同上：帧元数据优先（mv_scale 必须用 producer 的值，不能是相机默认 1.0）
+                if (fm.mv_scale_x > 0.0f) { kconsts.mv_scale_x = fm.mv_scale_x; }
+                if (fm.mv_scale_y > 0.0f) { kconsts.mv_scale_y = fm.mv_scale_y; }
+                if (fm.mv_scale_x > 0.0f && fm.render_w != 0u && fm.render_w != h.W) {
+                    kconsts.mv_scale_x = fm.mv_scale_x *
+                        (static_cast<float>(h.W) / static_cast<float>(fm.render_w));
+                }
+                if (fm.mv_scale_y > 0.0f && fm.render_h != 0u && fm.render_h != h.H) {
+                    kconsts.mv_scale_y = fm.mv_scale_y *
+                        (static_cast<float>(h.H) / static_cast<float>(fm.render_h));
+                }
+                kconsts.jitter_x = fm.jitter_x;
+                kconsts.jitter_y = fm.jitter_y;
             }
             double d_ms = (period > 0.5) ? period : 16.7;
             if (h.game_mode) {
@@ -633,6 +805,7 @@ StageResult stage_record_submit(LoopState& lc, PrepSlot& sl) {
                     static_cast<int64_t>(std::llround(d_ms * 1e6)));
             }
         }
+        host_consts_apply_env(kconsts);
         (void)h.fg.tag_constants(fg_pid_this, &kconsts);
     }
     const HRESULT hcl = h.list->Close();
@@ -689,6 +862,35 @@ StageResult stage_present(LoopState& lc) {
         h.sum_take += tw;
         if (tw > h.max_take) { h.max_take = tw; }
         ++h.n_take;
+        // ★ 2026-12-19 P1：节点队列棘轮延迟 —— take 等待=节点欠载 ⇒ 快升档（加 1 批缓冲）；
+        //   长期（8s）无等待 ⇒ 慢降档回 base。延迟边界 = 实测最大节点等待（1 批=33ms）。
+        if (h.pf_ratchet_on && h.pf_thread) {
+            const uint32_t cur = h.pf_q.depth();
+            const double tnow = now_ms();
+            if (tw > 2.0) {
+                if (cur < h.pf_depth_max) {
+                    const uint32_t nd = cur + 1u;
+                    h.pf_q.set_depth(nd);
+                    ++h.pf_ratch_up_n;
+                    std::printf("[pf-ratchet] depth %u -> %u (take wait %.2fms, up=%u)\n",
+                                cur, nd, tw,
+                                static_cast<unsigned>(h.pf_ratch_up_n));
+                    std::fflush(stdout);
+                }
+                h.pf_ratch_good_since_ms = tnow;
+            } else {
+                if (h.pf_ratch_good_since_ms == 0.0) { h.pf_ratch_good_since_ms = tnow; }
+                if (cur > h.pf_depth_base && tnow - h.pf_ratch_good_since_ms > 8000.0) {
+                    const uint32_t nd = cur - 1u;
+                    h.pf_q.set_depth(nd);
+                    ++h.pf_ratch_down_n;
+                    std::printf("[pf-ratchet] depth %u -> %u (stable 8s, down=%u)\n",
+                                cur, nd, static_cast<unsigned>(h.pf_ratch_down_n));
+                    std::fflush(stdout);
+                    h.pf_ratch_good_since_ms = tnow;
+                }
+            }
+        }
     }
     SlotRelease rel{ h.pf_q };     // 离开本函数（Quit/Skip/正常）时一律 release
     // R3（§6.3.2 第 1 项）：h.iv_in 的**唯一写者**是呈现侧 —— 采集侧只把它
@@ -885,13 +1087,36 @@ StageResult stage_present(LoopState& lc) {
         auto* own = static_cast<mgpu::host::OwnPresenter*>(h.own_presenter);
         // ★★ 2026-12-14（菜单响应慢/延迟高）：1X（生产者关 FG / MV 环饿）时只呈现真实帧一次。
         //   原来 1X 仍走 k 帧循环（k×copy + k×Present，约 k 个 vblank），每批多 25ms 延迟。
-        mgpu::host::own_presenter_set_real_only(own, h.mv_starve1x || h.fg1x || !h.fg_on);
+        static const bool s_force_real_only2 = []() {
+            const char* e = std::getenv("MGPU_OWN_REAL_ONLY");
+            return (e != nullptr) && (e[0] == '1');
+        }();
+        const bool real_only_now = h.mv_starve1x || h.fg1x || !h.fg_on ||
+                                   h.frame_colour_only || s_force_real_only2;
+        mgpu::host::own_presenter_set_real_only(own, real_only_now);
         ID3D12Resource* bbs[HostCtx::kMaxChainBuffers]{};
         const uint32_t nb = (h.bufs < HostCtx::kMaxChainBuffers) ? h.bufs : HostCtx::kMaxChainBuffers;
         for (uint32_t i = 0; i < nb; ++i) { bbs[i] = h.backbuf[i].Get(); }
         hr = mgpu::host::own_presenter_present(own, h.swap.Get(), bbs, h.bufs,
                                               sl.own_real, h.tearing_ok)
                  ? S_OK : E_FAIL;
+        // ★ 2026-12-19（1X 顺序）：real-only 时 B 段早退（不 Execute、不 Signal h.fence）⇒
+        //   下一批 worker 的 A 段（COPY 队列 sink→realTex）不会等本批 presenter 的
+        //   realTex→后缓冲拷贝（读后写竞争）。这里补一次 Signal 并推进 fval_prev_b。
+        if (hr == S_OK && real_only_now && h.fence != nullptr) {
+            ++h.fval;
+            (void)h.queue->Signal(h.fence.Get(), h.fval);
+            h.fval_prev_b = h.fval;
+        }
+        // ★ 2026-12-16 延迟诊断：marker 时间 → 真帧 Present 返回（含本批 4 帧摊开）
+        if (hr == S_OK && h.cap_fid != 0u) {
+            const uint64_t nowm = static_cast<uint64_t>(GetTickCount64());
+            const uint32_t age = static_cast<uint32_t>((nowm - (h.cap_qpc_ms & 0xFFFu)) & 0xFFFu);
+            if (age < 2000u) {
+                h.lat_pres_sum_ms += age; ++h.lat_pres_n;
+                if (age > h.lat_pres_max) { h.lat_pres_max = age; }
+            }
+        }
     } else if (h.fg_on) {
         h.fg.set_present_id(sl.fg_pid);
         // ★ 路线 A / M3：把**真帧**的 Present 包起来 —— 上游据此拿到

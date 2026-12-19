@@ -44,6 +44,9 @@ struct LayoutRequest {
     uint32_t depth_percent   = 100;
     bool     ui_patch        = false;
     bool     hudless         = false;
+    // ★ 2026-12-16：颜色流（协议=kSpStream）的 raw buffer 槽规划。
+    bool     colour_enabled  = false;
+    uint32_t colour_slots    = 16;
     bool     codec_depth     = false;
     uint64_t budget_bytes    = 0;           // 0 = 不检查（producer 额外加 header）
 };
@@ -61,6 +64,8 @@ inline Layout plan_layout(uint32_t render_w, uint32_t render_h, const LayoutRequ
     rr.depth_percent = r.depth_percent;
     rr.ui_enabled = r.ui_patch;
     rr.hudless_enabled = r.hudless;
+    rr.colour_enabled = r.colour_enabled;
+    rr.colour_slots = (r.colour_slots != 0u) ? r.colour_slots : 16u;
     rr.codec_depth = r.codec_depth;
     rr.budget_bytes = r.budget_bytes;
 
@@ -72,7 +77,7 @@ inline Layout plan_layout(uint32_t render_w, uint32_t render_h, const LayoutRequ
     }
     out.needs_rebuild = p.needs_rebuild;
 
-    constexpr uint32_t kMap[kMaxStreams] = { kPlanMv, kPlanDepth, kPlanUi, kPlanHudless };
+    constexpr uint32_t kMap[kMaxStreams] = { kPlanMv, kPlanDepth, kPlanUi, kPlanColour };
     uint64_t cursor = kDataStart;
     for (uint32_t s = 0; s < kMaxStreams; ++s) {
         const StreamPlanEntry& e = p.streams[kMap[s]];

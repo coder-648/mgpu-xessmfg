@@ -1,0 +1,53 @@
+DEPLOY 0.1.163 — 空拍用"上一批"补齐（输出恒 = 120.000），对齐 fixed 模式
+=====================================================================
+
+0.1.162 为什么没改善（真机数据）
+-------------------------------
+改了 slot=k·vblank + sync=0 之后，P_total 从 12.7 降到 9.8（说明 sync=0 生效了），
+但掉帧反而更多：
+
+    out_vb > 2.5 vb 的批占比    0.1.161: 13.2%   ->  0.1.162: 20.1%
+    输出中位                     118.4            ->   115.6
+
+原因在 XeFG 自己的日志里（每 40 帧一条）：
+
+    cadence: input=17.0ms = 2.04 vblanks -> interp=1 (avg 2.00x, 117.6 fps, out = 1.02 vblank/frame)
+    cadence: input=16.0ms = 1.92 vblanks -> interp=1 (avg 2.00x, 125.0 fps, out = 0.96 vblank/frame)
+
+它把一批 2 帧铺在**实测输入间隔**上。我们的网格是 k·vblank = 16.667，
+而游戏实际只能给 16.89（I_game_ms p50 16.89）→ 1.02 vblank/frame
+→ **每 50 帧多出 1 个 vblank（≈0.42 s 一次顿挫，正好对应 p90 = 3.24 vb）**。
+而 120.000 Hz 的面板要吃 120.000 fps 的内容，118.4 贴上去就是 beat。
+
+`--df-pace=fixed --mode 2x` 之所以从不掉帧：它按网格 Present，空拍时**重复上一批**，
+输出恒为 120.000（代价是每 ~50 帧一次重复对，肉眼不可见）。
+
+修改
+----
+VRR 网格模式（默认）空拍时不再"跳过"，改为 **reuse 上一批**（与 fixed 相同）：
+
+    allow_skip = g_df_vrr_arrival || hold_now || !g_have_last
+
+即：只有 `--df-vrr-arrival`（旧行为）、1X / FG-off（没有 interp 可复用）、
+以及还没出过第一批时，才跳过。其余情况按网格补齐 → 输出恒 = 120.000。
+
+校验：df_cap 111 / df_beat 191 / df_scripts 1188 / df_rate 10 / df_smooth 20
+      df_wave 21 / df_sandbox 19 / df_solver 70 / df_switch 11 → 0 failures
+
+部署
+----
+df_test\dynamic_frame.exe   6ef986625476217d5c23153f8836b3bc   (0.1.163)
+回滚：df_test\backup_20261203_012315_v01162\
+
+这轮看
+------
+· K_hold_frames / K_df_rep_frac 会从 0 变成非 0（这是补齐，不是故障）
+· K_df_out_hz 应稳定在 119~121（不再 115.6）
+· frames.jsonl 的 out_vb：>2.5 vb 的比例应从 20% 降到 <2%
+· 主观：0.42 s 一次的顿挫应消失
+
+如果仍然有顿挫
+--------------
+那就是面板没有真的按内容刷新（VRR 未生效：Windows 设置 / 驱动 / OSD 的刷新率读数
+会一直钉在 120）。请打开显示器 OSD 看实时刷新率：内容 118.4 fps 时它应显示 ~118，
+若显示 120 不动，说明 VRR 没接管 —— 这时该查的是显示链路，不是我们的管线。

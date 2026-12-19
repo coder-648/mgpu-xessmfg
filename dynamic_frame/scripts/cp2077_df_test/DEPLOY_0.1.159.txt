@@ -1,0 +1,464 @@
+dynamic_frame 0.1.159 部署说明（2026-12-02）
+==========================================
+
+这一版只改"在哪一层拒绝不合法的 w"，判据一行没动。
+
+文件（bin\x64）:
+  dynamic_frame.exe        515d7be92aaeb3c91e6df4ad5d6767eb
+  fakerFG.dll              e5e3649d113592da0ceaa8da40b74ef8
+  dxgi.dll                （同上，别名）
+  nvngx_dlssg.dll         （同上，别名）
+  xess_mfg_producer.dll    bd81f56bbb3496be627e312d85717489
+
+回滚：df_test\backup_*_v01140\（把 backup 里的 4 个文件拷回 bin\x64 与 df_test）
+
+## 0.1.140 已修（上一轮）
+
+1. 三时间戳装配槽 8 -> 64（`fid & 63`），与 8 个提交槽解耦。
+   07:12 那轮 `bad_order=5619/6599` = 85% 的帧采不到 w：GPU 队列把 CPU 甩开
+   正好 8 帧（`begin - endw = 142.9 ms = 8 x 17.9 ms`），同槽被 fid+8 覆写。
+2. 每槽记 `bfid/wfid/pfid`，三个标记必须同一帧才装配（拒绝跨帧残片）。
+3. 发布门 `win_n >= 16` -> `>= 8`。
+
+## 0.1.159 新增（本轮）
+
+4. **生产者：credit k == 1（1X 直通）时不再采集 w** —— 这是 0.1.127 三态职责表
+   里 `producer 采集: FG ✓ / SHIFT ✓ / 1X ✗` 那一格的实现。
+   旧版只有"k 变即清环"，1X 期间环被菜单帧（w≈4.3 ms）填满并发布，于是
+   t=43.5 那次 3->2 是用菜单帧成本做的决定（f_cap=229 Hz）。
+   现在 1X 里 `win_n` 恒 0 -> 不发布 -> 消费者快照 3 s 后过期 -> `no-w` -> 冻结。
+5. `regime` 变化时 `s_shift_ms` 也重置（w 表的记录门 `window_fresh` 重新计时）。
+
+## 跑完看这三处
+
+producer 日志（每 600 次 Present 一行）:
+
+    df gts: markers b=.. w=.. p=.., triples=.. (NN.N% of frames), work_n=.. win_n=..
+            (bad_order=.. crossfid=.. noncontig=.. skip1x=..)
+
+  triples%  期望 **>= 95%**（0.1.139 是 14.7%）
+  bad_order 期望不再增长
+  skip1x    每开一次菜单涨一段；**1X 期间 win_n 必须是 0**
+
+consumer 日志:
+
+    df k: hold k=N (w=..ms bdN-1=.. buN=.. out=.. kopt=.. mode=../.. pending=.. ...)
+
+  `w` 应该每 0.5 s 都在动；换档后 0.3–0.8 s 内更新成本；
+  `no-w` 只应出现在启动与进出 1X 的瞬间，且此时 `k` 不许变。
+
+
+## 0.1.159 新增（本轮）
+
+6. 过渡态取消不再被 `silent > 1500 ms` 挡住：进 1X / FG-off 时**立刻**取消 stage1/SHIFT
+   并打印 `df k: cancelled (1X): stage=.. shift=.. silent=..ms`。
+   旧写法在菜单里（游戏仍以 1~4 fps 发布）永远不会触发，于是 stage1 的 500 ms 窗口会
+   残留到菜单关闭之后，菜单一关就提交一次换档。
+
+## 关于"进 1X 重置 FG"
+
+- 进 RUN 的完整重置（ready 队列 / 配对 / 节拍 / 批间距 / SetEnabled / fg_set_interp(k_want-1)）
+  已在 160:2944-3000，**位置正确**：1X 里改 interp 会重分配 XeFG 资源（030:469）。
+- 进 1X 的清表（FIFO/投票/w 表/SHIFT）通过 regime 的 1X 位实现，**必须保留**：
+  菜单是改画质的唯一入口，跨菜单保留旧档 w 会让降档用错场景的数据。
+
+
+## 0.1.159（本轮）：决策从"连续控制"改成"事件驱动"
+
+7. **相位机 SETTLE -> DECIDE -> HOLD**：换档/事件/出 1X 之后等一个 64 帧同质窗口，
+   做**一次**决策（可多档跳），然后保持。FIFO(8)/众数/2 拍确认/两段式 stage1-stage2
+   全部删除（约 -180 行）。HOLD 只有两个逃脱，各要连续 2 s：
+     up  : w > k*vblank/0.85      （= 实测输出 < 85%C，可测）
+     down: w <= (k-1)*vblank/0.90 且表里有该档实测（保守，不会振荡）
+8. **regime 不再含 1X**：开菜单/暂停/看地图不再清空每档实测表；只有真画质变化才清。
+   同时新增**画质变化事件源**：`frames[].render_w/h`（upscaler 输入尺寸）。
+   生产端 `producer.render_w` 是流尺寸（实测恒 2560x1440），抓不到画质变化。
+9. 多档跳：DECIDE 直接跳到目标档，不再逐档爬（大跳变 4-6 s -> 1 次）。
+
+## 跑完看这几行
+
+    df k: DECIDE k=3 -> 2 (w=16.4ms bd2=18.5 bu3=29.4 out=118.0 up=0 dn=2 intent=0 win=1600ms)
+    df k: 3 -> 2 (decide, w=16.4ms b2=19.6 out=118.0)
+    df k: hold k=2 (w=17.0ms bd1=9.3 bu2=19.6 out=117.0 kopt=2 phase=hold pending=1 hold)
+    df k: event - render 3840x2160 (intent=0Hz) changed -> re-deciding after one window
+
+  期望：
+    · 每次画质切换只出现 **一次** DECIDE；稳态只有 hold 行
+    · `event - render ...` 应该在用户改画质时出现（这是 0.143 新增的观测点）
+    · 换档后 1.6 s 内是 phase=settle，不要再看到 hold-up/hold-down 之外的换档
+
+## 回滚
+
+  df_test\backup_*_v01142\（4 个文件拷回 bin\x64 与 df_test）
+
+
+## 0.1.159（本轮）：升档用实测输出；降档只走实测/探针
+
+10. **升档判据换成实测输出** `out = k/batch_ms`：
+      up_need = out < out_min*C
+      k_need  = ceil(out_min*C*batch_ms/1000)
+    修掉"启动/加载时 w 很小而实际输出只有 54~70 却永不升档"，也修掉启动那次
+    用 w 跳到 k=2 把输出砍半（95 -> 54）。
+11. **HOLD 的 down 逃脱删除**（它在数学上只可能在欠供时成立，只会更糟）。
+12. **降档只能靠实测**：表里已有该档实测 -> 直接跳；否则**探一档**，由下一个同质
+    窗口的实测输出裁决（PROBE ok / PROBE fail -> 回退 + 60 s 冷却）。
+    探针资格：GPU 必须饱和 `w >= 0.90*k*vblank`（DLAA 0.99 允许；启动加载 0.53 禁止）。
+13. 第一次拿到真实渲染尺寸（>=256）只**采纳**，不再当成"用户改画质"的事件。
+
+## 跑完看这几行
+
+    df k: DECIDE k=4 -> 4 (probe, w=24.8ms out=120.0/102 bd3=27.8 bu4=39.2 sat=1 win=2133ms)
+    df k: PROBE ok k=3 (out=119.9 >= 102) -> keep, w(24.1ms) recorded
+    df k: PROBE fail k=2 (out=88.0 < 102) -> back to 3 (cooled 60s)
+    df k: 4 -> 3 (probe, w=24.8ms b3=29.4 out=120.0)
+    df k: hold k=3 (w=24.9ms bd2=18.5 bu3=29.4 out=120.0 kopt=3 phase=hold pending=1 hold)
+
+  期望：
+    · 启动后不应再出现"k 跳到 2 并且输出掉到 50-70" —— 若加载慢，应该升档而不是降档
+    · 每次画质变化最多 **一次** PROBE（ok 或 fail 各一次）
+    · 稳态只有 hold 行，`sat=1`
+    · `PROBE fail` 之后该档 60 s 内不应再出现 probe
+
+## 回滚
+
+  df_test\backup_*_v01143\（4 个文件拷回 bin\x64 与 df_test）
+
+
+## 0.1.159（本轮）：自由测量窗（无反压）—— w 的语义归位
+
+14. 事件（启动 / 出 1X / render-size 变）时开一个 **1000 ms 无反压窗口**：
+    k 与插值张数不变，只关掉 backpressure。窗口里生产端报的 w 是**干净余量**。
+15. `w_trust` 改为"样本来自窗口内"：`cap.qpc_ms >= 开窗时刻` 且 `wait% <= 15`。
+16. DECIDE 用**原始闭式**一次：`k_opt = min{k' : w <= k'*vblank/out_min}`
+    （降入用 out_min_dn=0.90）。**探针/饱和判定/每档表/HOLD 降档全部删除**。
+17. HOLD 只剩一个逃脱：实测输出 `k/batch < out_min*C` 连续 2 s -> 升档。
+
+## 跑完看这几行
+
+    df k: FREE window 1000ms - measuring the render card without backpressure (k=4)
+    df k: DECIDE k=4 -> 2 (decide-down, w=12.9ms free, b4=39.2 bd3=27.8 out=95.2 wait=4% samples=48 settled=940ms)
+    df k: 4 -> 2 (decide-down, w=12.9ms b2=19.6 out=95.2)
+    df k: hold k=2 (w=16.4ms bd1=9.3 bu2=19.6 out=117.0 kopt=2 phase=hold pending=1 hold)
+
+  期望：
+    · 每次事件只出现 **一次** `FREE window` + **一次** `DECIDE`
+    · DECIDE 行里 `wait=0..15%`（证明窗口里没有反压）、`samples` 足够（>=16）
+    · DECIDE 也可能直接 `decide-hold`（说明当前档位就是最优，不改）
+    · 启动后不应再出现输出掉到 50~70 的段落
+    · HOLD 期间只有 `hold` 行（`w` 是稳态反压值，仅供参考，不再参与决策）
+
+## 回滚
+
+  df_test\backup_*_v01144\（4 个文件拷回 bin\x64 与 df_test）
+
+
+## 0.1.159（本轮）：删掉 HOLD 的逃脱 —— 事件之间不换档
+
+18. `HOLD：什么都不做`。删除"实测输出 < 85%C 连续 2 s -> 升档"这条逃脱。
+    理由：事件之间没有干净的 w；每次换档代价 0.7 s 的 66% 凹陷；重场景是瞬态交给 VRR；
+    升档会把输入钉到 C/k（更低），对重场景是反方向。
+19. 换档后进入 HOLD，**不再重新决策**（一个事件只决策一次）。
+20. 自由窗可重试 3 次；仍失败则用当前 w 尽力决策一次并打印警告（避免卡在 SETTLE）。
+
+## 跑完看这几行
+
+    df k: FREE window 1000ms - measuring the render card without backpressure (k=4)
+    df k: DECIDE k=4 -> 2 (decide-down, w=12.9ms free, b4=39.2 bd3=27.8 out=95.2 wait=4% samples=48 settled=940ms)
+    df k: 4 -> 2 (decide-down, w=12.9ms b2=19.6 out=95.2)
+    df k: hold k=2 (w=16.4ms bd1=9.3 bu2=19.6 out=117.0 kopt=2 phase=hold pending=1 hold)
+    df k: hold k=2 (... out=88.0 ... hold)      <- 输出掉了也**不动**（这是设计）
+
+  期望：
+    · 每个事件：1 次 FREE window + 1 次 DECIDE + 至多 1 次换档
+    · 之后只有 hold 行；**输出即使在 80~90 徘徊也不再换档**
+    · K_k_switches 应该 = 画质切换次数（个别启动/事件额外 +1）
+    · 若出现 `DECIDE without a clean free sample`，把该行发我（说明窗口拿不到干净样本）
+
+## 回滚
+
+  df_test\backup_*_v01145\（4 个文件拷回 bin\x64 与 df_test）
+
+
+## 0.1.159（本轮）：修自由窗的两个采样 bug
+
+21. 生产者：**bp 关掉时让 `bp_wait_us_ema` 衰减**（/4）。旧写法只在 bp 开着时更新，
+    于是 1X/自由窗里 `wait%` 冻结在 100%（22:04 那轮：1X 里游戏 220 fps，wait 仍报 100），
+    消费者判"样本不干净"→ 3 次重试全失败 → 用混合环的 w 做了决策。
+22. 生产者：`pace.shift_gen` 变化 -> **清 work 环重攒**。消费者开自由窗时 bump 它，
+    于是窗口里的 p50 只可能来自窗口内的帧（修 "开菜单 k 不变 -> 关菜单" 后环没清，
+    `settled=3594ms / w=13.6` 那种混合值）。
+23. 消费者：`free_sample` 再加 `work_n >= 16`。
+
+## 跑完看这几行
+
+    df k: FREE window 1000ms - measuring the render card without backpressure (k=3)
+    df k: DECIDE k=3 -> 2 (decide-down, w=13.2ms free, b3=29.4 bd2=18.5 out=126.9 wait=0% samples=52 settled=980ms)
+    df k: 3 -> 2 (decide-down, w=13.2ms b2=19.6 out=126.9)
+
+  期望（这是本版的验收口径）：
+    · **每次 DECIDE 都带 `wait=0..15%`**，不再出现 `DECIDE without a clean free sample`
+    · `settled` 每次都在 ~500-1000ms（= 窗口里重攒的样本），不再出现 3000ms+
+    · 每个事件 1 次 FREE + 1 次 DECIDE + 至多 1 次换档；之后只有 hold
+    · 稳态输出在 87~123 之间波动是 VRR 的正常范围，不再触发任何换档
+
+## 回滚
+
+  df_test\backup_*_v01146\（4 个文件拷回 bin\x64 与 df_test）
+
+
+## 0.1.159（本轮）：整体时态 = 3 态；MEASURE 等"画面稳定"再决策
+
+24. 协议：`DfPaceClock::state`（0=RUN 1=MEASURE 2=1X），消费者唯一拥有。
+25. 生产者：**只在 MEASURE 态采集 w**（旧写法是 "k != 1" 这种值判断）。
+26. 消费者三态机：
+      事件（启动 / render-size 变）-> MEASURE（bp off、credit=1、插值不变）
+      等"画面稳定"：最近 4 个 tick 游戏帧间隔极差/中位 < 5%（8s 超时）
+      -> DECIDE 一次 k = clamp(ceil(out_min*C*w/1000), 2, kmax) -> RUN
+      普通 1X 退出且 render-size 没变 -> 直接回 RUN（不测量、不换档、不重编译）
+27. 删除：自由窗计时器 / wait% 判据 / samples+settled 组合 / 3 次重试 / best-effort。
+
+## 跑完看这几行
+
+    df k: event - render 2560x1440 (intent=0Hz) changed -> MEASURE (k=1, no backpressure) until the game rate settles
+    df k: DECIDE k=3 -> 2 (w=16.8ms, game 17.1ms=58.5fps, settled 5210ms, samples=61) -> k=2
+    df k: 3 -> 2 (decide, w=16.8ms b2=19.6 out=0.0)
+    df k: hold k=2 (w=16.9ms bd1=9.3 bu2=19.6 out=110.0 kopt=2 phase=run pending=1 run)
+
+  期望（本版验收口径）：
+    · 每个事件：1 次 `event -> MEASURE` + 1 次 DECIDE + 至多 1 次换档
+    · `settled` 应该是**几秒**（等游戏帧率稳定），并且 `game Xfps` 与随后稳态一致
+    · 菜单开/关（不改画质）**不应产生任何 MEASURE / DECIDE / 换档**
+    · 之后只有 `phase=run` 的行；输出波动不再换档
+
+## 回滚
+
+  df_test\backup_*_v01147\（4 个文件拷回 bin\x64 与 df_test）
+
+
+## 0.1.159（本轮）：VRR 批周期锚回面板网格（修"输出比原始帧还低"）
+
+28. `df_pace_period` 的 VRR 分支：`p = 1000/f_in` -> **`p = k*vblank`**。
+    旧公式与 credit 的 C/k 自引用（p 决定发布间隔，发布间隔又决定 p），环路可在
+    [k*vmin, k*vmax] 任意自洽 —— 真机 k=2 落到 28 ms -> 输出 71 fps（比原始帧率还低）、
+    输入被压到 35 -> 渲染卡占用大跌。k=3 时 1/f_in 恰好等于 25=3*vblank，所以只有 DLAA 正常。
+
+## 跑完看这几行
+
+    t     k  K_df_batch_ms  K_df_out_hz  K_gpu_frame_hz  K_pace_period_ms
+    (k=2)     ~16.7          ~120          ~60             ~16.7
+    (k=3)     ~25.0          ~120          ~40             ~25.0
+
+  验收口径：**`K_df_batch_ms` 必须 ≈ k × (1000/refresh_hz)**，与输入帧率无关。
+    · k=2 时约 16.7 ms、k=3 时约 25.0 ms；如果又漂到 20~30 ms，就是老 bug 回来了
+    · 各画质档（含 Balanced 起步）输出都应接近 120（±VRR 抖动）
+
+## 回滚
+
+  df_test\backup_*_v01148\（4 个文件拷回 bin\x64 与 df_test）
+
+
+## 0.1.159（本轮）：换档 = 一次整体 reset（补上手工流程里"关/开 consumer"那一步）
+
+29. 换档时执行 reset：丢弃 ready 里 MEASURE 期抓的批次、清 presenter 锚点与批间距环、
+    fg_set_interp 带 force（库按新输入间隔重新规划）、网格已由 shift_gen 重锚。
+30. 新增日志：`df reset: k=..->.. drained=.. batch-ring cleared, interp=..x, presenter re-anchored`
+31. 可选重型重置：`--df-xefg-reset=full`（额外 SetEnabled(false/true)，贴合手工流程，
+    但配对会短暂中断）。默认关闭。
+
+## 跑完看这几行
+
+    df k: DECIDE k=4 -> 2 (w=11.5ms, game 11.6ms=86.6fps, settled 2000ms, samples=64) -> k=2
+    df reset: k=4->2 drained=2 batch-ring cleared, interp=2x, presenter re-anchored
+    df k: hold k=2 (w=.. out=118..120 kopt=2 phase=run run)
+
+  验收口径（这次是两个数一起看）：
+    · K_df_batch_ms ≈ k × 8.33（k=2 → 16.7、k=3 → 25.0）
+    · M1_mean_vb  ≈ k（k=2 → 2.0、k=3 → 3.0）—— 这个比 batch 更直接：
+      一批占几个 vblank 就是 XeFG 的 plan，它必须等于 k
+    · 各画质档（含 Balanced 起步）输出都应接近 120
+  如果 M1_mean_vb 还是 3.4 @ k=2，就试 --df-xefg-reset=full 再跑一轮做 A/B。
+
+## 回滚
+
+  df_test\backup_*_v01149\（4 个文件拷回 bin\x64 与 df_test）
+
+
+## 0.1.159（本轮）：决策时点 = 每一次 1X→FG 切换
+
+32. 决策时点从"render-size 变化"改成 **每一次 1X→FG 切换**（用户的判断：游戏里
+    传送/加载/过场这些"场景重建"我们感知不到，能感知的只有 FG 门控 = 1X→FG）。
+33. 删掉"启动测量"分支与"render-size 没变就回 RUN"的捷径 —— 启动与后续切换同一套流程。
+34. 换档时跨 2 档以上自动做重型 XeFG 重置（0.151 起；0.152 保留）。
+
+## 跑完看这几行
+
+    df k: event - render ... 或 1X 退出
+    df k: DECIDE k=3 -> 3 (w=21.6ms, game 21.6ms=46.3fps, settled 2510ms, samples=64) -> k=3
+    df k: hold k=3 (... phase=run ...)
+
+  验收口径：
+    · 每次 **1X→FG** 都应出现一次 `DECIDE`（背包/地图也一样，多数会是 k 不变）
+    · 传送/加载回 FG 后，若场景变重，k 应自动升（这正是之前漏掉的场景）
+    · `M1_mean_vb ≈ k` 在所有段都成立（启动段也要 2.0）
+    · `K_k_switches` 仍应很小（大多数 DECIDE 是 k 不变）
+
+## 回滚
+
+  df_test\backup_*_v01151\（2 个文件拷回 df_test）
+
+
+## 0.1.159（本轮）：稳定判据 4->3 样本；切档作废在飞帧
+
+35. MEASURE 的稳定判据 4 个样本（2.0 s）-> **3 个（1.5 s）**，判据不放宽（极差/中位 <5%）。
+    每次决策省 0.5 s，启动爬升与每次切档都受益。
+36. 切档时**作废在飞帧**（presented_seq/copied_seq 推到 pub_seq），消掉切换后
+    那 1 个窗口的过冲（真机 t=96.4: batch 18.71ms / out 读数 160）。
+
+## 跑完看这几行
+
+    df k: DECIDE k=2 -> 3 (w=19.7ms, game 19.7ms=50.7fps, settled 1500ms, samples=64) -> k=3
+    df reset: k=2->3 drained=1 batch-ring cleared, interp=3x, presenter re-anchored
+
+  验收口径：
+    · `settled` 应从 2000ms 变成 **1500ms**（决策更快 0.5 s）
+    · 换档后第一个窗口不应再出现 out 读数远超 120 / mean_vb 小于 k（过冲已消）
+    · 启动爬升应从 ~7 s 缩到 ~6.5 s；剩余时间在 FSM 准入与消费卡着色器预热（非我们能控）
+    · 稳态仍是 M1_mean_vb == k、输出 ~120
+
+## 回滚
+
+  df_test\backup_*_v01152\（2 个文件拷回 df_test）
+
+
+## 0.1.159（本轮）：credit 网格不得超过渲染卡能力（修"掉档悬崖"）
+
+37. 生产者：`tick = max(k*vblank, work_p50)`。真机（k=2）`work` 15.6~18.1 ms 跨在
+    tick=16.67 两侧；网格是绝对相位，错过一次槽位要等整拍 -> period 一半 16.67
+    一半 33.3 -> 中位数 26 ms -> 输入 38/s -> 输出 76 fps（而 k=3 因为 work<25 恒定内
+    所以是 120）。改为取较大者：k=2 时输出 112 而不是 76。
+38. 0.154：恢复全程采集（`K_cap_period_ms/work_ms` 在 RUN 期也会发布）。
+
+## 跑完看这几行（k=2 段）
+
+    K_cap_work_ms   ~17-18      每帧渲染工作
+    K_cap_period_ms 应 ≈ work（不再是 26 的"一半一半"）
+    K_df_out_hz     应从 ~76 变成 ~112（或更高）
+    M1_mean_vb      k=2 时不应再是 3.0-3.3
+
+  验收口径：
+    · k=2 段的 `period` 应等于 `max(16.67, work)`，不再出现 26 ms 这种"分裂中位数"
+    · 输出不再出现 76-96 的段落；k=3 段保持 120
+    · 若 k=2 段输出落在 110-115 而面板 120 没满，那是"渲染卡确实只能给 56 输入 fps"，
+      属物理边界（k=3 才是填满的那一档）
+
+## 回滚
+
+  df_test\backup_*_v01154\（4 个文件拷回）
+
+
+## 0.1.159（本轮）：在飞上限 2 -> 6（切断"输入率被 ack 拖住"的闭环）
+
+39. `pace.in_flight_max` 下限 2 -> **6**（环 16 槽，安全）。真机（k=2）
+    `K_pending == K_pace_inflight_max == 2`，生产者被在飞上限钉死 -> 只能等 present 后的
+    ack -> 实际输入间隔 26 ms -> XeFG 按实测输入间隔摊帧（1.56 vblank/frame）-> present
+    仍是 26 ms -> 自确认。给 6 帧松弛后生产者按 16.67 网格发布，loop 收敛到 120。
+40. 0.155：credit 网格取 max(k*vblank, work_p50)（防"work 跨网格 -> 整拍掉档"）。
+
+## 跑完看这几行（k=2 段）
+
+    K_pending       应从 2-3 变成 0-2（在飞不再顶到上限）
+    K_pace_inflight_max 应是 6（或更大）
+    K_cap_period_ms 应 ≈ 16.7（不再是 26-28）
+    cadence 行：`input=` 应 ≈ 16-17ms（不再是 26ms）→ `1.0 vblank/frame`
+    K_df_out_hz     应 ≈ 120
+    M1_mean_vb      应 ≈ 2.0
+
+  验收口径：k=2 段若 period≈16.7 / out≈120 / mean_vb≈2.0，则整个闭环被切开，到此收敛。
+  若 period 仍是 26 但 pending 已经变小，说明还有第二处 ack 耦合（`--df-queue` / ready 深度 1）。
+
+## 回滚
+
+  df_test\backup_*_v01155\（4 个文件拷回）
+
+
+## 0.1.159（本轮）：档位按整数 vblank 选（k = ceil(w/vblank)）
+
+41. 决策：`m = ceil(w/vblank)`；`k = ceil(out_min*m)`，并夹到 `>= m`（m>=2 时等价于 k=m）。
+    -> 一批正好占 m 个 vblank -> out = 120 精确，不再在 120/80 之间摆。
+    真机（00:09）`work=17.9ms -> 旧式 k=2（非整数网格 2.15 vb）-> period 18<->25、
+    out 110<->75、占用 55%<->85%；新式 k=3 -> 网格 25ms=3 vb 整 -> 120 稳定。
+42. 生产者安全网：若仍需把 tick 抬到 work，**必须向上取整到整数 vblank**（0.155 直接取 w，
+    造出了 2.15 vb 的非整数网格）。
+43. 0.156：在飞上限 2 -> 6（切断"输入率被 present 后的 ack 拖住"的闭环）。
+
+## 跑完看这几行
+
+    df k: DECIDE k=2 -> 3 (w=17.9ms, game 17.9ms=55.9fps, settled 1500ms, samples=64) -> k=3
+
+  验收口径：
+    · `K_cap_period_ms` 应恒等于 k*vblank（2->16.7、3->25.0、4->33.3），不再出现 18/26 交替
+    · `K_df_out_hz` 应稳定在 ~120（不再 110<->75）
+    · `M1_mean_vb` 恒等于 k（2.000 / 3.000），不再 2.1<->3.0
+    · 渲染卡占用不应再在 55%/85% 之间跳
+    · k 会比以前**大一档**（因为整数 vblank 不再允许"85% 占位"）—— 这是预期
+
+## 回滚
+
+  df_test\backup_*_v01156\（4 个文件拷回）
+
+
+## 0.1.159（本轮）：撤回 0.155/0.157 —— k 只由 w 决定，网格只允许整数 vblank
+
+44. 决策回到 `k = ceil(out_min*C*w/1000)`（**只由 w 决定**）；撤回 0.157 的
+    `k=ceil(w/vblank)`（那是用执行器量化去抬高档位）。
+45. 生产者网格回到 `tick = k*vblank`（**整数个 vblank**）；撤回 0.155 的
+    `tick=max(k*vblank, work)`（它把 k=2 的网格变成 2.15 vb，造成 120/80 摆动、
+    占用 55%/85% 跳）。
+46. 保留 0.154（RUN 期采集）与 0.156（在飞上限下限 6）。
+
+## 这轮要看的（这是从未测过的组合）
+
+    k=2 段：K_cap_period_ms 应严格 = 16.67（2 个 vblank 整），不再 18 or 25
+            K_cap_work_ms   是关键：<= 16.67 还是 ~17.9
+            K_df_out_hz     120 稳（若 work<=16.67）
+            M1_mean_vb      2.000
+
+  两种结果的含义：
+    · work <= 16.67、period=16.67、out=120  -> 之前的 17.9 是 0.155 非整数网格造成的假象，收敛。
+    · work 仍 ~17.9（>网格）                -> k=2 确实装不下 60/s；问题不在公式，而在
+      "w 在哪测"（自由跑 13.7 vs 工作点 17.9）。下一步修测量口径，不动公式。
+
+## 回滚
+
+  df_test\backup_*_v01157\（4 个文件拷回）
+
+
+## 0.1.159（本轮）：删掉 in_flight_max（0.122 的 Little 定律），它成了唯一限速者
+
+47. 生产者的 credit 只保留"网格 + 环容量"：`slots = ring_slots()-2`（16 槽 -> 14）。
+    旧版读 `pace.in_flight_max`（Little 定律，实测 6），而真机 `K_pending == 6` 说明
+    它是**唯一**限定输入速率的项 -> 绕过 credit 网格 -> 消费者 ack 慢就拖住输入 ->
+    XeFG 按实测输入间隔摊帧 -> 更慢（双吸引子：I_arrival_ms 只有 16.67 或 23~27）。
+48. 执行链现在只有一件事：credit 限 C/k，XeFG 无脑 x(k-1)。
+
+## 跑完看这几行（k=2 段）
+
+    I_arrival_ms    应恒为 ~16.67（不再出现 23~27）
+    K_df_out_hz     应稳定 ~120（不再 76~91）
+    M1_mean_vb      应恒 = k
+    K_pending       应 1~2（不再顶到上限）
+
+  若仍有 23~27 的段，则说明消费者确实吃不下 60 输入/s（不是自确认），
+  那时要看 P_total_ms 是否 >16.7 —— 那才是真的容量问题。
+
+## 回滚
+
+  df_test\backup_*_v01158\（4 个文件拷回）
+
+## 建议顺序
+
+  df_00_preflight.bat
+  df_97_vrrfill.bat     DLAA 40 s -> Quality 40 s -> DLAA 40 s（中间可开菜单）
+  df_97_cpu45.bat       限帧 45
+  df_97_fill120.bat     贴满模式 A/B
+  df_98_verify.bat

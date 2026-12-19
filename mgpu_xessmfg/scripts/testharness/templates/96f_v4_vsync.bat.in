@@ -1,0 +1,81 @@
+@echo off
+setlocal EnableExtensions
+rem ===========================================================================
+rem  96f: v4 —— 非 VRR consumer（docs/rewrite/37 §3、39 §2、40 测试计划）
+rem  ---------------------------------------------------------------------------
+rem  与 96e 的**唯一**区别就是 v4 的四项决策 + 两项新机制，其余 env 完全照抄
+rem  （desc 链 / 12 buffers / waitable / self pacing / flip meter sw / frame meter），
+rem  这样"96e vs 96f"就是单变量对比。
+rem
+rem  v4 的四项（37 §3）：
+rem    H = C                    MGPU_V4_H_EQ_C=1        （不再 116，去掉 3.3% 余量）
+rem    present sync=1           MGPU_VRR_PRESENT=1      （FLIP_DISCARD，tear-free）
+rem    关每批重锚               MGPU_FLIP_ANCHOR=0
+rem    VrrPolicy 不驱动模式      MGPU_VRR_POLICY_DRIVE=0
+rem  v4 的两项新机制（39 §2）：
+rem    V1 名义 vblank 锁相 pacer MGPU_PACER=1 / MGPU_PACER_WAITABLE=1
+rem    V2 vsync 带 k 环          MGPU_K_BAND_VSYNC=1     （k·in ∈ [0.92C, C]）
+rem    V3 present/worker 拆线程   MGPU_PF_THREAD=1        （v4 默认就是 1）
+rem ===========================================================================
+set "TEST=%~dp0"
+set "BIN=%TEST%bin"
+set "LOGS=%TEST%logs"
+set "LOG=%LOGS%\vrr_host_v4.log"
+if not exist "%LOGS%" mkdir "%LOGS%"
+if not exist "%BIN%\mgpu_vrr_host.exe" goto no_exe
+taskkill /F /IM mgpu_vrr_host.exe >nul 2>&1
+timeout /t 1 /nobreak >nul
+set "MGPU_HOST_SOURCE=game"
+set "MGPU_GAME_EXE=Cyberpunk2077.exe"
+set "MGPU_HOST_SECS=86400"
+set "MGPU_HOST_FG=1"
+set "MGPU_HOST_FG_MV=1"
+set "MGPU_HOST_FAKE_MV=0"
+set "MGPU_HOST_FG_LOG=1"
+set "MGPU_HOST_CHAIN=desc"
+rem  固定档（MGPU_HOST_FG_K>0）是唯一有 MV/Depth acquire + present 的分支；
+rem  k 的**值**由 vsync 带环接管（MGPU_FSR_KMIN/KMAX 决定可动范围，默认 [2,4]）。
+set "MGPU_HOST_FG_K=4"
+rem  12 buffers + maxlat 11：整批 k 帧 + 下一批都要能装下（96e 的结论，别改）。
+set "MGPU_HOST_BUFFERS=12"
+set "MGPU_FG_MAXLAT=11"
+rem  ★ v4：present 改 sync=1（96e 是 3=immediate）。这一行是 V0 的核心。
+set "MGPU_VRR_PRESENT=1"
+set "MGPU_V4_H_EQ_C=1"
+set "MGPU_FLIP_ANCHOR=0"
+set "MGPU_VRR_POLICY_DRIVE=0"
+rem  ★ v4 V1：名义 vblank 锁相。MGPU_PACER=0 回退"提交完立刻下一轮"（96e 行为）。
+set "MGPU_PACER=1"
+set "MGPU_PACER_WAITABLE=1"
+rem  ★ v4 V2：vsync 带 k 环。=0 回退 FSR-lane 的 k_gear_sw（34）。
+set "MGPU_K_BAND_VSYNC=1"
+rem  ★ v4 V3：capture+prepare 放 worker，present 留主线程（v4 默认 1）。=0 回退五段同线程。
+set "MGPU_PF_THREAD=1"
+rem  —— 以下与 96e 逐行相同（批内节奏 + meter 的既有形态）——
+set "MGPU_HOST_WAITABLE=1"
+set "MGPU_HOST_TEARING_FLAG=0"
+set "MGPU_HOST_CLICK_THROUGH=0"
+set "MGPU_HOST_INPUT_FORWARD=0"
+set "MGPU_FLIP_QUEUE=1"
+set "MGPU_XEFG_PACING=self"
+set "MGPU_FLIP_METER=sw"
+set "MGPU_FRAME_METER=1"
+set "MGPU_SW_VARIANCE=0"
+set "MGPU_SW_CPU_PACE=1"
+set "MGPU_MARKER_READ=0"
+set "MGPU_FSR_REGULATE=1"
+set "MGPU_FSR_FLOOR_PCT=100"
+rem  ★ 不要设 MGPU_FSR_KMIN=4：那会把 k 锁死，V2 的带环就没有可动空间了。
+rem    （对比实验：加 MGPU_FSR_KMIN=4 MGPU_FSR_KMAX=4 即回到 96e 的"锁 k=4"形态。）
+set "MGPU_HOST_JSONL=%LOGS%\vrr_host_v4.jsonl"
+pushd "%BIN%"
+"%BIN%\mgpu_vrr_host.exe" >> "%LOG%" 2>&1
+set "RC=%errorlevel%"
+popd
+(echo exit=%RC%) >> "%LOG%"
+pause
+exit /b 0
+:no_exe
+type "%LOG%"
+pause
+exit /b 1

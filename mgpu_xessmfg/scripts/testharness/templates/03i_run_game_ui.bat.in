@@ -1,0 +1,22 @@
+@echo off
+rem ============================================================================
+rem  03i: ISOLATION STEP D -- C + UI patch (hudless reconstruction)
+rem
+rem  Isolates item #2 of the interference audit: MGPU_UI_PATCH=1 adds a compute
+rem  pass per frame for the HUDless/UI support domain. Nobody uses it without a
+rem  consumer.
+rem
+rem  Run WITHOUT the consumer. Record RTSS after ~60s, same scene:
+rem      fps / GPU util / frame time
+rem  D vs C gives the cost of the UI patch pass in ms/frame.
+rem  (Step E = the current 03f: D + MGPU_ADVERTISE_FG=1 = the full FG chain.)
+rem ============================================================================
+setlocal EnableExtensions
+set "MGPU_ADVERTISE_FG=0"
+set "MGPU_RECORD_COPY=2"
+set "MGPU_UI_PATCH=1"
+set "MGPU_PACE=0"
+set "MGPU_CREDIT=0"
+echo [D] ADVERTISE_FG=0 RECORD_COPY=2 UI_PATCH=1 PACE=0 CREDIT=0
+echo [D] no consumer. record RTSS fps / GPU util / frame time (~60s, same scene)
+call "%~dp003_run_game.bat"

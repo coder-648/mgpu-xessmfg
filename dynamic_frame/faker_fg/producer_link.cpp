@@ -75,6 +75,15 @@ void producer_present(void* queue)
     fg_present_done();
 }
 
+// v0.1.99：帧首标记（api v6）。只转发；老 producer 没有这个入口时是空操作。
+void producer_frame_begin(void* queue)
+{
+    if (g_producer_api != nullptr && g_producer_api->version >= 6u &&
+        g_producer_api->frame_begin != nullptr) {
+        g_producer_api->frame_begin(queue);
+    }
+}
+
 void producer_game_fg(bool enabled)
 {
     // v0.1.77：只有 api v5 才有这个入口。老 producer（v2-v4）直接跳过，消费者继续用

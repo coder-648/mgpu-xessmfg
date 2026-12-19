@@ -299,7 +299,8 @@ OptiScaler 的 DynamicMFG 目标是"贴着目标帧率选最小倍数"，那套�
 | `--buffers 3` / `--latency 2` | 2x 时实测无差别；4x 贴 vblank 时理论上限也不在缓冲 |
 | 把 MV/深度直接写进本地堆 | 跨卡 peer write 必须 `ALLOW_CROSS_ADAPTER`，本地副本无法省 |
 | 自己实现 XeFG 网络（MFG-Unlocker 的 `source/native/xess/`，自带 UNet/splat 着色器 + CUDA 路线） | 工程量另开一个项目级别，不是调优 |
-| flip queue / AMD flip meter（Unlocker v1.7.0） | 只适用于他们**自己 Present** 的路径；我们这条由 XeFG 接管 Present，且 RX 6000 没有该 meter |
+| flip queue（Unlocker v1.7.1，**AMD 上就是这条**） | **不是**"他们自己 Present 的路径"：它 hook 的正是 XeFG 的 native Present，RX 6000/6750 GRE **不需要**驱动 meter。详见 [`FLIP_QUEUE_MFG_UNLOCKER.md`](FLIP_QUEUE_MFG_UNLOCKER.md)（2026-12-08 更正） |
+| AMD `IAmdExtFlipMeter`（驱动级） | 只在 RX 9000 + Adrenalin 26.10.1 有；RX 6000/7000 恒 `E_NOINTERFACE` —— 与我们实测一致，且不是必需 |
 
 ---
 
@@ -394,6 +395,11 @@ OptiScaler 的 DynamicMFG 目标是"贴着目标帧率选最小倍数"，那套�
 > 不是失败退回 —— 问题在移植后的 model 15 在 t=1/4、3/4 的数值本身。
 > **决定：所有倍率保持 keep2x（model 18）**，`--mfg-model=port` 只保留为实验入口。
 > 详细证据与决策见 `docs/design/OPTISCALER_XEFG_MFG_SCHEDULING.md` §9–§10。
+>
+> **★ 2026-12-15 更正（后续实验结论，覆盖上面的早期 A/B）**：多帧（3x/4x）场景下，
+> 使用 **100% MV/Depth 输入 + ported MFG model 15→16** 才是当前画质最好、且 AMD 上预算可行的路径；
+> keep2x 模型在真多帧场景已淘汰。上面 2026-11-22 的 keep2x 结论只适用于当时的早期实验配置，
+> 不要再按它把 `MGPU_MFG_PORT` 关掉。
 
 ### 7.6 代码对齐（2026-11-21）
 

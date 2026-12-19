@@ -42,6 +42,18 @@ struct ColourBridge {
     Microsoft::WRL::ComPtr<ID3D12Resource>  sink;    // 当前 R10G10B10A2 输出（UAV，最后写入的那张）
     Microsoft::WRL::ComPtr<ID3D12Resource>  sinkA_;  // 双 sink：convert 交替写入，避免覆盖上一帧
     Microsoft::WRL::ComPtr<ID3D12Resource>  sinkB_;
+    // ★ 2026-12-16（颜色流协议 stream）：D3D12 直接纹理源（不经 WGC / D3D11）。
+    //   consumer 的 copy_colour_to_tex 把共享 raw buffer 拷进 stream_tex_（NON_PIXEL_SRV），
+    //   convert() 直接用它在 res_local 的位置上采样（write_srv 绑定它），无需 D3D11 共享纹理。
+    bool     stream_src_ = false;
+    uint32_t stream_w_ = 0u, stream_h_ = 0u;
+    DXGI_FORMAT stream_fmt_ = DXGI_FORMAT_UNKNOWN;
+    Microsoft::WRL::ComPtr<ID3D12Resource> stream_tex_;
+    // ★ 2026-12-19：stream 直通快路径（源=R10 输出参考，格式=sink 格式）——
+    //   直接把共享颜色 buffer 拷进双 sink（跳过 convert pass / 中间流纹理 / 色彩数学）。
+    bool     direct_sink_ = false;
+    bool     direct_ready_ = false;   // 本帧 sink 已由 direct 写入 → convert() 空操作
+    Microsoft::WRL::ComPtr<ID3D12Resource> pending_sink_;
     Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> heap;
     Microsoft::WRL::ComPtr<ID3D12RootSignature> rs;
     Microsoft::WRL::ComPtr<ID3D12PipelineState> pso;
@@ -74,7 +86,9 @@ struct ColourBridge {
     bool write_srv() {
         if (!heap || d12_ == nullptr) { return false; }
         // ★ 2026-12-14：MGPU_COLOUR_DIRECT_SRV=1 时直接在共享 res 上建 SRV（跳过本地副本）。
-        ID3D12Resource* sres = (direct_srv_ && res != nullptr) ? res.Get() : res_local.Get();
+        // ★ 2026-12-16：颜色流 stream 模式下源是本地 D3D12 纹理 stream_tex_。
+        ID3D12Resource* sres = stream_src_ ? stream_tex_.Get()
+                             : ((direct_srv_ && res != nullptr) ? res.Get() : res_local.Get());
         if (sres == nullptr) { return false; }
         D3D12_SHADER_RESOURCE_VIEW_DESC sv{};
         sv.Format = src_fmt;   // 必须与资源格式同一族（WGC 是 B8G8R8A8，写死 R8G8B8A8 会 INVALID_CALL）
@@ -334,6 +348,81 @@ struct ColourBridge {
         return true;
     }
 
+    // ★ 2026-12-16（颜色流协议 stream）：建立 D3D12 直接纹理源模式（无 WGC / 无 D3D11）。
+    //   consumer 每帧把共享 raw buffer 拷进 d3d12_stream_target()（状态 NON_PIXEL_SRV），
+    //   随后 convert() 只做采样 + 写 sink；convert() 结束时把源还回 COMMON。
+    bool ensure_d3d12_stream(uint32_t sw, uint32_t sh, DXGI_FORMAT sfmt) {
+        if (stream_src_ && stream_tex_ != nullptr && sw == stream_w_ &&
+            sh == stream_h_ && sfmt == stream_fmt_ && ready_) {
+            return true;
+        }
+        stream_tex_.Reset();
+        stream_src_ = false;
+        direct_sink_ = false;
+        ready_ = false;
+        // ★ 2026-12-19：mode 由调用方（StreamColourSource）按源格式设置：
+        //   FP16(scRGB 线性) → 1/2（PQ/sRGB）；编码类 → 0 直通。这里不再硬编码 Mode 0。
+        if (!make_sink(d12_)) { return false; }
+        D3D12_RESOURCE_DESC rd{};
+        rd.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        rd.Width = sw; rd.Height = sh; rd.DepthOrArraySize = 1; rd.MipLevels = 1;
+        rd.Format = sfmt; rd.SampleDesc.Count = 1;
+        D3D12_HEAP_PROPERTIES hp{}; hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+        hp.CreationNodeMask = 1; hp.VisibleNodeMask = 1;
+        if (FAILED(d12_->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd,
+                D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&stream_tex_)))) {
+            return false;
+        }
+        src_w = sw; src_h = sh; src_fmt = sfmt;
+        stream_w_ = sw; stream_h_ = sh; stream_fmt_ = sfmt;
+        stream_src_ = true;
+        direct_srv_ = false;
+        d11_conv_ = false;
+        d11_ready_ = false;
+        if (!make_pipeline(d12_)) { return false; }
+        if (!write_srv()) { return false; }
+        ready_ = true;
+        std::printf("[colour] stream source %ux%u fmt=%d -> sink %ux%u R10 (%s)\n",
+                    sw, sh, static_cast<int>(sfmt), w, h,
+                    mode ? "HDR10 PQ" : "SDR sRGB");
+        std::fflush(stdout);
+        return true;
+    }
+    ID3D12Resource* d3d12_stream_target() const { return stream_tex_.Get(); }
+
+    // ★ 2026-12-19：stream 直通快路径（源已是 R10 = sink 格式，输出参考）。
+    //   ensure_direct_sink：只建双 sink（够 XeFG tag / 后续 HUDless/LUT）；不建 convert 管线。
+    bool ensure_direct_sink() {
+        if (direct_sink_ && sinkA_ != nullptr && sinkB_ != nullptr) { ready_ = true; return true; }
+        if (!sinkA_ || !sinkB_) { if (!make_sink(d12_)) { return false; } }
+        direct_sink_ = true;
+        stream_src_ = false;
+        direct_ready_ = false;
+        ready_ = true;
+        static bool told = false;
+        if (!told) {
+            told = true;
+            std::printf("[colour] stream direct sink: R10 passthrough copy (no convert pass)\n");
+            std::fflush(stdout);
+        }
+        return true;
+    }
+    // 双 sink 交替（与 convert() 同一选择规则）；返回本帧 copy 目标。
+    // ★ 2026-12-19：修正三元条件（原来 `sink == sinkA_ ? sinkA_ : sinkB_` 恒等 ⇒ 永远写同一张，
+    //   双缓冲失效）。现在：!dual → A；否则取**另一张**（A↔B 交替）。
+    ID3D12Resource* stream_next_sink() {
+        const bool dual = !mgpu::env_flag_value(std::getenv("MGPU_DUAL_COLOUR_OFF"), false);
+        pending_sink_ = (!dual || sink == sinkB_) ? sinkA_ : sinkB_;
+        return pending_sink_.Get();
+    }
+    void stream_commit_sink() {
+        if (pending_sink_ != nullptr) {
+            sink = pending_sink_;
+            pending_sink_.Reset();
+            direct_ready_ = true;
+        }
+    }
+
     bool make_fence(ID3D12Device* d12, ID3D11Device* dev) {
         // 诊断开关：MGPU_NO_COLOUR_FENCE=1 时完全不建共享 fence（跳过 Wait/Signal）。
         if (mgpu::env_flag_value(std::getenv("MGPU_NO_COLOUR_FENCE"), false)) { return false; }
@@ -447,11 +536,13 @@ struct ColourBridge {
     // 这样“提前 convert 下一帧”不会覆盖上一帧 still-in-flight 的输出。
     void convert(ID3D12GraphicsCommandList* cl, ID3D12CommandQueue* q = nullptr) {
         if (cl == nullptr) { return; }
+        // ★ 2026-12-19：stream direct sink 帧 —— sink 已由 copy 写好，无需 convert pass。
+        if (direct_ready_) { direct_ready_ = false; return; }
         if (d11_conv_ && d11_ready_ && shared_r10_ != nullptr && sinkA_ && sinkB_) {
             // ★ X2：D3D11 已转好共享 R10；这里只等共享 fence，然后 33MB copy 到本地 sink
             const bool dual = !mgpu::env_flag_value(std::getenv("MGPU_DUAL_COLOUR_OFF"), false);
             Microsoft::WRL::ComPtr<ID3D12Resource>& target =
-                (!dual || sink == sinkA_) ? sinkA_ : sinkB_;
+                (!dual || sink == sinkB_) ? sinkA_ : sinkB_;
             if (q != nullptr && f12 != nullptr && fv_written != 0ull) { q->Wait(f12.Get(), fv_written); }
             auto bar = [&](ID3D12Resource* r, D3D12_RESOURCE_STATES a, D3D12_RESOURCE_STATES b) {
                 if (r == nullptr || a == b) { return; }
@@ -474,7 +565,7 @@ struct ColourBridge {
         // 双 sink 默认启用（提前 convert 需要它）；MGPU_DUAL_COLOUR_OFF=1 回退单 sink。
         const bool dual = !mgpu::env_flag_value(std::getenv("MGPU_DUAL_COLOUR_OFF"), false);
         Microsoft::WRL::ComPtr<ID3D12Resource>& target =
-            (!dual || sink == sinkA_) ? sinkA_ : sinkB_;
+            (!dual || sink == sinkB_) ? sinkA_ : sinkB_;
         const uint32_t table_off = (dual && target == sinkB_) ? 2u : 0u;
         const uint32_t uav_desc  = table_off + 1u;
         // 等 D3D11 侧把这一帧写进共享纹理（GPU 侧排队，不阻塞 CPU）。
@@ -488,6 +579,7 @@ struct ColourBridge {
             t.Transition.StateBefore = a; t.Transition.StateAfter = b;
             cl->ResourceBarrier(1, &t);
         };
+        if (!stream_src_) {
         if (direct_srv_) {
             // ★ 实验：共享 res 直接当 SRV（省掉 66MB CopyResource）
             bar(res.Get(), D3D12_RESOURCE_STATE_COMMON,
@@ -500,6 +592,7 @@ struct ColourBridge {
                 D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
             bar(res.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
         }
+        }   // end if (!stream_src_)
         bar(target.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         ID3D12DescriptorHeap* heaps[1] = { heap.Get() };
         cl->SetDescriptorHeaps(1, heaps);
@@ -538,7 +631,10 @@ struct ColourBridge {
         }
         bar(target.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON);
         sink = target;   // 当前可用的是“刚写好的这张”
-        if (direct_srv_) {
+        if (stream_src_) {
+            bar(stream_tex_.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                D3D12_RESOURCE_STATE_COMMON);
+        } else if (direct_srv_) {
             bar(res.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
                 D3D12_RESOURCE_STATE_COMMON);
         } else {
