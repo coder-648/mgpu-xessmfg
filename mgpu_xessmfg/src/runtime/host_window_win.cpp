@@ -5,11 +5,22 @@
 //  k 预算守卫 + P29 结构化 CSV。纯报告，不参与单帧时序。
 // ============================================================================
 #include "mgpu/runtime/host_ctx.h"
+#include "mgpu/runtime/gpu_busy_dxgk.h"
 #include "mgpu/runtime/cap.h"          // cap_view（能力快照）
 #include "mgpu/runtime/k_capacity.h"   // ★ 能力上限影子读数（只打印，不改 k）
 #include "mgpu/runtime/pair_rate.h"    // ★ 配对率：滚动窗口（miss 已按帧计）
 
 namespace mgpu::host {
+
+// ★ 2026-12-21（V4/V5）：新 CeilingSelector 接管时关闭旧的 k 预算 over-supply 降档守卫
+//   （否则换档后的瞬态超供会把新状态机刚升上去的 k 又降回去 —— V5 rand 实测）
+static bool host_window_k_ceiling_on() {
+    static const bool v = [] {
+        const char* e = std::getenv("MGPU_K_CEILING");
+        return (e != nullptr) && (e[0] == '1');
+    }();
+    return v;
+}
 
 // ----------------------------------------------------------------------------
 //  stage_window —— 观测面：每秒遥测（打印 / jsonl / OSD / loop 分解 / k 预算守卫 / P29）
@@ -54,6 +65,16 @@ void stage_window(LoopState& lc) {
         cap_prev = h.cap_frames;
         const uint32_t acq_delta = static_cast<uint32_t>(h.n_acq - acq_prev);
         acq_prev = h.n_acq;
+        // ★ 2026-12-20：`in`（cap_frames 差分 = acquire 成功的帧/批率）是**我们自己取到**的速率
+        //   （限帧器 Hold 时≈C/k，还受消费循环吞吐限制）；并不代表游戏/生产端的供给能力。
+        //   这里另算 `psup` = 生产端已发布帧率（共享 ctl.frames_published 差分）用于区分
+        //   “游戏供给不足” vs “消费侧取不上来(loop/take/GPU)”。
+        static uint64_t s_pub_prev = 0ull;
+        const uint64_t pub_now = h.ring.published();
+        const uint64_t pub_delta = (pub_now >= s_pub_prev) ? (pub_now - s_pub_prev) : 0ull;
+        s_pub_prev = pub_now;
+        const double pub_hz = (win_dt > 0.0)
+            ? (static_cast<double>(pub_delta) * 1000.0 / win_dt) : 0.0;
         // FG 打开时，输出率 = k × 输入率（XeFG 每批插 k-1 帧）
         double out_decl_hz = (in_hz > 1.0) ? in_hz : rate;
         if (h.fg_on && h.fg_k > 1) { out_decl_hz *= static_cast<double>(h.fg_k); }
@@ -74,7 +95,7 @@ void stage_window(LoopState& lc) {
             static const uint32_t s_kcap_kmax = [] {
                 const char* e = std::getenv("MGPU_HOST_FG_K");
                 const int v = (e != nullptr) ? std::atoi(e) : 0;
-                return (v >= 2) ? static_cast<uint32_t>(v) : 4u;
+                return (v >= 2) ? static_cast<uint32_t>(v) : 6u;
             }();
             if (s_cap_log && h.sync != nullptr &&
                 h.sync->cap.valid == mgpu::kDfSyncCapability) {
@@ -117,13 +138,45 @@ void stage_window(LoopState& lc) {
                     cs, vcfg.c_max_hz, 2u, s_kcap_kmax);
 
                 const uint32_t kc = static_cast<uint32_t>(h.fg_k > 0 ? h.fg_k : 1);
+                // ★ 2026-12-27（修订）：渲染卡绑定诊断。
+                //   注意：RE Engine 走 reflex 相位（限帧睡在游戏的 NvAPI_D3D_Sleep 里、帧中间），
+                //   此时 `work`(end_work−begin，begin=上一帧 Present) ≈ **整帧周期**（含我们的 sleep），
+                //   所以不能用 gamegpu/work 当"CPU/GPU 绑定"判据（那只是占用率）。
+                //   这里改成三条可判读的量：
+                //     tick   = k·1000/C              这一档的帧预算
+                //     gpu%   = gamegpu / tick        当前 k 下渲染卡被游戏占的比例
+                //     next%  = gamegpu / tick(k−1)   降到 k−1 时渲染卡会到多少（>100 = 必然撑不住）
+                //     own    = work − wait           游戏线程自身活动时间（reflex 下 work 含 sleep）
+                //   bound 标签只按 next% 判：GPU = k−1 已超 100%（GPU 顶住，不能降档）；
+                //                             TIGHT = next% ≥ 85%；SLACK = 还有余量（限制在别处）。
+                double g_gpu = 0.0;
+                const double g_work = cs.work_p50_us / 1000.0;
+                const double g_wait = cs.wait_p50_us / 1000.0;
+                if (h.sync != nullptr && h.sync->gpu_own.valid == mgpu::kDfGpuOwnValid) {
+                    g_gpu = static_cast<double>(h.sync->gpu_own.p50_us) / 1000.0;
+                }
+                const double g_tick = (vcfg.c_max_hz > 0.0)
+                                          ? (static_cast<double>(kc) * 1000.0 / vcfg.c_max_hz)
+                                          : 0.0;
+                const double g_tick_dn = (vcfg.c_max_hz > 0.0 && kc > 1u)
+                                             ? (static_cast<double>(kc - 1u) * 1000.0 / vcfg.c_max_hz)
+                                             : 0.0;
+                const double g_pct  = (g_tick > 0.0) ? (100.0 * g_gpu / g_tick) : 0.0;
+                const double g_next = (g_tick_dn > 0.0) ? (100.0 * g_gpu / g_tick_dn) : 0.0;
+                const char* g_bind = (g_gpu <= 0.0) ? "?"
+                                   : (g_next >= 100.0) ? "GPU"
+                                   : (g_next >= 85.0) ? "TIGHT" : "SLACK";
+                const double g_own = (g_work > g_wait) ? (g_work - g_wait) : 0.0;
                 std::printf("[host] cap: %s %s sim_k=%u k_need=%u out=%.3f wait=%.1fms "
-                            "in=%.1f (C=%.0f k=%u%s) | nat=%.1f out_max=%.1f work=%.1f n=%u\n",
+                            "in=%.1f (C=%.0f k=%u%s) | nat=%.1f out_max=%.1f work=%.1f n=%u"
+                            " | gamegpu=%.1f gpu%%=%.0f%% next%%=%.0f%% bound=%s tick=%.1f own=%.1f over=%d\n",
                             stn, actn, co.k, co.k_need, co.out_ratio,
                             cw.wait_p50_us / 1000.0, cw.in_hz, vcfg.c_max_hz, kc,
                             co.infeasible ? " INFEASIBLE" : "",
                             ce.valid ? ce.nat_lo_hz : 0.0, ce.valid ? ce.out_max_hz : 0.0,
-                            cs.work_p50_us / 1000.0, cs.samples);
+                            g_work, cs.samples,
+                            g_gpu, g_pct, g_next, g_bind, g_tick, g_own,
+                            (g_tick > 0.0 && g_work > g_tick) ? 1 : 0);
                 std::fflush(stdout);
             }
         }
@@ -232,13 +285,13 @@ void stage_window(LoopState& lc) {
             std::printf("[host] vrr state -> %s (mode=%s)\n", vrr_state_name(r.state),
                         present_mode_name(h.mode));
         }
-        std::printf("[host] rate=%.0f vrr=%s mode=%s in=%.1f out_decl=%.1f out_meas=%.1f"
+        std::printf("[host] rate=%.0f vrr=%s mode=%s in=%.1f psup=%.1f out_decl=%.1f out_meas=%.1f"
                     " flip=%.1fHz rpp=%.2f present=%.2f/%.2f/%.2fms"
                     " comp=%.2fms(proxy) buf=%u band=[%u,%u] k=%d%s%s%s%s%s"
                     " ivp50=%.2f ivmax=%.2f fg=%d/%u/%u/%d"
                     " cap=%u acq=%u pres=%u fgpres=%u flipD=%u pDx=%u vper=%.0fus meter=%d sess=%s conn=%u healthy=%u"
                     " v4late=%llu pll=%d corr=%lldns band_k=%u\n",
-                    rate, vrr_state_name(r.state), present_mode_name(h.mode), in_hz,
+                    rate, vrr_state_name(r.state), present_mode_name(h.mode), in_hz, pub_hz,
                     out_decl_hz, out_meas, flip_hz, rpp, p50, p99, mx,
                     s.comp_period_ms, h.bufs, r.k_band_lo, r.k_band_hi, h.fg_k,
                     r.flip_vrr ? " FLIP_VRR" : "",
@@ -259,6 +312,24 @@ void stage_window(LoopState& lc) {
                     h.vpll.locked() ? 1 : 0,
                     static_cast<long long>(h.vpll.last_correction_ns()),
                     h.k_band_on ? h.k_band.k() : 0u);
+        // ★★ 2026-12-27：DXGK 真实 GPU 忙时诊断（游戏 / 我们 / 整卡）
+        if (mgpu::gpu_busy::ready()) {
+            extern double g_own_gpu_ms_last;
+            double game_p50 = 0.0, game_p90 = 0.0;
+            uint32_t game_hz = 0u;
+            if (h.sync != nullptr && h.sync->gpu_own.valid == mgpu::kDfGpuOwnValid) {
+                game_p50 = static_cast<double>(h.sync->gpu_own.p50_us) / 1000.0;
+                game_p90 = static_cast<double>(h.sync->gpu_own.p90_us) / 1000.0;
+                game_hz = h.sync->gpu_own.sample_hz;
+            }
+            const double total_ms = static_cast<double>(mgpu::gpu_busy::take_total_us()) / 1000.0;
+            std::printf("[host] gpuOwn: game(p50=%.2f p90=%.2f hz=%u ms) own=%.2f ms/batch (%.1f/s) | total=%.0f ms/s (node0 all-proc) | sum=%.0f ms/s\n",
+                        game_p50, game_p90, game_hz, g_own_gpu_ms_last,
+                        (in_hz > 0.0) ? in_hz : 0.0,
+                        total_ms,
+                        game_p50 * static_cast<double>(game_hz) + g_own_gpu_ms_last * ((in_hz > 0.0) ? in_hz : 0.0));
+            std::fflush(stdout);
+        }
         // ★ S2 诊断：presenter 等 worker 交接的时间（ours 模式下只有它会拖慢批周期）
         // ★ 时空码配对率（要求 ≥99.8%）：窗口值 + 滚动 60 s + 会话累计
         //   2026-12-13（51 §7）：cum 原为"会话累计且不复位"，一秒异常就永久 PAIR_LOW。
@@ -311,13 +382,17 @@ void stage_window(LoopState& lc) {
                             nowms - h.sync->hb_producer_ms : 0ull),
                         mgpu::fg::to_string(h.sreg.phase(h.sess_member)));
         }
-        if (h.lat_cap_n > 0u || h.lat_pres_n > 0u) {
-            std::printf("[lat] wgc_cap=%.1fms(max %.0f n=%u) | real_at_present=%.1fms(max %.0f n=%u)  [marker_time -> capture / -> Present return]\n",
+        if (h.lat_cap_n > 0u || h.lat_pres_n > 0u || h.lat_arr_n > 0u) {
+            std::printf("[lat] wgc_arr=%.1fms(max %.0f n=%u) | wgc_cap=%.1fms(max %.0f n=%u) | "
+                        "real_at_present=%.1fms(max %.0f n=%u)  [marker_time -> lane arrival / -> capture / -> Present return]\n",
+                        h.lat_arr_n ? (static_cast<double>(h.lat_arr_sum_ms) / h.lat_arr_n) : 0.0,
+                        static_cast<double>(h.lat_arr_max), h.lat_arr_n,
                         h.lat_cap_n ? (static_cast<double>(h.lat_cap_sum_ms) / h.lat_cap_n) : 0.0,
                         static_cast<double>(h.lat_cap_max), h.lat_cap_n,
                         h.lat_pres_n ? (static_cast<double>(h.lat_pres_sum_ms) / h.lat_pres_n) : 0.0,
                         static_cast<double>(h.lat_pres_max), h.lat_pres_n);
             h.lat_cap_sum_ms = 0ull; h.lat_cap_n = 0u; h.lat_cap_max = 0u;
+            h.lat_arr_sum_ms = 0ull; h.lat_arr_n = 0u; h.lat_arr_max = 0u;
             h.lat_pres_sum_ms = 0ull; h.lat_pres_n = 0u; h.lat_pres_max = 0u;
         }
         if (h.n_take > 0u) {
@@ -477,7 +552,8 @@ void stage_window(LoopState& lc) {
         //   现在：
         //     · FSR3 lane（L1 强反压）—— 过供由呈现栅栏自己吸掉，守卫直接不跑；
         //     · 弱反压 lane（os / legacy / driver）—— 保留守卫，但加"回落即回升"的滞回。
-        if (mgpu::env_flag_value(std::getenv("MGPU_K_BUDGET"), true) &&
+        if (!host_window_k_ceiling_on() &&
+            mgpu::env_flag_value(std::getenv("MGPU_K_BUDGET"), true) &&
             in_hz > 1.0 && vcfg.c_max_hz > 1.0 &&
             mgpu::fg::xefg_pacing::flip_meter_lane() != 1 /* 1 = software(fsr3) */) {
             static uint32_t s_kRestoreN = 0;
@@ -499,18 +575,27 @@ void stage_window(LoopState& lc) {
             if (h.k_auto && h.fg_k > 2 && decl > vcfg.c_max_hz) {
                 ++h.k_over_n;
                 s_kRestoreN = 0u;
+                const bool over_hi = decl > vcfg.c_max_hz * 1.05;
                 if (h.k_over_n == 1) {
                     std::printf("[host] k budget: in=%.1f x k=%d = %.0f > %.0f (95%% of refresh)"
                                 " -> %s\n", in_hz, h.fg_k, decl, vcfg.c_max_hz,
-                                h.k_auto ? "warn only (auto)" : "clamping k");
+                                over_hi ? "over-supply guard (auto)" : "warn only (mild)");
                     std::fflush(stdout);
                 }
-                if (!h.k_auto && h.k_over_n >= 2) {
+                // ★ 2026-12-21：自动档也拦"明显超供"（decl > 1.05·C 连续 2 窗降一档）。
+                //   只对显著超供（k 上探瞬态 132/141）生效；k×in≈C 的轻微抖动不降，
+                //   避免把稳态 in=30.x/k=4 误降 k=3（out 掉到 ~92）。旧代码内层 !h.k_auto
+                //   与外层 h.k_auto 矛盾成死代码，等于从不 clamp。
+                if (over_hi && h.k_over_n >= 2) {
                     --h.fg_k;
                     h.k_over_n = 0u;
                     (void)h.fg.set_interp(h.fg_k > 1 ? static_cast<uint32_t>(h.fg_k - 1) : 0u);
                     (void)h.fg.set_enabled(h.fg_k > 1);
-                    std::printf("[host] k budget: k -> %d (over-supply guard)\n", h.fg_k);
+                    if (h.sync != nullptr) {
+                        h.sync->df_lim_k = h.fg1x.load(std::memory_order_relaxed)
+                                               ? 1u : static_cast<uint32_t>(h.fg_k);
+                    }
+                    std::printf("[host] k budget: k -> %d (over-supply guard, auto)\n", h.fg_k);
                     std::fflush(stdout);
                 }
             } else {
@@ -640,7 +725,7 @@ void stage_window(LoopState& lc) {
                         cc.c_hz       = vcfg.c_max_hz;
                         cc.refresh_hz = static_cast<uint32_t>(std::lround(vcfg.c_max_hz));
                         cc.kmin = 2u;
-                        cc.kmax = 4u;
+                        cc.kmax = 6u;
                         h.ctl = mgpu::fg::ConsumerControl(cc);
                     }
                     h.cap_from_vsync_done = true;

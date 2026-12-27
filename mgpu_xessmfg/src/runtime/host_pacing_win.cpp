@@ -9,9 +9,184 @@
 //  这一层**不下发任何 GPU 命令**，也不碰网格：它只决定"k 和 cap 应该是多少"。
 // ============================================================================
 #include "mgpu/runtime/host_ctx.h"
+#include "mgpu/fg/xefg_scene_detour_win.h"
 #include "mgpu/runtime/k_capacity.h"   // MEASURE 辅助棘轮（k_from_measure）
+#include "mgpu/runtime/k_selector.h"   // ★ 动态 MFG 选择器（OptiScaler XeFG_DynamicCount 等效）
+#include "mgpu/runtime/own_presenter_win.h"   // ★ P0 埋点：exec_ms 读取
+#include "mgpu/runtime/trace_sink.h"          // ★ P0 埋点：事件/每批 trace（env 默认关）
+#include "mgpu/transport/fg_link.h"           // ★ 2026-12-23（76）：FgLink epoch 门控
 
 namespace mgpu::host {
+
+// ★ 2026-12-24（P0-3）：FgGovernor 在场时 FG 态以 FgLink 为权威（DfSync.fg_* 由 host_sync_fg_from_link
+//   同步；worker 启动瞬间也不会因为旧 DfSync.fg_enabled=0 进入 want1x）。无 governor（旧 fakerFG /
+//   harness/capture）时保持旧 DfSync 判定。
+static bool host_fg_authority(HostCtx& h) {
+    (void)h;
+    mgpu::fg::FgLink* l = mgpu::fg::fg_link_open();
+    return mgpu::fg::fg_link_valid(l) && l->game_pid != 0u;
+}
+static bool host_want1x_now(HostCtx& h) {
+    // ★ 2026-12-25（84 §13.4 第 2 条）：事件总线 worker → 1X 由 EvStreamPause/Resume 决定，
+    //   不再看 FgLink/DfSync（1X 保活期间不退出、不写 hb dead mark）。
+    if (mgpu::host::host_bus_worker_on()) { return mgpu::host::host_bus_paused(); }
+    if (host_fg_authority(h)) {
+        const mgpu::fg::FgLink* l = mgpu::fg::fg_link_open();
+        const uint32_t we = host_worker_epoch();
+        bool on = host_fg_link_fg_on() && host_fg_link_user_enabled();
+        if (we != 0u && (l->game_epoch != we || l->req_epoch != we)) { on = false; }
+        return !on;
+    }
+    return (h.sync != nullptr &&
+            h.sync->fg_valid == mgpu::kDfFgFlagValid &&
+            h.sync->fg_enabled == 0u);
+}
+
+// ★ 2026-12-21（V4）：新状态机 CeilingSelector 开关（env MGPU_K_CEILING=1）
+static bool host_k_ceiling_on() {
+    static const bool v = [] {
+        const char* e = std::getenv("MGPU_K_CEILING");
+        // ★ V22：默认开启（稳定上线）；MGPU_K_CEILING=0 回退旧路径
+        return !(e != nullptr && e[0] == '0');
+    }();
+    return v;
+}
+
+// ★ 2026-12-19（动态尺寸）：生产者重排版（DLSS 档位/输出分辨率切换 → MV/DP 尺寸变化）
+//   检测与 ring 重开。调用方：PF 线程时由 worker_loop 每轮调用（与 presenter 的
+//   stage_record_own 用 ring_mu 互斥，避免 shutdown/init 撞到呈现侧正在用的资源）；
+//   单线程模式下由 stage_pacing 调用。
+void host_maybe_reinit_ring(HostCtx& h) {
+    if (!h.game_mode || !h.mv_on) { return; }
+    const double tr = now_ms();
+    // ★ 2026-12-20：200ms 节流太长 —— 生产端 re-layout 后到我们检测到的这段时间里，
+    //   FG 仍在用旧环（旧档位尺寸/旧 MV）配新颜色执行 Execute ⇒ 切换瞬间出现
+    //   “两帧分属不同档位”的错配插值帧（用户观察到的切换伪影）。降到 8ms（≈每批）：
+    //   poll_reinit 只是比较 anchor generation，命中才真正重开，开销可忽略。
+    if (tr - static_cast<double>(h.reinit_ms) < 8.0) { return; }
+    h.reinit_ms = static_cast<uint64_t>(tr);
+    bool did = false;
+    {
+        std::lock_guard<std::recursive_mutex> lk(h.ring_mu);
+        did = h.ring.poll_reinit(h.dev.Get());
+    }
+    if (!did) { return; }
+    // ★ 2026-12-24（P2 poll_reinit 失败窗口）：init 失败时 shutdown 已把 slots_ 清 0；旧 prev/槽号全部
+    //   失效，先作废呈现侧缓存并在下一拍重试（不让旧 slot 指针/尺寸继续被使用）。
+    if (h.ring.slots() == 0u) {
+        h.pf_valid = false;
+        h.pf_up2 = false;
+        h.pf_set_clear();
+        h.own_prev_invalid.store(true, std::memory_order_relaxed);
+        h.pair_last_seq = 0ull;
+        h.pair_last_fid = 0u;
+        h.pair_last_seq12 = 0u;
+        h.pair_last_good_slot = -1;
+        h.prev_mv_slot = 0u;
+        h.mv_slot = 0u;
+        std::printf("[host] ring re-init failed (0 slots) -> retry next tick\n");
+        std::fflush(stdout);
+        return;
+    }
+    // ★ 2026-12-23（切档/重排）：ring 已重开 —— 颜色源（stream）里指向旧映射/旧槽的
+    //   缓存必须作废（WGC 源与环无关，on_layout_reset 是空操作）。
+    if (h.colour_source != nullptr) { h.colour_source->on_layout_reset(h); }
+    h.col_pf_ci = -1;   // ★ 2026-12-25：颜色预取的 col_list 槽标记随重排作废
+    h.pf_valid = false;
+    h.pf_up2 = false;
+    h.pf_set_clear();
+    // ★ 2026-12-23：colour-only / prev 槽 / 颜色身份也随新环作废（旧环的帧号/槽号都不再有意义）。
+    h.frame_colour_only = false;
+    h.prev_colour_only = false;
+    h.colour_repeat = false;
+    // ★ 2026-12-27（FG 数据有效性）：新环/新布局 → DataHold1X 状态复位
+    h.data_hold.reset();
+    h.data_hold1x = false;
+    h.data_exec_fail_seen = h.data_exec_fail_seq.load(std::memory_order_relaxed);
+    h.data_degen_seen = mgpu::host::own_presenter_degenerate_count();
+    h.prev_mv_slot = 0u;
+    h.mv_slot = 0u;
+    h.mv_seq = 0ull;
+    h.last_real_pub_ms = 0ull;
+    h.cap_fid = 0u;
+    h.cap_qpc_ms = 0ull;
+    // ★ 2026-12-23（producer 重置/generation 变化）：**同尺寸**的 ring 重开也会让旧
+    //   mv_local_/depth_local_ 失效（own_presenter 缓存的 prev 指针会悬空）且帧号从 1 重排。
+    //   所以不管尺寸是否变化，都要作废 presenter previous 并清配对/预取状态。
+    h.own_prev_invalid.store(true, std::memory_order_relaxed);
+    h.pair_last_seq = 0ull;
+    h.pair_last_fid = 0u;
+    h.pair_last_seq12 = 0u;
+    h.pair_last_was_exact = false;
+    h.pair_last_good_slot = -1;
+    h.pair_last_good_seq = 0ull;
+    h.cur_fallback_degraded = false;
+    h.pf_valid = false;
+    h.pf_up2 = false;
+    h.pf_set_clear();
+    uint32_t nw = h.ring.stream_width(mgpu::fg::xm::kStreamMv);
+    uint32_t nh = h.ring.stream_height(mgpu::fg::xm::kStreamMv);
+    if (nw == 0u || nh == 0u) { nw = h.ssw; nh = h.ssh; }
+    mgpu::trace::host_event(qpc_us(), "layout_reset", "ring_w=%u ring_h=%u", nw, nh);
+    std::printf("[host] ring re-init (producer re-layout): %ux%u -> %ux%u\n",
+                h.ssw, h.ssh, nw, nh);
+    std::fflush(stdout);
+    if (nw != h.ssw || nh != h.ssh) {
+        h.ssw = nw; h.ssh = nh;
+        // ★ 2026-12-20：旧尺寸的 previous MV/DP（own_presenter 缓存的 ring local 指针）
+        //   随 ring 重建已失效；通知呈现线程作废并 self-pair（否则 XeFG previous 读脏）。
+        h.own_prev_invalid.store(true, std::memory_order_relaxed);
+        // ★ 2026-12-20：尺寸变化 = 传输/资源语义全变 ⇒ 还要重建 OwnPresenter（XeFG 模型重置），
+        //   仅 self-pair 无法清掉库内部 history/模型状态（真机 Quality→DLAA 残余伪影实证）。
+        h.own_recreate.store(true, std::memory_order_relaxed);
+        // ★ 2026-12-20（切档彻底重置）：layout epoch++ ⇒ 旧档位准备/遗留的 PrepSlot 会被呈现侧丢弃；
+        //   k_reset_req ⇒ stage_pacing 复位探针/floor，按新档位重新评估 k。
+        h.layout_epoch.fetch_add(1u, std::memory_order_relaxed);
+        h.k_reset_req.store(true, std::memory_order_relaxed);
+        std::printf("[host] layout reset: new epoch=%u (mv/dp=%ux%u)\n",
+                    h.layout_epoch.load(std::memory_order_relaxed), h.ssw, h.ssh);
+        std::fflush(stdout);
+        // 上采样实例按旧源尺寸建的 SRV → 重建；prefetch 状态作废
+        h.up = mgpu::fg::MvDepthUpscale{};
+        if (!h.up.init(h.dev.Get(), h.W, h.H)) {
+            std::printf("[host] upscale re-init failed\n");
+        }
+        h.pf_valid = false;
+        h.pf_up2 = false;
+        h.pf_set_clear();
+        // ★ 2026-12-19（动态尺寸）：prefetch 的槽尺寸 pool 也要跟着重建。旧 pool 还是
+        //   旧槽尺寸（如 2227x1253），下一批会用新槽尺寸（3840x2160）的 box 往里拷 ⇒
+        //   越界 CopyTextureRegion ⇒ INVALID_CALL 设备移除。
+        if (h.prefetch_on && nw > 0u && nh > 0u) {
+            bool ok = true;
+            for (int i = 0; i < 2; ++i) {
+                h.mv_pool[i].Reset();
+                h.dep_pool[i].Reset();
+                D3D12_RESOURCE_DESC rd{};
+                rd.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+                rd.Width = nw; rd.Height = nh;
+                rd.DepthOrArraySize = 1; rd.MipLevels = 1;
+                rd.SampleDesc.Count = 1;
+                rd.Format = DXGI_FORMAT_R16G16_FLOAT;
+                D3D12_HEAP_PROPERTIES hp{};
+                hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+                hp.CreationNodeMask = 1; hp.VisibleNodeMask = 1;
+                if (h.dev == nullptr ||
+                    FAILED(h.dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd,
+                        D3D12_RESOURCE_STATE_COMMON, nullptr,
+                        IID_PPV_ARGS(&h.mv_pool[i])))) { ok = false; break; }
+                rd.Format = DXGI_FORMAT_R32_FLOAT;
+                if (FAILED(h.dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd,
+                        D3D12_RESOURCE_STATE_COMMON, nullptr,
+                        IID_PPV_ARGS(&h.dep_pool[i])))) { ok = false; break; }
+                h.pool_busy[i] = false;
+            }
+            std::printf("[host] prefetch pools rebuilt: %s (2 x %ux%u slot-size)\n",
+                        ok ? "ok" : "FAILED", nw, nh);
+            std::fflush(stdout);
+        }
+    }
+}
 
 // ----------------------------------------------------------------------------
 //  stage_pacing —— 控制面：重排版探测 + 三态机/gear/pace 发布 + 会话心跳 + 输入诊断
@@ -37,6 +212,53 @@ void stage_pacing(LoopState& lc) {
         return;
     }
 
+    // ★ 2026-12-24（P0-3/P0-4）：每拍把 DfSync.fg_* 与 FgLink 对齐（FgGovernor 在场时）。
+    host_sync_fg_from_link(h);
+    // ★ 2026-12-23（FG 态开关 consumer 架构）：游戏脱离 FG 态（门控 fg_enabled=0，或长时间
+    //   拿不到带 MV/DP 的真帧 publication）→ 直接关闭 consumer（exit 43；supervisor 在 FG
+    //   恢复时重新拉起一个全新进程）。菜单/加载由游戏自己的窗口显示，不再做 1X/复位。
+    if (h.game_mode && h.sync != nullptr && !mgpu::host::host_bus_worker_on()) {
+        static uint64_t s_fg_off_ms = 0ull;
+        const uint64_t nowms = static_cast<uint64_t>(GetTickCount64());
+        const uint32_t we = host_worker_epoch();
+        // 只有 FgGovernor 在场才按 FgLink epoch 门控（旧 fakerFG/无 governor 走旧 DfSync 逻辑）
+        mgpu::fg::FgLink* gL = mgpu::fg::fg_link_open();
+        const bool gov = mgpu::fg::fg_link_valid(gL) && gL->game_pid != 0u;
+        const bool link_gate = (we != 0u && host_fg_link_active() && gov);
+        bool gate_off = host_want1x_now(h);
+        bool real_stale = (h.last_real_pub_ms != 0ull && nowms > h.last_real_pub_ms &&
+                           (nowms - h.last_real_pub_ms) > 500ull);
+        if (link_gate) {
+            // ★ 2026-12-23（76 epoch 门控）：本 worker 只服务 epoch==we；游戏回 1X（game_fg=0）、
+            //   用户关闭（user_enabled=0）或 epoch 变了（新会话/切档）→ 退出 43，交给 supervisor。
+            //   “无新帧”不在这里判定（FgGovernor 的证据超时会翻 game_fg/epoch）。
+            gate_off = !host_fg_link_epoch_stable(we);
+            real_stale = false;
+        }
+        if (gate_off || real_stale) {
+            if (s_fg_off_ms == 0ull) {
+                s_fg_off_ms = nowms;
+            } else if (nowms - s_fg_off_ms >= 150ull) {
+                h.fg_off_seen = true;
+                std::printf("[host] FG off (gate=%d stale=%d real_age=%llums) -> close consumer (exit 43 graceful)\n",
+                            gate_off ? 1 : 0, real_stale ? 1 : 0,
+                            static_cast<unsigned long long>(
+                                (h.last_real_pub_ms != 0ull && nowms > h.last_real_pub_ms)
+                                    ? (nowms - h.last_real_pub_ms) : 0ull));
+                std::fflush(stdout);
+                h.sync->hb_consumer_ms = 1ull;   // producer 立即停止 GPU 工作（dead mark）
+                MemoryBarrier();
+                // ★ 2026-12-24（P1-11）：不再 TerminateProcess(43)；请求主循环退出 → 走正常
+                //   hb dead mark + 300ms 等待 + host_shutdown，进程返回 43。
+                host_request_exit(43);
+                h.pf_quit.store(true, std::memory_order_relaxed);
+                return;
+            }
+        } else {
+            s_fg_off_ms = 0ull;
+        }
+    }
+
     // ★ 2026-12-16：全程上限（包括 1X/菜单）——每次控制面都把屏幕最大刷新率写入协议，
     //   生产端限帧器据此保证任何状态下交付率不超过屏幕最大刷新率。
     if (h.sync != nullptr) {
@@ -46,27 +268,8 @@ void stage_pacing(LoopState& lc) {
 
     // §27.12 生产者重排版（anchor 代次变化 = 菜单/分辨率切换）后必须重开映射，
     //   并按新的槽尺寸重建"上采样"。不做这一步，映射会过期 -> 之后每一帧都读脏。
-    if (h.game_mode && h.mv_on) {
-        const double tr = now_ms();
-        if (tr - static_cast<double>(h.reinit_ms) >= 500.0) {
-            h.reinit_ms = static_cast<uint64_t>(tr);
-            if (h.ring.poll_reinit(h.dev.Get())) {
-                uint32_t nw = h.ring.stream_width(mgpu::fg::xm::kStreamMv);
-                uint32_t nh = h.ring.stream_height(mgpu::fg::xm::kStreamMv);
-                if (nw == 0u || nh == 0u) { nw = h.ssw; nh = h.ssh; }
-                std::printf("[host] ring re-init (producer re-layout): %ux%u -> %ux%u\n",
-                            h.ssw, h.ssh, nw, nh);
-                if (nw != h.ssw || nh != h.ssh) {
-                    h.ssw = nw; h.ssh = nh;
-                    // 源尺寸变了 -> 上采样实例重建（旧的是按旧源尺寸建的 SRV）
-                    h.up = mgpu::fg::MvDepthUpscale{};
-                    if (!h.up.init(h.dev.Get(), h.W, h.H)) {
-                        std::printf("[host] upscale re-init failed\n");
-                    }
-                }
-            }
-        }
-    }
+    // ★ 2026-12-19：PF 线程开启时改由 worker_loop 调用（与 presenter 互斥）；单线程在此。
+    if (!h.pf_thread) { host_maybe_reinit_ring(h); }
     // ---- 三态机（每 50ms）：1X -> MEASURE(≥600ms 采 w) -> RUN(k=k_decide(w)) ----
     if (h.game_mode && h.sess_ready && h.k_auto) {
         const double tn = now_ms();
@@ -115,9 +318,7 @@ void stage_pacing(LoopState& lc) {
             const uint32_t ns = (h.w_n < 4u) ? h.w_n : 4u;
             mgpu::fg::ConsumerTickInput ci;
             ci.now_ms  = static_cast<uint64_t>(tn);
-            ci.want_1x = (h.sync != nullptr &&
-                          h.sync->fg_valid == mgpu::kDfFgFlagValid &&
-                          h.sync->fg_enabled == 0u);
+            ci.want_1x = host_want1x_now(h);
             // w 取中位（对齐 v3：抑制单样本抖动）
             double w_med = 0.0;
             if (ns > 0u) {
@@ -148,7 +349,7 @@ void stage_pacing(LoopState& lc) {
                 static const uint32_t s_meas_kmax = [] {
                     const char* e = std::getenv("MGPU_HOST_FG_K");
                     const int v = (e != nullptr) ? std::atoi(e) : 0;
-                    return (v >= 2) ? static_cast<uint32_t>(v) : 4u;
+                    return (v >= 2) ? static_cast<uint32_t>(v) : 6u;
                 }();
                 mgpu::fg::KCapMeasureIn mi{};
                 mi.c_hz        = (vcfg.c_max_hz > 20.0) ? vcfg.c_max_hz : 120.0;
@@ -175,19 +376,29 @@ void stage_pacing(LoopState& lc) {
                 h.fg1x_k = h.fg_k;
                 (void)h.fg.set_enabled(false);
                 h.fg1x = true;
+                h.fg1x_t0_ms = static_cast<uint64_t>(GetTickCount64());
                 if (h.sync != nullptr) { h.sync->df_lim_k = h.fg1x ? 1u : 2u; }
                 std::printf("[host] 1X: fg_enabled=0 -> FG off (menu/loading), interp KEPT at k=%d\n",
                             h.fg1x_k);
                 std::fflush(stdout);
             } else if (!ci.want_1x && h.fg1x) {
                 (void)h.fg.set_enabled(true);
+                // ★ 2026-12-26（85 §17）：1X 退出（菜单/载入回游戏）→ history reset（self-pair x2）。
+                //   内部 Execute 路径没有 SceneDecision detour（cut_count 恒 0），用 self-pair 批实现。
+                mgpu::host::own_presenter_request_reset_history(
+                    static_cast<mgpu::host::OwnPresenter*>(h.own_presenter));
                 const uint32_t cfgk = (h.fg_k > 1) ? static_cast<uint32_t>(h.fg_k) : 1u;
                 const uint32_t wask = (h.fg1x_k > 1) ? static_cast<uint32_t>(h.fg1x_k) : 1u;
                 const bool need_int = (cfgk != wask);
                 if (need_int) { (void)h.fg.set_interp(cfgk > 1u ? (cfgk - 1u) : 0u); }
                 h.fg1x = false;
-                std::printf("[host] FG on: fg_enabled=%u -> k=%u (1X exit, interp_changed=%d)\n",
-                            (h.sync != nullptr) ? h.sync->fg_enabled : 0u, cfgk, need_int ? 1 : 0);
+                const uint64_t now1x = static_cast<uint64_t>(GetTickCount64());
+                const uint64_t d1x = (h.fg1x_t0_ms != 0ull && now1x >= h.fg1x_t0_ms)
+                                         ? (now1x - h.fg1x_t0_ms) : 0ull;
+                h.fg1x_t0_ms = 0ull;
+                std::printf("[host] FG on: fg_enabled=%u -> k=%u (1X exit, interp_changed=%d, 1x_ms=%llu)\n",
+                            (h.sync != nullptr) ? h.sync->fg_enabled : 0u, cfgk, need_int ? 1 : 0,
+                            static_cast<unsigned long long>(d1x));
                 std::fflush(stdout);
             }
             if (ci.want_1x && h.sync != nullptr) { h.sync->df_lim_k = h.fg1x ? 1u : 2u; }
@@ -220,7 +431,8 @@ void stage_pacing(LoopState& lc) {
             //   ⇒ **只在首次进入 RUN 时落位一次**；之后的调整交给 tick 内部的
             //     k_decide(w) 棘轮（那是基于 w 的迟滞判断，不会抖）。
             static bool s_k_landed = false;
-            if (co.state == mgpu::fg::FgState::Run && mk.k != 0u && !s_k_landed) {
+            if (co.state == mgpu::fg::FgState::Run && mk.k != 0u && !s_k_landed &&
+                !host_k_ceiling_on()) {
                 h.ctl.set_fixed(mk.k);
                 h.fg_k = static_cast<int>(mk.k);
                 // set_interp / set_enabled 返回 bool（true = 成功）
@@ -353,9 +565,7 @@ void stage_pacing(LoopState& lc) {
                 // ★ 与 FSM 解耦：gear 只在"游戏侧 FG 确实在跑"时才调节。
                 //   不用 co.state==Run 当条件 —— 那条要等 MEASURE 的 work_p50 稳定，
                 //   而 FSR 专线的 COMMISSION 不需要它（实测会永远等不到、k 不生效）。
-                const bool want1x_now = (h.sync != nullptr &&
-                                         h.sync->fg_valid == mgpu::kDfFgFlagValid &&
-                                         h.sync->fg_enabled == 0u);
+                const bool want1x_now = host_want1x_now(h);
                 gi.want_run = !want1x_now;
                 const auto go = h.fsr_gear.Step(gi);
                 // ★ 只有"真的在调节"（非 COMMISSION）才把 k 发给生产者。
@@ -406,9 +616,221 @@ void stage_pacing(LoopState& lc) {
             //   ★ FSR 专线（块 34）由 k_gear_sw 接管时不跑这条，避免两个控制器打架。
             if (!h.fsr_path)
             {
+                // ★ 2026-12-21：自动档改用 OptiScaler 式动态选择器（KSelector，等效 XeFG_DynamicCount）。
+                //   默认开（MGPU_K_SELECTOR=0 回退旧 plan_k_step+KSwitchGuard+probe）。
+                bool sel_took = false;
+                static const bool s_ceil_on = host_k_ceiling_on();
+                if (s_ceil_on && h.k_auto) {
+                    // ★ 2026-12-21（66 V4）：新状态机 CeilingSelector 在 host_present 每批驱动；
+                    //   这里只关闭旧 KSelector/legacy planner，并保留 1X 时的放开输入。
+                    sel_took = true;
+                    if (h.sync != nullptr && (h.fg1x.load(std::memory_order_relaxed) ||
+                                              co.state != mgpu::fg::FgState::Run)) {
+                        h.sync->df_lim_k = 1u;
+                    }
+                }
+                {
+                    static const bool s_sel = [] {
+                        const char* e = std::getenv("MGPU_K_SELECTOR");
+                        return (e == nullptr) || (e[0] != '0');
+                    }();
+                    static mgpu::fg::KSelector s_ksel;
+                    if (s_sel && h.k_auto && !s_ceil_on) {
+                        sel_took = true;
+                        const bool run_now = (co.state == mgpu::fg::FgState::Run) &&
+                                             !h.fg1x.load(std::memory_order_relaxed);
+                        static bool s_sel_active2 = false;
+                        if (run_now && h.sync != nullptr) {
+                            if (!s_sel_active2) {
+                                s_sel_active2 = true;
+                                mgpu::trace::host_event(qpc_us(), "k_sel_active",
+                                                        "fg_k=%d", h.fg_k);
+                            }
+                            uint32_t kmax = 6u;
+                            if (const char* e = std::getenv("MGPU_HOST_FG_K")) {
+                                const int v = std::atoi(e);
+                                if (v >= 2 && v <= 6) { kmax = static_cast<uint32_t>(v); }
+                            }
+                            const double refresh = (vcfg.c_max_hz > 20.0) ? vcfg.c_max_hz : 120.0;
+                            double target = std::floor(refresh - refresh * refresh / 3600.0);
+                            if (!(target > 20.0)) { target = refresh; }
+                            mgpu::fg::KSelector::Sample sm{};
+                            sm.nowMs = tn;
+                            // ★ 新鲜输入帧间隔：h.iv_in.last()（呈现侧每帧写）；不用 period_p50（滞后~2s）
+                            double fm_ms = h.iv_in.last();
+                            if (!(fm_ms > 0.5)) {
+                                fm_ms = static_cast<double>(h.sync->cap.period_p50_us) / 1000.0;
+                            }
+                            sm.frameMs = fm_ms;
+                            sm.presentedFps = static_cast<double>(
+                                h.out_meas_last.load(std::memory_order_relaxed));
+                            sm.inputFps = 0.0;    // 用 frameMs EMA 反推输入率
+                            // ★ 2026-12-21 P0：接消费卡 XeFG exec 时间（每批环，最近已完成样本）
+                            double trace_exec_ms = -1.0;
+                            {
+                                auto* op = static_cast<const mgpu::host::OwnPresenter*>(h.own_presenter);
+                                if (op != nullptr) { trace_exec_ms = own_presenter_exec_ms(op, nullptr); }
+                            }
+                            sm.execMs = (trace_exec_ms > 0.0) ? trace_exec_ms : 0.0;
+                            sm.targetFps = target;
+                            sm.refreshFps = refresh;
+                            sm.maxCount = static_cast<int>(kmax - 1u);
+                            sm.currentCount = static_cast<int>((h.fg_k > 1) ? (h.fg_k - 1) : 1);
+                            sm.minCount = 1;      // 不允许 1X（1X 通路后续接）
+                            sm.foreground = true; // run_now 已保证
+                            const int nc = s_ksel.Update(sm);
+                            const uint64_t tr_us = qpc_us();
+                            mgpu::trace::host_event(
+                                tr_us, "k_sel_decision",
+                                "now_ms=%.1f cur=%d nc=%d reason=%s raw_ms=%.3f ema_ms=%.3f "
+                                "presented=%.1f target=%.1f exec_ms=%.2f backoff=%.1fs",
+                                tn, h.fg_k, nc, s_ksel.ReasonName(), fm_ms,
+                                s_ksel.EmaMs(), s_ksel.PresentedFps(), s_ksel.TargetFps(),
+                                trace_exec_ms, s_ksel.BackoffMs() / 1000.0);
+                            uint32_t nk = static_cast<uint32_t>(nc + 1);
+                            if (nk < 2u) { nk = 2u; }
+                            if (nk > kmax) { nk = kmax; }
+                            if (nk != static_cast<uint32_t>(h.fg_k)) {
+                                mgpu::trace::host_event(tr_us, "k_apply_request",
+                                                        "from=%d to=%u reason=%s",
+                                                        h.fg_k, nk, s_ksel.ReasonName());
+                                std::printf("[host] k sel: %d -> %u (%s; presented %.1f target %.1f backoff %.0fs)\n",
+                                            h.fg_k, nk, s_ksel.ReasonName(), s_ksel.PresentedFps(),
+                                            s_ksel.TargetFps(), s_ksel.BackoffMs() / 1000.0);
+                                std::fflush(stdout);
+                                h.fg_k = static_cast<int>(nk);
+                                (void)h.fg.set_interp(nk > 1u ? (nk - 1u) : 0u);
+                                (void)h.fg.set_enabled(nk > 1u);
+                            }
+                            // ★ 2026-12-21：同步 pace.k（k_target）——限帧器跟随固定档 set_fixed 那套；
+                            //   只写 df_lim_k 时降 k 后 producer 限帧目标不会从 C/k 放宽到 C/(k-1)
+                            //   ⇒ presented 掉档后立刻撤销、backoff 翻倍、k 卡在高位（080659 长跑）。
+                            if (h.ctl.k_target() != nk) { h.ctl.set_fixed(nk); }
+                            h.sync->df_lim_k = nk;
+                        } else {
+                            if (s_sel_active2) {
+                                s_sel_active2 = false;
+                                mgpu::trace::host_event(qpc_us(), "k_sel_restart",
+                                                        "state=%d fg1x=%d", static_cast<int>(co.state),
+                                                        h.fg1x.load(std::memory_order_relaxed) ? 1 : 0);
+                            }
+                            s_ksel.Restart();
+                            if (h.sync != nullptr) { h.sync->df_lim_k = 1u; }
+                        }
+                    }
+                }
+                if (!sel_took) {
+                // ★ 2026-12-20（回归修复：k 周期性 4→3→2→3→4 振荡）：上一版用 work_p50
+                //   估"自然帧率"是错的 —— 我们的限帧 wait 插在 Present 钩子里与游戏 GPU
+                //   渲染**重叠**，wait 大时 work_p50 被系统性低估（k=4 实测 12ms→"92fps"，
+                //   真实只有 ~26ms/38fps；k=2 wait≈0 时才是真值 26ms）⇒ planner 在 k=4 认为
+                //   该降、到 k=2 又认为该升，形成周期振荡（用户看到周期性掉帧）。
+                //   现在恢复用 period_p50（未被限帧时=真实输入率）；**限帧器回压中（holding）
+                //   时不做规划**（那时 period 是被我们自己钉住的 C/k，不含能力信息），
+                //   改由"下探探针"（下面）周期性地试降一档并用实际输出率验证。
                 mgpu::fg::KStepIn pin;
                 pin.fin_hz   = (h.sync != nullptr && h.sync->cap.period_p50_us > 0u)
                                ? (1.0e6 / static_cast<double>(h.sync->cap.period_p50_us)) : 0.0;
+                const float out_now = h.out_meas_last.load(std::memory_order_relaxed);
+                bool holding = false;
+                if (h.sync != nullptr) {
+                    const double per = static_cast<double>(h.sync->cap.period_p50_us);
+                    const double wt  = static_cast<double>(h.sync->cap.wait_p50_us);
+                    holding = (per > 100.0 && wt > 1500.0 && wt > 0.20 * per);
+                }
+                static bool s_probe = false;
+                static uint32_t s_probe_from = 0u;
+                static double s_probe_t0 = 0.0, s_next_probe = 0.0;
+                static uint32_t s_floor_k = 0u;   // 探针成功降到的 k（输出达标期间不再升高）
+                static int s_fail_n = 0;
+                bool skip_planner = false;
+                const uint32_t cur_k0 = static_cast<uint32_t>(h.fg_k < 1 ? 1 : h.fg_k);
+                // ★ 2026-12-20（切档彻底重置）：尺寸变化后复位探针/floor/退避计数，
+                //   让新档位尽快重新评估 k（旧档位的 k 结论不沿用）。
+                if (h.k_reset_req.exchange(false, std::memory_order_relaxed)) {
+                    s_probe = false; s_floor_k = 0u; s_fail_n = 0;
+                    s_next_probe = tn + 1500.0;
+                }
+                if (h.fg1x.load(std::memory_order_relaxed) || ci.want_1x) {
+                    s_probe = false; s_floor_k = 0u; s_next_probe = tn + 3000.0;
+                } else if (co.state != mgpu::fg::FgState::Run) {
+                    // 非 RUN 只暂停探针；**不清 s_floor_k**（FSM 在切档边缘可能瞬态离开 Run，
+                    //   清了会让探针刚接受的 k 立刻被规划器抬回去 → 3↔2 反复）。
+                    s_probe = false; s_next_probe = tn + 1000.0;
+                } else if (s_probe) {
+                    // 探针窗口用消费者自己的 out_meas 判定（1s 统计窗，切档后需 ~2s 才完全换成新 k
+                    //   的样本）：中途 <108 立即回退；满 2.5s 仍 >=118 才算成功，<118 回退。
+                    // ★ 2026-12-20：窗口 3.5s —— out_meas 的 1s 窗在探针开始后第 1 个窗仍混合旧 k，
+                    //   第 2 个窗才干净；2.5s 时可能读到旧 120（38fps 探 4->3 被误判 OK）。
+                    const double el = tn - s_probe_t0;
+                    const bool timeout = (el >= 3500.0);
+                    const bool bad = (el > 500.0 && out_now > 1.0f && out_now < 108.0f) ||
+                                     (timeout && out_now < 118.0f);
+                    const bool ok  = timeout && !bad;
+                    const double pred_out = 0.0;
+                    if (bad || ok) {
+                        if (bad) {
+                            h.fg_k = static_cast<int>(s_probe_from);
+                            (void)h.fg.set_interp(s_probe_from > 1u ? (s_probe_from - 1u) : 0u);
+                            (void)h.fg.set_enabled(s_probe_from > 1u);
+                            if (h.sync != nullptr) { h.sync->df_lim_k = h.fg1x ? 1u : s_probe_from; }
+                            lc.k_guard.note_external(s_probe_from, static_cast<int64_t>(tn));
+                            // 失败退避：30s → 60s → 120s（真机 DLAA 下探失败时避免周期性掉帧）
+                            if (s_fail_n < 3) { ++s_fail_n; }
+                            const double back = (s_fail_n >= 3) ? 120000.0
+                                              : ((s_fail_n == 2) ? 60000.0 : 30000.0);
+                            s_next_probe = tn + back;
+                            std::printf("[host] k probe: %u -> %u FAILED (out=%.1f) -> revert %u (next %.0fs)\n",
+                                        s_probe_from, cur_k0, static_cast<double>(out_now),
+                                        s_probe_from, back / 1000.0);
+                        } else {
+                            s_fail_n = 0;
+                            s_floor_k = cur_k0;
+                            s_next_probe = tn + 6000.0;
+                            lc.k_guard.note_external(cur_k0, static_cast<int64_t>(tn));
+                            std::printf("[host] k probe: %u -> %u OK (out=%.1f pred=%.1f) -> keep\n",
+                                        s_probe_from, cur_k0, static_cast<double>(out_now), pred_out);
+                        }
+                        std::fflush(stdout);
+                        s_probe = false;
+                    }
+                    skip_planner = true;
+                } else if (cur_k0 >= 3u && holding && out_now >= 116.0f && tn >= s_next_probe &&
+                           []() { static const bool on = [] {
+                               const char* e = std::getenv("MGPU_K_PROBE");
+                               return (e == nullptr) || (e[0] != '0'); }();
+                               return on; }()) {
+                    // 限帧器正在回压（当前 k 已把输出打满）：周期性下探一档试试能否仍稳 120
+                    const uint32_t nk = cur_k0 - 1u;
+                    s_probe = true; s_probe_from = cur_k0; s_probe_t0 = tn;
+                    h.fg_k = static_cast<int>(nk);
+                    (void)h.fg.set_interp(nk - 1u);
+                    (void)h.fg.set_enabled(true);
+                    if (h.sync != nullptr) { h.sync->df_lim_k = h.fg1x ? 1u : nk; }
+                    std::printf("[host] k probe: %u -> %u (holding wait=%.1fms out=%.1f)\n",
+                                cur_k0, nk,
+                                static_cast<double>((h.sync != nullptr)
+                                                        ? h.sync->cap.wait_p50_us : 0u) / 1000.0,
+                                static_cast<double>(out_now));
+                    std::fflush(stdout);
+                    skip_planner = true;
+                } else if (holding) {
+                    // 回压中：period 是被限后的 C/k，不含能力信息 —— 保持当前 k（不再振荡）
+                    skip_planner = true;
+                } else if (s_floor_k != 0u && cur_k0 == s_floor_k) {
+                    // 探针降档后的 k：输出达标期间保持；短暂窗口（切档瞬间 out_meas 混合）不算失败，
+                    // 只有持续 <115 超过 1.5s 才放开让规划器抬起。
+                    static double s_floor_bad_t0 = 0.0;
+                    if (out_now >= 117.0f || out_now <= 1.0f) {
+                        s_floor_bad_t0 = 0.0; skip_planner = true;
+                    } else if (out_now >= 115.0f) {
+                        skip_planner = true;
+                    } else {
+                        if (s_floor_bad_t0 == 0.0) { s_floor_bad_t0 = tn; }
+                        if (tn - s_floor_bad_t0 > 5000.0) { s_floor_k = 0u; s_floor_bad_t0 = 0.0; }
+                        else { skip_planner = true; }
+                    }
+                }
                 pin.k_cur    = static_cast<uint32_t>(h.fg_k < 1 ? 1 : h.fg_k);
                 pin.k_target = kk;
                 pin.cap_hz   = static_cast<double>((h.sess_cap_hz >= 20u) ? h.sess_cap_hz
@@ -431,13 +853,49 @@ void stage_pacing(LoopState& lc) {
                 static const uint32_t s_auto_kmax = [] {
                     const char* e = std::getenv("MGPU_HOST_FG_K");
                     const int v = (e != nullptr) ? std::atoi(e) : 0;
-                    return (v >= 2 && v <= 6) ? static_cast<uint32_t>(v) : 4u;
+                    return (v >= 2 && v <= 6) ? static_cast<uint32_t>(v) : 6u;
                 }();
                 pin.k_max = s_auto_kmax;
                 pin.rate_tol = 0.08;
-                const mgpu::fg::KStepOut ks = mgpu::fg::plan_k_step(pin);
+                mgpu::fg::KStepOut ks = mgpu::fg::plan_k_step(pin);
+                // ★ 2026-12-20：k 下限 = 2（XeFG k=1 时 interp=0，与 own_presenter 的 k≥2
+                //   夹紧不一致 ⇒ 插入帧不写 ⇒ 白色块；实测 auto_band 在 nat 高时会算出 1）。
+                if (ks.next_k < 2u) { ks.next_k = 2u; }
+                if (ks.next_k > pin.k_max && pin.k_max >= 2u) { ks.next_k = pin.k_max; }
+                // ★ 2026-12-20：输出已达上限（out>=116）时不再"按 5% 余量"抬 k —— 否则
+                //   探针降到 k=2（60fps 输入，out=120）后规划器会立刻把它抬回 k=3。
+                //   切档/探针瞬间 out_meas 的 1s 统计窗会短暂混合偏低（如 112），
+                //   必须持续 <116 超过 1.5s 才允许抬档。
+                static double s_low_t0 = 0.0;
+                if (out_now >= 117.0f || out_now <= 1.0f) { s_low_t0 = 0.0; }
+                else if (out_now < 116.0f) { if (s_low_t0 == 0.0) { s_low_t0 = tn; } }
+                else { s_low_t0 = 0.0; }
+                const bool out_ok_for_raise =
+                    (out_now >= 116.0f) || (out_now <= 1.0f) ||
+                    (s_low_t0 != 0.0 && (tn - s_low_t0) < 3000.0);
+                if (ks.next_k > pin.k_cur && out_ok_for_raise) { ks.next_k = pin.k_cur; }
+                // ★ 2026-12-21：升档预算门限（防"升档瞬态超供"闪烁）。
+                //   新档位预测超供（(k_cur+1)×fin > cap×1.02）就不允许往上探，等输入真的
+                //   低到新档 C/k 再升（fin≤24 才升 5、≤20 才升 6）。此前 kmax=4 时该路径
+                //   没被走过；放开到 6 后重场景瞬态 4→5→6 会 in×k=132/141>120 超供。
+                if (ks.next_k > pin.k_cur) {
+                    const double capv = pin.cap_hz;
+                    const uint32_t kn = pin.k_cur + 1u;
+                    const bool budget_ok = (capv > 20.0 && pin.fin_hz > 0.0)
+                        ? (static_cast<double>(kn) * pin.fin_hz <= capv * 1.02) : false;
+                    if (!budget_ok) { ks.next_k = pin.k_cur; }
+                }
+                pin.k_target = ks.next_k;
                 const uint32_t cur_k = pin.k_cur;
                 uint32_t applied_k = cur_k;
+                if (skip_planner) {
+                    lc.k_guard.note_external(cur_k, static_cast<int64_t>(tn));
+                    applied_k = cur_k;
+                    if (h.sync != nullptr) {
+                        h.sync->df_lim_k = h.fg1x ? 1u : ((co.state == mgpu::fg::FgState::Run)
+                                                              ? applied_k : 1u);
+                    }
+                } else
                 // ★ 2026-12-16：自动换档稳定守卫 ——
                 //   plan_k_step 是无状态的（kfit=ceil(cap/fin)），启动阶段 fin 在 34–40
                 //   抖时会每 50ms 在 k=3/4 之间反复切。这里限制：
@@ -468,6 +926,7 @@ void stage_pacing(LoopState& lc) {
                     lc.k_guard.note_external(cur_k, static_cast<int64_t>(tn));
                     applied_k = cur_k;
                 }
+                if (applied_k < 2u) { applied_k = 2u; }
                 // ★ 51 §2.1（2026-12-13 修）：`df_lim_k` **只在 RUN 写**。
                 //   实测/推理：MEASURE 期望"无删失"测 w，但这里若无条件写 next_k，生产端会提前
                 //   把输入限到 cap/next_k ⇒ w 被低估 ⇒ planner 更不敢升 k（自锁）。
@@ -475,6 +934,7 @@ void stage_pacing(LoopState& lc) {
                 if (h.sync != nullptr) {
                     h.sync->df_lim_k = h.fg1x ? 1u : ((co.state == mgpu::fg::FgState::Run) ? applied_k : 1u);
                 }
+                }  // end if (!sel_took): legacy auto-k (KSelector 开启时不走)
             }
         }
     } else if (h.game_mode && h.sess_ready) {
@@ -484,9 +944,7 @@ void stage_pacing(LoopState& lc) {
         const double tn = now_ms();
         if (tn - static_cast<double>(h.ctl_ms) >= 100.0) {
             h.ctl_ms = static_cast<uint64_t>(tn);
-            const bool want1x = (h.sync != nullptr &&
-                                 h.sync->fg_valid == mgpu::kDfFgFlagValid &&
-                                 h.sync->fg_enabled == 0u);
+            const bool want1x = host_want1x_now(h);
             // ★ 块 34（docs/rewrite/34_FSR_LANE_REGULATOR.md）：FSR 专线在本分支生效
             //   （固定档才有 MV/Depth acquire + present）。
             //   H 固定（cap_max_hz）→ cap = H/k 派生 → k 由 gear 做窗口级搜索；
@@ -692,6 +1150,7 @@ void stage_pacing(LoopState& lc) {
                 h.fg1x_k = h.fg_k;                 // 记住库当前 count 对应的 k
                 (void)h.fg.set_enabled(false);
                 h.fg1x = true;
+                h.fg1x_t0_ms = static_cast<uint64_t>(GetTickCount64());
                 if (h.sync != nullptr) { h.sync->df_lim_k = 1u; }   // 1X：生产端限制≤屏幕最大刷新率(120Hz)
                 ++h.n_1x_enter;
                 std::printf("[host] 1X: fg_enabled=0 -> FG off (menu/loading), interp KEPT at k=%d\n",
@@ -699,6 +1158,9 @@ void stage_pacing(LoopState& lc) {
                 std::fflush(stdout);
             } else if (!want1x && h.fg1x) {
                 (void)h.fg.set_enabled(true);
+                // ★ 2026-12-26（85 §17）：1X 退出 → history reset（self-pair x2；同上方注释）
+                mgpu::host::own_presenter_request_reset_history(
+                    static_cast<mgpu::host::OwnPresenter*>(h.own_presenter));
                 // 只有目标 k 与"进 1X 时的 k"不同才改 interp（正常开关菜单 ⇒ 一次也不改）
                 const bool need_int = (cfgk != static_cast<uint32_t>(h.fg1x_k > 1 ? h.fg1x_k : 1));
                 if (need_int) {
@@ -706,9 +1168,13 @@ void stage_pacing(LoopState& lc) {
                     ++h.n_1x_interp_restore;
                 }
                 h.fg1x = false;
-                std::printf("[host] FG on: fg_enabled=%u -> k=%u (1X exit, interp_changed=%d)\n",
+                const uint64_t now1x = static_cast<uint64_t>(GetTickCount64());
+                const uint64_t d1x = (h.fg1x_t0_ms != 0ull && now1x >= h.fg1x_t0_ms)
+                                         ? (now1x - h.fg1x_t0_ms) : 0ull;
+                h.fg1x_t0_ms = 0ull;
+                std::printf("[host] FG on: fg_enabled=%u -> k=%u (1X exit, interp_changed=%d, 1x_ms=%llu)\n",
                             (h.sync != nullptr) ? h.sync->fg_enabled : 0u, cfgk,
-                            need_int ? 1 : 0);
+                            need_int ? 1 : 0, static_cast<unsigned long long>(d1x));
                 std::fflush(stdout);
             }
             LARGE_INTEGER fq{}, qp{};
@@ -822,11 +1288,19 @@ void stage_pacing(LoopState& lc) {
                 //   ⇒ 已经处于 RUN 时保持固定档（只更新 k），只在 1X/MEASURE 才放行自由输入。
                 if (over || h.ctl.state() == mgpu::fg::FgState::Run) {
                     h.ctl.set_fixed(cfgk);
+                    // ★ 2026-12-24（重连后 60fps 未限帧根因）：DfSync 是跨 worker 进程复用的共享块；
+                    //   上一轮 1X 退出把 df_lim_k 写成 1，新 worker 若不在固定档路径重新写回 cfgk，
+                    //   producer 的 pace_view 会优先用 df_lim_k=1 → 限帧 tick=1/C(8.3ms) → 游戏/发布
+                    //   跑满 60fps，而 consumer 仍 30 批/s ⇒ 每批 MV/颜色跳过 1~3 帧（pair2 gap、
+                    //   插值抖动错乱）。固定档/弱反压两分支都必须同步 df_lim_k。
+                    if (h.sync != nullptr) { h.sync->df_lim_k = h.fg1x ? 1u : cfgk; }
                 } else {
                     h.ctl.set_pace_free();
+                    if (h.sync != nullptr) { h.sync->df_lim_k = 1u; }
                 }
             } else {
                 h.ctl.set_fixed(cfgk);
+                if (h.sync != nullptr) { h.sync->df_lim_k = h.fg1x ? 1u : cfgk; }
                 // ★★ 2026-12-13（**lock_frame 的关键做法**）：固定档也要给库设
                 //   `frameRenderTime = k × 1/C` —— 库里叫 pacing，pinned to m vblanks
                 //   之后 XeFG **异步** pacing（Present 立即返回，库自己按 vblank 提交）。

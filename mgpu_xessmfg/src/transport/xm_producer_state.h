@@ -85,6 +85,19 @@ extern uint64_t g_copy_slot_val[kCopyRing];
 extern HANDLE g_copy_done_ev;
 extern ComPtr<ID3D12CommandAllocator> g_alloc[kCopyRing];
 extern ComPtr<ID3D12GraphicsCommandList> g_list[kCopyRing];
+// ★ 2026-12-22（stream 并行拆分）：DP / color 各自独立 DIRECT 队列 + per-slot 列表 + fence。
+//   MV(+UI) 仍用 g_copyq/g_list/g_copy_done；DP/color 在各自队列并发 encode，
+//   g_copyq 在 MV 后 GPU-side Wait 两个完成 fence 再 publish signal 槽 fence（game_q 不插 Wait）。
+extern ComPtr<ID3D12CommandQueue> g_dp_q;
+extern ComPtr<ID3D12CommandQueue> g_col_q;
+extern ComPtr<ID3D12CommandAllocator> g_dp_alloc[kCopyRing];
+extern ComPtr<ID3D12GraphicsCommandList> g_dp_list[kCopyRing];
+extern ComPtr<ID3D12CommandAllocator> g_col_alloc[kCopyRing];
+extern ComPtr<ID3D12GraphicsCommandList> g_col_list[kCopyRing];
+extern ComPtr<ID3D12Fence> g_dp_done, g_col_done;
+extern uint64_t g_dp_done_val, g_col_done_val;
+extern uint64_t g_dp_slot_val[kCopyRing], g_col_slot_val[kCopyRing];
+extern HANDLE g_dp_done_ev, g_col_done_ev;
 extern ComPtr<ID3D12Fence> g_frame_fence;
 extern UINT64 g_frame_val;
 extern UINT64 g_fv[N];
@@ -93,6 +106,23 @@ extern HANDLE g_sync_map;
 extern mgpu::DfSync* g_sync;
 extern uint64_t g_seen_session;
 extern bool g_pace_on;
+// ★ 2026-12-24：producer 渲染卡成本观测（[split] enc 1Hz → DfSync.render）
+extern volatile LONG g_render_enc_ready;
+extern uint32_t g_render_enc_sum_us, g_render_enc_p90_us, g_render_enc_wall_us;
+extern uint32_t g_render_enc_mv_us, g_render_enc_dp_us, g_render_enc_col_us;
+extern uint32_t g_render_enc_n;
+extern uint32_t g_render_enc_qpc_ms;
+// ★ Step 1（docs/rewrite/70）：MGPU_LIM_WAIT_PHASE=reflex — 限帧等待从 Present 路径
+//   移到游戏的 NvAPI_D3D_Sleep 调用点（游戏线程、SimulationStart 前）由
+//   MgpuProducerReflexSleep() 执行；api_present / publish_frame 不再推进 pacer。
+extern bool g_wait_reflex;
+// ★ Step 1b：reflex 相位下 D3D_Sleep 处实际睡掉的网格等待（µs；由 MgpuProducerReflexSleep
+//   store，publish_frame 读取）。publish_frame 把它加到 WorkSampler 的 present_us 上，
+//   让 wait_p50 / wait_high / nat 语义与 pre 相位一致（否则 wait≈0 → ceiling 把 tick 当原
+//   生供给 → Ftail=target/k → 降档条件永不成立 → k 只升不降）。
+extern std::atomic<uint64_t> g_reflex_wait_us;
+extern uint64_t g_last_wake_us;
+extern uint64_t g_last_pub_us;
 extern bool g_codec_on;
 extern uint64_t g_frame_begin_us;
 extern uint64_t g_last_stats_ms;
@@ -124,6 +154,66 @@ extern bool g_credit_starve;
 extern xm::Layout g_layout;
 extern bool g_ui_patch;
 extern bool g_marker_on;
+// 2026-12-20: after DLSS-G gate toggle (menu/DLSS/RT switch) skip D3D work for a short quiet window
+extern volatile uint64_t g_fg_quiet_until_ms;
+// ★ 2026-12-23（FG 态开关 consumer）：游戏 FG 门控（api_set_game_fg 写）：-1=未知 0=off 1=on。
+//   gate=0 时 on_record 直接放弃记录（菜单/加载不产 FG 数据），并驱动消费者关闭/重开。
+extern volatile LONG g_game_fg;
+// ★ 2026-12-23：最近一次**完整 FG 帧**（record+MV/DP+colour）发布时刻（GetTickCount64）。
+//   colour-only 路径用它做去抖：只有 150ms 内都没有完整发布，才认定"游戏已脱离 FG 态"。
+extern volatile uint64_t g_last_full_pub_ms;
+// ★ 2026-12-27（docs/rewrite/89 §2 / 90：FG 数据有效性）：
+//   g_data_invalid_reason/seq：本帧 producer 判定无效（on_record 写；present hook 消费后发
+//     kFrameColourOnly | kFrameDataInvalid + reason 的 1X 保活 publication，不改会话）。
+//   g_data_valid_last_ms：最近一次有效 full record 的时刻（age 诊断）。
+//   counts：producer 侧 valid/invalid 累计（`[fg-data] P:` 1Hz 行）。
+extern volatile uint32_t g_data_invalid_reason;
+extern volatile uint64_t g_data_invalid_seq;
+extern volatile uint64_t g_data_valid_last_ms;
+extern uint64_t g_data_invalid_frames;
+extern uint64_t g_data_valid_frames;
+void data_validity_reset();
+// 记录一次无效判定（reason 来自 mgpu::fg::data::Reason）；返回 reason；内部 1Hz 日志。
+uint32_t data_note_invalid(uint32_t reason);
+void data_note_valid();
+// producer 有效性判定用的「上一次有效帧」追踪（on_record 写，data_validity_reset 清）。
+extern uint64_t g_data_last_tag_seq;
+extern uint64_t g_data_last_tag_qpc_ms;
+extern uint64_t g_data_last_gseq;
+extern bool     g_data_have_last_valid;
+// ★ 2026-12-23（consumer 重启 → producer 状态同步重置）：
+//   检测到**新 consumer session**（g_c->consumer_session 非 0 且 != g_seen_session）时：
+//   清 per-session 统计/挂起状态/颜色/pacer；若此前已有会话（重启，非首次连接），再触发
+//   一次完整 re-layout（新 mapping/generation、g_seq=1、槽/fence 值归零）。
+//   返回 true = 发现并处理了新会话。
+bool producer_check_new_consumer_session();
+// ★ 2026-12-23（76 epoch 握手）：producer 侧 epoch / 门控。
+//   g_epoch: 当前布局/发布所属 epoch（来自 FgLink.worker_epoch / XmControl.worker_epoch）
+//   g_worker_epoch_req: 最近看到的 worker HELLO epoch
+//   g_producer_ready_epoch: 当前 mapping/layout 已按 g_epoch 重建完成（写入 XmControl/FgLink）
+extern uint32_t g_epoch;
+extern uint32_t g_worker_epoch_req;
+extern uint32_t g_producer_ready_epoch;
+extern bool     g_layout_reset_pending;   // ★ 2026-12-24 P1-6
+extern uint64_t g_layout_reset_session;
+extern uint64_t g_layout_reset_gpu_ms;    // ★ 2026-12-24：旧会话最后一次 GPU 发布时刻（拆布局前必须静默 2s）
+inline bool producer_layout_reset_pending() { return g_layout_reset_pending; }
+extern bool     g_epoch_link_ok;
+// 每帧（on_record/api_present）调用：发现新 worker epoch 或新 consumer session →
+// per-epoch/per-session 状态复位，并标记一次 pending layout reset（由 poll 应用新 plan 时
+// 只重建一次布局；不再 epoch_sync + plan apply 各 relayout 一次）。
+bool producer_epoch_sync();
+// ★ 2026-12-24（P1-6 双 relayout）：执行 pending layout reset（拆旧布局，保留新 session/epoch；
+//   随后 tx::poll 应用新 plan 时只 relayout 一次）。必须在 tx::poll 之前调用。
+bool producer_apply_pending_layout_reset();
+// 当前是否允许录制/发布：必须有 epoch 且 game_fg && user_enabled && active_epoch==g_epoch
+// 且本布局 worker_epoch==worker_ready_epoch==g_epoch。（FgLink 不可用时回退允许=旧行为）
+bool producer_publish_allowed();
+// ★ 2026-12-25（84 §17.5）：colour-only 发布门（事件总线 Suspended 1X 保活用）。
+//   bus 开启（FgLink.bus_on=1）时：bus_pub_mode>=1（ColourOnly/Full）即允许；否则退回旧门控。
+bool producer_colour_only_allowed();
+// worker READY 时也可由 producer 侧观察 XmControl.worker_ready_epoch；ensure 完成后写 ready。
+void producer_epoch_mark_layout_ready();
 extern uint64_t g_last_pub_ms;   // 最近一次发布/提交 GPU 工作时刻（teardown 前等 GPU 静默用）
 extern uint64_t g_dbg_rec;
 extern uint64_t g_dbg_stamp_ok;
@@ -138,6 +228,9 @@ extern uint32_t g_mv_percent;
 extern uint32_t g_depth_percent;
 extern HANDLE g_cam_map;
 extern mgpu::fg::CameraFrame* g_cam;
+// ★ v6：跨 DLL Streamline 原始输入快照（Local\mgpu_slraw_v1）
+extern HANDLE g_slraw_map;
+extern mgpu::fg::SlRawSnapshot* g_slraw;
 extern mgpu::fg::WorkSampler g_work;
 extern mgpu::fg::FrameTimes g_ft;
 extern uint64_t g_last_cap_ms;
@@ -165,6 +258,8 @@ struct ProdMetrics {
     // ⑤ 等待（µs）：Present 里的有界阻塞（P1 之后应当≈0）
     uint64_t wait_slot_us_sum = 0, wait_slot_us_max = 0;
     uint64_t wait_dma_us_sum = 0, wait_dma_us_max = 0;
+    // ★ 2026-12-23：split 路径 wait_ring(DP/colour 槽 fence 复用) 的 CPU 等待（µs）
+    uint64_t ring_wait_us_sum = 0, ring_wait_us_max = 0;
     // ⑥ CPU 时间（µs）：record（barrier+dispatch 记录）/ submit（Execute）/ 整帧
     uint64_t rec_us_sum = 0, submit_us_sum = 0, total_us_sum = 0, total_us_max = 0;
     // ⑦ 每帧字节（布局值）：MV / depth / H 槽
@@ -226,8 +321,17 @@ struct Pending { bool valid = false; ID3D12Resource* mv = nullptr; ID3D12Resourc
                  D3D12_RESOURCE_STATES bbs = D3D12_RESOURCE_STATE_COMMON,
                                       dhs = D3D12_RESOURCE_STATE_COMMON;
                  uint32_t w = 0, h = 0; DXGI_FORMAT mvf = DXGI_FORMAT_UNKNOWN, df = DXGI_FORMAT_UNKNOWN;
-                 uint32_t pw = 0, ph = 0; };     // patch 几何（= bb/dh 尺寸）
+                 uint32_t pw = 0, ph = 0;     // patch 几何（= bb/dh 尺寸）
+                 // ★ 2026-12-28：游戏给的 UI（UIColorAndAlpha，RGBA8）—— 给 XeFG uiMode=2 用
+                 ID3D12Resource* ui = nullptr;
+                 DXGI_FORMAT uif = DXGI_FORMAT_UNKNOWN;
+                 D3D12_RESOURCE_STATES uis = D3D12_RESOURCE_STATE_COMMON;
+                 uint32_t uiw = 0, uih = 0; };
 extern Pending g_pending;
+// ★ 2026-12-28（并行化实验）：UI8 encode 不再记在**游戏自己的 list** 上（会把游戏帧拖长），
+//   而是挂到 g_col_q 的 list（等 g_frame_fence 之后与渲染并行）→ record 阶段只登记“待编码”。
+extern bool     g_ui8_pending;
+extern uint32_t g_ui8_slot;
 extern ComPtr<ID3D12RootSignature> g_srs;
 extern ComPtr<ID3D12DescriptorHeap> g_sheap;
 extern ComPtr<ID3D12PipelineState> g_spso;
@@ -241,6 +345,35 @@ extern D3D12_RESOURCE_STATES g_slot_state[3][xm::kMaxSlots];
 extern uint32_t g_ui_w;
 extern uint32_t g_ui_h;
 extern volatile LONG g_slots_state;   // 槽初始化线程状态
+// ★ 2026-12-23（切 DLSS 档位崩溃修复）：发布/记录路径的"在飞"计数。
+//   api_present / api_present_marker / on_record 进入即 +1（RAII），ensure_slots_impl
+//   在拆旧映射/槽之前等它归零 —— 否则 render 线程触发 re-layout、init 线程同时
+//   Unmap g_c / Reset g_slot[]，而 present 线程还在 submit_streams/publish_frame 里
+//   解引用 g_c/g_slot ⇒ use-after-free（游戏进程崩溃 / device removed）。
+extern volatile LONG g_tx_inflight;
+inline void tx_inflight_enter() { InterlockedIncrement(&g_tx_inflight); }
+inline void tx_inflight_leave() { InterlockedDecrement(&g_tx_inflight); }
+struct TxInflightGuard {
+    TxInflightGuard()  { tx_inflight_enter(); }
+    ~TxInflightGuard() { tx_inflight_leave(); }
+    TxInflightGuard(const TxInflightGuard&) = delete;
+    TxInflightGuard& operator=(const TxInflightGuard&) = delete;
+};
+// ★ 2026-12-23（re-layout UAF 根治）：记录/发布路径（on_record / api_present /
+//   api_present_marker / post-present flush）与 re-layout 拆旧映射/槽（ensure_slots_impl /
+//   teardown）之间用可重入临界区互斥。只用 inflight 计数有一个致命缺口：record 与 present
+//   之间 harness/游戏在提交 command list，inflight 归零 → init 线程立刻 Unmap g_c，
+//   present 一进来就 UAF 崩溃（复现台实测 ~6% 命中）。临界区由 CRITICAL_SECTION 提供
+//   （可重入：present 内调用 teardown / flush 不会自锁）。
+void tx_lock_init();
+void tx_lock();
+void tx_unlock();
+struct TxLockGuard {
+    TxLockGuard()  { tx_lock(); }
+    ~TxLockGuard() { tx_unlock(); }
+    TxLockGuard(const TxLockGuard&) = delete;
+    TxLockGuard& operator=(const TxLockGuard&) = delete;
+};
 extern xm::XmFrameShared g_meta;      // 每帧元数据（present 写）
 extern D3D12_RESOURCE_STATES g_mvs;
 extern D3D12_RESOURCE_STATES g_dps;

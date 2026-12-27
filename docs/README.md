@@ -4,6 +4,11 @@
 
 ## 0. 当前状态（2026-11-25）
 
+> **2026-12-28 更新**：项目主页已换成覆盖四代实现的 [`../README.md`](../README.md)；
+> 视频/PPT 讲稿见 [`PRESENTATION_PPT_SCRIPT.md`](PRESENTATION_PPT_SCRIPT.md)；
+> 当前最新主线是 `../mgpu_xessmfg/`（自动 k + VRR + 五游戏），1.3.3 完整说明移到
+> [`../lock_frame/README_1.3.3.md`](../lock_frame/README_1.3.3.md)。下文 0–4 节仍是 0.14 时代索引。
+
 **当前发布：lock_frame 1.3.3**（共享协议 **v34**）。先看
 [`../README.md`](../README.md)（项目说明）与
 [`../lock_frame/docs/README.md`](../lock_frame/docs/README.md)（当前技术文档、发布说明、

@@ -111,6 +111,7 @@ public:
     void commit(uint64_t now_us) { if (engage_) lim_.commit(now_us); }
 
     uint64_t tick_us() const { return lim_.tick(); }
+    uint64_t next_us() const { return lim_.next(); }   // ★ P0 埋点：限帧器下一允许时刻（µs）
     bool     engaged() const { return engage_; }
     // 诊断（上一帧 on_frame 的计算快照）。
     uint32_t last_lk()       const { return last_lk_; }

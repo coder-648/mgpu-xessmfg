@@ -819,6 +819,89 @@ inline constexpr uint32_t kDfCapBindLimiter = 3;
 // 消费者看到它才相信 fg_enabled（老 producer 不写 -> 退回停发推断）。
 inline constexpr uint32_t kDfFgFlagValid    = 0x4E474646u;   // 'FFGN'
 
+// ----------------------------------------------------------------------------
+// V21d / 2026-12-22：**GPU 帧忙时探针块**（fakerFG 进程内探针写；消费者读）
+//   独立 cache line + 自己的 gen（避免和 producer 的 cap.gen 交叉）。
+//   busy_*_us：逐提交 (before,after) timestamp 求和（= 帧 GPU 渲染耗时，不含提交间隙/限帧等待）
+//   wall_p50_us：同一窗口的 Present 间隔中位（用于 GPU-bound 判定：busy_p90 ≥ 0.85·wall）
+//   写入纪律：先写全部字段，最后 InterlockedIncrement(gen)。消费者 gen 双读一致才用。
+// ----------------------------------------------------------------------------
+struct alignas(64) DfGpuBusy
+{
+    uint32_t valid;            // kDfGpuBusyValid
+    uint32_t gen;              // 发布计数（最后写，Interlocked）
+    uint32_t qpc_ms;           // 发布时刻 GetTickCount64()
+    uint32_t frames;           // 本统计窗口帧数（≤128）
+    uint32_t busy_p50_us;
+    uint32_t busy_p90_us;
+    uint32_t wall_p50_us;
+    uint32_t intercepts_p50;
+    uint32_t window_ms;
+    uint32_t _pad[7];
+};
+inline constexpr uint32_t kDfGpuBusyValid = 0x42554744u;   // 'DGUB'
+
+// ----------------------------------------------------------------------------
+// ★ 2026-12-24（渲染卡成本模型）：producer 在渲染卡上的每帧成本
+//   render_cost = cpu_avg_us (rec+sub CPU busy) + enc_sum_us (MV+DP+colour GPU encode)
+//   与 DfSync.gpu（仅游戏自己队列的 GPU busy）相加 = 渲染卡真实每帧成本 T_render。
+//   写入纪律同 DfGpuBusy：先写字段，最后 InterlockedIncrement(gen)。
+// ----------------------------------------------------------------------------
+struct alignas(64) DfRenderCost
+{
+    uint32_t valid;            // kDfRenderCostValid
+    uint32_t gen;              // 发布计数（最后写）
+    uint32_t qpc_ms;           // 发布时刻 GetTickCount64 low32
+    uint32_t frames;           // 本窗口样本数
+    uint32_t cpu_avg_us;       // producer CPU busy（rec+sub）avg/frame
+    uint32_t cpu_p95_us;       // 同窗 max CPU
+    uint32_t enc_sum_us;       // MV+DP+colour GPU encode sum median/frame
+    uint32_t enc_p90_us;       // encode sum p90
+    uint32_t enc_wall_us;      // 三流并行 wall median（可 0）
+    uint32_t enc_mv_us;
+    uint32_t enc_dp_us;
+    uint32_t enc_col_us;
+    uint32_t _pad[4];
+};
+inline constexpr uint32_t kDfRenderCostValid = 0x43524552u;   // 'RERC'
+
+// ----------------------------------------------------------------------------
+// ★★ 2026-12-27：**每进程真实 GPU 忙时**（DXGK RunningTime；引擎无关）
+//   fakerFG（游戏进程内）写：本进程每帧真实 GPU 时间（µs，全部 node 之和）。
+//   与旧的 DfGpuBusy 区别：不看 ExecuteCommandLists 条数、不受我们的限帧等待影响；
+//   自动 k 的供给/容量判据应当优先用它（旧的探针仅保留作诊断/兜底）。
+//   写入纪律同前：先写字段，最后 InterlockedIncrement(gen)。
+// ----------------------------------------------------------------------------
+struct alignas(64) DfGpuOwn
+{
+    uint32_t valid;            // kDfGpuOwnValid
+    uint32_t gen;              // 发布计数（最后写）
+    uint32_t qpc_ms;           // 发布时刻 GetTickCount64() low32
+    uint32_t frames;           // 本窗口帧数
+    uint32_t p50_us;           // 本进程每帧 GPU 忙时 p50（µs）
+    uint32_t p90_us;           // p90
+    uint32_t last_us;          // 最近一帧
+    uint32_t nodes;            // 参与的 node 数（诊断）
+    uint32_t sample_hz;        // 本窗口采样数（≈游戏帧率；诊断）
+    uint32_t _pad[7];
+};
+inline constexpr uint32_t kDfGpuOwnValid = 0x574F4744u;   // 'DGOW'
+
+// ----------------------------------------------------------------------------
+// V21e：短释放窗口测量（消费者 req=+1 → 生产者放开限帧 12 帧测原生 Present 间隔中位）
+//   native_p50_us = 原生帧间隔（无我们的限帧等待）→ 消费者当 F_tail 供给证据。
+// ----------------------------------------------------------------------------
+struct alignas(64) DfReleaseProbe
+{
+    uint32_t req;              // 消费者递增请求
+    uint32_t ack;              // 生产者回显
+    uint32_t native_p50_us;    // 原生帧间隔中位（0=无效）
+    uint32_t n;                // 样本数（<3 无效）
+    uint32_t gen;              // 每次发布 Interlocked++（最后写）
+    uint32_t qpc_ms;           // GetTickCount64
+    uint32_t _pad[10];
+};
+
 struct alignas(64) DfSync
 {
     // ---- cache line 0: header (written once per session) --------------------
@@ -1007,7 +1090,32 @@ struct alignas(64) DfSync
     uint32_t tp_pair_proto;       // 1=v1(marker/timestamp) 2=v2(WGC-anchor/watermark)
     uint32_t tp_pair_flags;       // kPairFlag*
     uint32_t tp_pair_miss;        // kMissDrop / kMissReanchor
-    uint32_t _pad_plan[2];
+    // 2026-12-20: FG 输入车道 / 插帧模型（消费者在 TransportPlan 中选定，经 plan 下发）
+    uint32_t tp_fg_lane;          // 0=auto(SL优先) 1=SL tag 2=NGX DLSSG 3=upscaler(DLSS-SR)
+    uint32_t tp_fg_model;         // 0=auto 1=mfg_port(15->16) 2=keep2x
+
+    // ★ V21e：GPU 帧忙时探针块 + 短释放窗口（追加末尾，偏移不变）
+    DfGpuBusy gpu;
+    DfReleaseProbe probe;
+
+    // ---- 2026-12-23 P1.1：自适应 lead 反馈（消费者写、生产者读；追加末尾，偏移不变）----
+    //   phase_pub_age_p50_us = 最近 32 帧 pub_age（publish→acquire）中位（µs）≈ Δfence+poll；
+    //   producer 用 lead = p50 + margin 动态设"发布提前量"。phase_gen 代次保护（先写字段再 ++）。
+    uint32_t phase_pub_age_p50_us;
+    uint32_t phase_pub_age_n;
+    uint32_t phase_gen;
+    uint32_t phase_ready_lead_p50_us;   // 最近 32 批 (批起点 − 槽提交 readyUs) 中位（µs）：实际提交提前量
+    uint32_t phase_ready_n;
+    // 2026-12-23：独立 fence 探针反馈（consumer 探针线程写，无排队污染）：
+    //   phase_fence_p50_us = 最近 32 帧 (槽 fence 完成 − publish qpc_us) 中位 ≈ Δfence
+    uint32_t phase_fence_p50_us;
+    uint32_t phase_fence_p90_us;
+    uint32_t phase_fence_n;
+    uint32_t phase_fence_gen;
+    // ★ 2026-12-24：渲染卡 producer 成本（追加末尾，偏移不变）
+    DfRenderCost render;
+    // ★★ 2026-12-27：DXGK 每进程真实 GPU 忙时（追加末尾，偏移不变）
+    DfGpuOwn gpu_own;
 };
 
 static_assert(sizeof(DfSync) <= kDfSyncBytes, "DfSync must fit in one 4 KiB page");

@@ -1,0 +1,62 @@
+@echo off
+setlocal EnableExtensions
+rem ============================================================================
+rem  cons_fg_auto.bat <game_pid>  -- test launcher for producer autolaunch (harness)
+rem    fakerFG/FgGovernor (fr_harness) launches this bat via CreateProcess + Job;
+rem    runs mgpu_vrr_host in bound mode (auto-exit with game_pid).
+rem ============================================================================
+set "TEST=%~dp0"
+if "%TEST:~-1%"=="\" set "TEST=%TEST:~0,-1%"
+set "PIDARG=%~1"
+if defined MGPU_SUP_LOG_DIR (set "MGPU_LOG_DIR=%MGPU_SUP_LOG_DIR%") else (set "MGPU_LOG_DIR=%TEST%\logs\fg_auto_cons")
+if not exist "%MGPU_LOG_DIR%" mkdir "%MGPU_LOG_DIR%"
+set "MGPU_FG_BUS=1"
+set "MGPU_FG_SUP_BOUND=1"
+set "MGPU_FG_SUP_EARLY=1"
+set "MGPU_HOST_SECS=0"
+set "MGPU_FG_SUP_WORKER_LOG=1"
+if defined PIDARG set "MGPU_FG_GAME_PID=%PIDARG%"
+set "MGPU_HOST_SOURCE=game"
+set "MGPU_GAME_EXE=fr_harness.exe"
+set "MGPU_HOST_FG=1"
+set "MGPU_HOST_FG_MV=1"
+set "MGPU_HOST_FAKE_MV=0"
+set "MGPU_HOST_FG_LOG=1"
+set "MGPU_HOST_CHAIN=desc"
+set "MGPU_HOST_FG_K=4"
+set "MGPU_HARNESS_HUDLESS=1"
+set "MGPU_COLOUR_PROTO=stream"
+set "MGPU_COLOUR_IMPL=fr_direct"
+set "MGPU_MARKER_READ=0"
+set "MGPU_WGC_LAGMARK=0"
+set "MGPU_FR_CODEC=1"
+set "MGPU_MV_IMPL=fr_direct"
+set "MGPU_DP_IMPL=fr_direct"
+set "MGPU_UI_PROTO=codec"
+set "MGPU_UI_IMPL=fr_direct"
+set "MGPU_MV_SCALE_PCT=100"
+set "MGPU_DEPTH_FP16=1"
+set "MGPU_FSR_REGULATE=1"
+set "MGPU_HAS_LIMITER=0"
+set "MGPU_CREDIT=1"
+set "MGPU_OWN_ASYNC=1"
+set "MGPU_OWN_STREAM_EXEC=1"
+set "MGPU_PF_DEPTH=2"
+set "MGPU_PF_RATCHET=0"
+set "MGPU_PF_THREAD=1"
+set "MGPU_RESTART_ON_LAYOUT=0"
+set "MGPU_PACING_TRACE=1"
+set "MGPU_FLIP_TRACE=1"
+set "MGPU_HOST_WAITABLE=1"
+set "MGPU_OWN_WAITABLE=1"
+set "MGPU_OWN_MAXLAT=4"
+set "MGPU_OWN_PRESENT_SYNC=1"
+set "MGPU_OWN_PACE=0"
+set "MGPU_OWN_DIAG=1"
+set "MGPU_FR_CSO_DIR=%TEST%\bin\shaders"
+pushd "%TEST%\bin"
+mgpu_vrr_host.exe >> "%MGPU_LOG_DIR%\harness_consumer.log" 2>&1
+set "RC=%errorlevel%"
+popd
+echo [auto-consumer] exit=%RC% >> "%MGPU_LOG_DIR%\harness_consumer.log"
+exit /b %RC%

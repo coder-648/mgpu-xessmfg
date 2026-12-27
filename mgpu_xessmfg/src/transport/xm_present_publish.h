@@ -19,6 +19,7 @@ void metrics_log_1s(bool force);
 
 // 返回 false = 本帧被抑制（credit live 且无数据槽，已记指标），调用方直接 return。
 bool publish_frame(uint32_t slot, uint64_t published_val,
-                   ID3D12CommandQueue* sig_q, ID3D12Fence* sig_f);
+                   ID3D12CommandQueue* sig_q, ID3D12Fence* sig_f,
+                   uint64_t data_fence_val = 0ull);
 
 }  // namespace xm_pub

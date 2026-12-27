@@ -60,6 +60,16 @@ public:
     //   超时/无事件返回 false；用来替代 Sleep(1) 轮询重试。
     bool wait_arrival(uint32_t timeout_ms);
 
+    // ★ 2026-12-19（1X/菜单）：生产端停发时 marker 会冻结/缺失，lane/队列的
+    //   “同 fid = 重复帧”去重会把实时的菜单/加载画面全部丢掉（worker 空转 Skip、
+    //   主线程 pf_q.take() 卡 ~1s）。onex=true 时：不做 marker 去重（跳过 marker
+    //   解码），每个 WGC 交付帧都当作新颜色交给颜色直通。
+    void set_onex(bool on);
+
+    // ★ 2026-12-19（颜色动态尺寸）：被捕获窗口尺寸变化（4K<->2K）时重建 frame pool/session。
+    //   返回 true = 已重建（调用方下一拍再取帧）；无变化返回 false。
+    bool refresh_size();
+
     // ★ 2026-12-19 验证实验：对一帧 WGC 纹理采样 gw*gh 个块（每块 8x8 中心像素），
     //   返回块平均亮度（FP16/R10 通用）；避开 marker 四角（网格中心采样）。
     bool verify_sample(ID3D11Texture2D* tex, float* out_luma, uint32_t gw, uint32_t gh);

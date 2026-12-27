@@ -39,6 +39,24 @@ struct XessFgInitDesc {
     uint32_t                             preferred_outputs = 0;
 };
 
+// 2026-12-25: one frame of FG inputs to drive the swapchain API (lock_frame backend_xefg shape).
+//   Producer-side fakerFG feeds MV/depth/HUDless + camera constants every present while
+//   keeping generation OFF (1X) -- the library still walks its full FG state machine.
+struct XefgFrameTag {
+    void*    mv = nullptr;  uint32_t mv_w = 0, mv_h = 0;
+    void*    dp = nullptr;  uint32_t dp_w = 0, dp_h = 0;
+    void*    hud = nullptr; uint32_t hud_w = 0, hud_h = 0;
+    uint32_t bb_w = 0, bb_h = 0;
+    float    jitter_x = 0.0f, jitter_y = 0.0f;
+    float    mv_scale_x = 1.0f, mv_scale_y = 1.0f;
+    float    near_plane = 0.1f, far_plane = 10000.0f, fov_y = 1.0471976f, aspect = 1.777778f;
+    float    frame_render_ms = 16.7f;
+    bool     depth_inverted = false;
+    bool     reset_history = false;
+    float    view[16] = { 1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1 };
+    bool     has_view = false;
+};
+
 class XessFgBackend : public IFgBackend {
 public:
     XessFgBackend();
@@ -56,6 +74,8 @@ public:
     bool tag_constants(uint32_t present_id, const void* intel_consts);
     // shim 用：tag 帧资源（intel_res_data 指 xefg_swapchain_d3d12_resource_data_t）。
     bool tag_resource(ID3D12CommandList* command_list, uint32_t present_id, const void* intel_res_data);
+    bool tag_frame(const XefgFrameTag& t, uint32_t frame_id);
+    bool tag_backbuffer_rect(uint32_t w, uint32_t h, uint32_t frame_id);
     IDXGISwapChain* proxy_swapchain() const;
 
     bool set_enabled(bool on) override;

@@ -160,12 +160,14 @@ HWND create_osd_window() {
                            nullptr, nullptr, wc.hInstance, nullptr);
 }
 
-// XeFG 要的两种 tag（与 v1 逐行同形，顺序不能改）。
-bool tag_backbuffer_rect(XessFgBackend& fg, uint32_t pid, uint32_t w, uint32_t h) {
+// XeFG 要的两种 tag（与 v1 逐行同形，顺序不能改）。base/size 由帧元数据里的
+// HUDless 逻辑尺寸算（xm::interp_rect_from_frame；OptiScaler XeFG_Dx12.cpp:944-992）。
+bool tag_backbuffer_rect(XessFgBackend& fg, uint32_t pid, uint32_t base_x, uint32_t base_y,
+                         uint32_t w, uint32_t h) {
     xefg_swapchain_d3d12_resource_data_t d{};
     d.type         = XEFG_SWAPCHAIN_RES_BACKBUFFER;
     d.validity     = XEFG_SWAPCHAIN_RV_UNTIL_NEXT_PRESENT;
-    d.resourceBase = xefg_swapchain_2d_t{ 0, 0 };
+    d.resourceBase = xefg_swapchain_2d_t{ base_x, base_y };
     d.resourceSize = xefg_swapchain_2d_t{ w, h };
     d.pResource    = nullptr;
     return fg.tag_resource(reinterpret_cast<ID3D12CommandList*>(1), pid, &d);
@@ -1401,7 +1403,14 @@ void thread_present(V2Ctx& c) {
         c.fg.set_interp(c.interp0 ? 0u : ((n_batch >= 2u) ? (n_batch - 1u) : 0u));
         c.fg.tag_constants(thisPid, &kconsts);
         c.fg.set_present_id(thisPid);
-        tag_backbuffer_rect(c.fg, thisPid, c.W, c.H);
+        {
+            xm::XmFrameShared fmr{};
+            uint32_t rbx = 0u, rby = 0u, rw = c.W, rh = c.H;
+            if (c.ring.frame_meta(p.slot, &fmr)) {
+                xm::interp_rect_from_frame(fmr, c.W, c.H, rbx, rby, rw, rh);
+            }
+            tag_backbuffer_rect(c.fg, thisPid, rbx, rby, rw, rh);
+        }
         const uint64_t p0 = now_us();
         const bool pok = c.fg.present(c.pres_sync.load());
         const uint32_t dt_us = static_cast<uint32_t>(now_us() - p0);
@@ -1623,7 +1632,8 @@ int main(int, char**) {
     //   然后 tag HUDLESS_COLOR（backbuffer 已 tag），XeFG 在 AUTO 下自动走 mode 4。
     //   默认**开启**（逐槽 ui_valid() 保证只在生产者真的发布了 patch 时才生效）；
     //   MGPU_TAG_HUDLESS=0 可关。
-    c.tag_hudless = mgpu::env_flag_value(std::getenv("MGPU_TAG_HUDLESS"), true);
+    // ★ 2026-12-20：HUDless/UI 默认关闭（性价比过低）。
+    c.tag_hudless = mgpu::env_flag_value(std::getenv("MGPU_TAG_HUDLESS"), false);
     // §27.13/§27.15 raw 槽直挂（零拷贝）：默认开；MGPU_V3_DIRECT_TAG=0 强制走 prefetch 拷贝
     c.direct_tag_on = mgpu::env_flag_value(std::getenv("MGPU_V3_DIRECT_TAG"), false);
     c.pool_share_on = mgpu::env_flag_value(std::getenv("MGPU_V3_POOL_SHARE"), false);

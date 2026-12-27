@@ -177,6 +177,31 @@ void test_period_change_relocks() {
     CHECK(v.next_ns() == 2000000 + 16666667);
 }
 
+// ⑧ vblank 格 + 步长（66 §5.2）：只换 stride（k）不得失锁，相位保持不变；grid 变化才重锁
+void test_grid_stride_phase_preserved() {
+    VblankPll v = mk();
+    v.set_grid_stride(kP, 1);
+    const int64_t t0 = 1000000000LL;
+    v.observe(t0);
+    CHECK(v.locked());
+    const int64_t n1 = v.next_ns();
+    CHECK(n1 == t0 + kP);
+    v.set_grid_stride(kP, 4);               // k=4：只改步长
+    CHECK(v.locked());
+    CHECK(v.next_ns() == n1);               // 相位不动
+    CHECK(v.config().period_ns == 4 * kP);
+    const auto a = v.advance(n1);
+    CHECK(!a.late);
+    CHECK(a.next_ns == n1 + 4 * kP);
+    v.set_grid_stride(kP, 2);               // k=2：再次换步长
+    CHECK(v.locked());
+    CHECK(v.next_ns() == n1 + 4 * kP);      // 相位仍连续
+    const auto b = v.advance(n1 + 4 * kP);
+    CHECK(b.next_ns == n1 + 6 * kP);
+    v.set_grid_stride(2 * kP, 2);           // 面板/网格变了 → 重锁
+    CHECK(!v.locked());
+}
+
 }  // namespace
 
 int main() {
@@ -187,6 +212,7 @@ int main() {
     test_drift_convergence();
     test_bad_sample_clamped();
     test_period_change_relocks();
+    test_grid_stride_phase_preserved();
     std::printf("vblank_pll: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

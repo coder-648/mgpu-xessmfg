@@ -29,24 +29,41 @@ namespace {
 bool encode_one(const StreamIo& io, uint32_t stream, int stage_idx) {
     if (!plan_ready() || io.list == nullptr || io.src == nullptr) { return false; }
     if (!proto_is_codec(stream)) { return false; }
+    const int ring = (stream == kStreamDepth) ? static_cast<int>(io.slot & 1u)
+                                              : static_cast<int>(io.slot & 1u);
+    ID3D12Resource* dst = (stream == kStreamDepth) ? detail::slot_dp(io.slot)
+                                                   : detail::slot_mv(io.slot);
     if (impl_is_fr_direct(stream)) {
-        // ★ 2026-12-14（fr_direct / lock_frame 式）：encode 直接 UAV 写跨卡共享槽，
-        //   槽保持 COMMON；不落 staging、不走 DMA（跨卡字节≈实际写的压缩字节）。
-        ID3D12Resource* dst = (stream == kStreamDepth) ? detail::slot_dp(io.slot)
-                                                       : detail::slot_mv(io.slot);
+        // ★ 2026-12-24（MGPU_MVDP_DMA）：fr_direct 改走 packed wire + 本地 staging(2 格环) +
+        //   COPY 引擎异步 DMA（worker 等 encode done 后读 header total 再拷实际长度）。
+        //   编码本体只写本地 VRAM，跨卡写从 render GPU 移出，和游戏渲染并行。
+        if (mgpu::fg::fr_direct_packed_enabled() &&
+            mgpu::fg::fr_packed_ready(detail::device()) && detail::dma_copy_enabled()) {
+            if (!detail::ensure_fr_stage(stream, detail::slot_width(io.slot), ring)) { return false; }
+            ID3D12Resource* stage = detail::fr_stage(stream, ring);
+            ID3D12Resource* z = detail::packed_zero16();
+            ID3D12Resource* rb = detail::packed_hdr_rb(static_cast<int>(stream), ring);
+            if (z != nullptr && rb != nullptr &&
+                mgpu::fg::fr_encode_packed(io.list, detail::device(), io.src, io.src_state,
+                                           stage, io.w, io.h, stream == kStreamDepth, z, rb)) {
+                const uint64_t hdr = 16ull +
+                    mgpu::fg::FrCodecGpu::tiles(io.w, io.h) * 8ull;
+                return detail::add_pending_packed_copy(static_cast<int>(stream), io.slot, dst,
+                                                       stage, hdr, rb);
+            }
+        }
+        // 回退：encode 直接 UAV 写跨卡共享槽（旧行为）
         return mgpu::fg::fr_encode_direct(io.list, detail::device(), io.src, io.src_state,
                                           dst, io.w, io.h, stream == kStreamDepth);
     }
     if (impl_is_fr(stream)) {
         if (!detail::dma_copy_enabled()) { return false; }
-        if (!detail::ensure_fr_stage(stage_idx, detail::slot_width(io.slot))) { return false; }
-        ID3D12Resource* stage = detail::fr_stage(stage_idx);
-        ID3D12Resource* dst = (stream == kStreamDepth) ? detail::slot_dp(io.slot)
-                                                       : detail::slot_mv(io.slot);
+        if (!detail::ensure_fr_stage(stage_idx, detail::slot_width(io.slot), ring)) { return false; }
+        ID3D12Resource* stage = detail::fr_stage(stage_idx, ring);
         // ★ 2026-12-14（packed wire）：紧凑打包（header+offsets+lens+data），DMA 只拷实际长度。
         if (mgpu::fg::fr_packed_ready(detail::device())) {
             ID3D12Resource* z = detail::packed_zero16();
-            ID3D12Resource* rb = detail::packed_hdr_rb(static_cast<int>(stream));
+            ID3D12Resource* rb = detail::packed_hdr_rb(static_cast<int>(stream), ring);
             if (z != nullptr && rb != nullptr &&
                 mgpu::fg::fr_encode_packed(io.list, detail::device(), io.src, io.src_state,
                                            stage, io.w, io.h, stream == kStreamDepth, z, rb)) {
@@ -66,8 +83,6 @@ bool encode_one(const StreamIo& io, uint32_t stream, int stage_idx) {
         return detail::add_pending_copy(static_cast<int>(stream), io.slot, dst, stage, bytes);
     }
     // lane impl=legacy：旧 LosslessCodecGpu（自带 staging/DMA 记账）
-    ID3D12Resource* dst = (stream == kStreamDepth) ? detail::slot_dp(io.slot)
-                                                   : detail::slot_mv(io.slot);
     return detail::legacy_encode(io.list, stage_idx, static_cast<int>(stream), io.slot,
                                  io.src, io.src_state, io.fmt, dst, io.w, io.h);
 }

@@ -21,11 +21,23 @@ public:
     explicit RateLimiter(uint64_t tick = 0) : tick_(tick), next_(0) {}
 
     // 设置目标间隔。**参数未变时不重锚**（这条是整个限帧器稳定的关键）。
+    // ★ 2026-12-21（66 §5.3 / E1）：tick 变化改为**保留相位重挂**——
+    //   旧实现 next_=0 会在收紧时漏放一帧、放宽时立即突发；
+    //   新实现：以"已排定的下一槽 next_"为锚，上一槽 = next_ - old_tick，
+    //   新 next_ = (next_ - old_tick) + new_tick。tick 若为 vblank 格整数倍，
+    //   网格相位（mod vblank）保持不变；放宽时可能立即到期（allow(now)=true，
+    //   等价于即时释放），收紧时不会提前放行。
     void set_tick(uint64_t tick) {
         if (tick == tick_) return;
+        const uint64_t old_tick = tick_;
         tick_ = tick;
-        next_ = 0;
-        ++resets_;   // 诊断：tick 变化导致 next_ 归零(那一拍 allow 恒真 -> 可能放行一帧突发)
+        ++resets_;   // 诊断：tick 变化次数（retune；不再代表 next_ 归零）
+        if (next_ != 0 && old_tick != 0) {
+            const uint64_t base = (next_ >= old_tick) ? (next_ - old_tick) : 0ull;
+            next_ = base + tick_;
+        } else {
+            next_ = 0;
+        }
     }
     uint64_t resets() const { return resets_; }
 

@@ -11,6 +11,7 @@
 #include <d3d12.h>
 #include <wrl/client.h>
 #include <vector>
+#include <mutex>
 #include "mgpu/proto/camera.h"
 #include "mgpu/transport/pair_source.h"
 #include "mgpu/transport/xm_protocol.h"
@@ -23,6 +24,10 @@ public:
     bool init(ID3D12Device* device, const wchar_t* name = nullptr);
     void shutdown();
 
+    // ★ 2026-12-23（76 epoch）：worker 只消费 epoch == 自己的帧；HELLO/READY 写入控制块。
+    void set_worker_epoch(uint32_t e) { epoch_ = e; }
+    uint32_t worker_epoch() const { return epoch_; }
+    void mark_worker_ready(uint32_t e);
     bool acquire(uint32_t& out_slot, uint64_t& out_seq, uint32_t& out_frame_id);
     // ★ 2026-12-19（采集模式）：严格 FIFO（取最旧的未消费 publication，绝不跳帧；无则返回 false 等下一拍）
     bool acquire_fifo(uint32_t& out_slot, uint64_t& out_seq, uint32_t& out_frame_id);
@@ -47,18 +52,22 @@ public:
     PairHit pair(const PairQuery& q) const override;
 
     ID3D12Resource* mv(uint32_t slot) const {
+        std::lock_guard<std::recursive_mutex> lk(mu_);
         return (slot < mv_.size()) ? mv_[slot].Get() : nullptr;
     }
     // 标题提供的 UI 颜色（RGBA8）与干净 HUDless（R10）；没有则为 nullptr。
     ID3D12Resource* ui(uint32_t slot) const {
+        std::lock_guard<std::recursive_mutex> lk(mu_);
         return (ui_.empty()) ? nullptr : ui_[slot % ui_.size()].Get();
     }
     // 只有 producer 真的拷贝了 UI（frame flags 带 kFrameHasUi）才可信。
     bool ui_valid(uint32_t slot) const {
+        std::lock_guard<std::recursive_mutex> lk(mu_);
         if (c_ == nullptr || ui_.empty() || slot >= xm::kMaxSlots) { return false; }
         return (c_->frames[slot].flags & xm::kFrameHasUi) != 0u;
     }
     ID3D12Resource* hudless(uint32_t slot) const {
+        std::lock_guard<std::recursive_mutex> lk(mu_);
         return (dh_.empty()) ? nullptr : dh_[slot % dh_.size()].Get();
     }
     // ---- v4 canonical（13 §13.8）----
@@ -69,30 +78,45 @@ public:
     // patch 码流 -> 本地 R10 纹理（v1/v2 main 用；v3/host 有自己的 decode_codec_slot）。
     // 失败返回 false（调用方就不要 tag HUDless，宁可不糊也不喂错）。
     bool decode_patch(uint32_t slot, ID3D12GraphicsCommandList* cl);
-    ID3D12Resource* patch_local() const { return patch_local_.Get(); }
-    uint32_t ui_slots() const { return static_cast<uint32_t>(ui_.size()); }
-    uint32_t hudless_slots() const { return static_cast<uint32_t>(dh_.size()); }
+    ID3D12Resource* patch_local() const { std::lock_guard<std::recursive_mutex> lk(mu_); return patch_local_.Get(); }
+    uint32_t ui_slots() const { std::lock_guard<std::recursive_mutex> lk(mu_); return static_cast<uint32_t>(ui_.size()); }
+    uint32_t hudless_slots() const { std::lock_guard<std::recursive_mutex> lk(mu_); return static_cast<uint32_t>(dh_.size()); }
 
     ID3D12Resource* depth(uint32_t slot) const {
+        std::lock_guard<std::recursive_mutex> lk(mu_);
         return (slot < dp_.size()) ? dp_[slot].Get() : nullptr;
     }
     // ★ 2026-12-16（颜色流协议 stream）：第 4 条流（控制槽位 3）的共享 raw buffer 槽。
     ID3D12Resource* colour_slot(uint32_t slot) const {
+        std::lock_guard<std::recursive_mutex> lk(mu_);
         if (col_.empty()) { return nullptr; }
         return col_[slot % col_.size()].Get();
     }
-    uint32_t colour_slots() const { return static_cast<uint32_t>(col_.size()); }
+    uint32_t colour_slots() const { std::lock_guard<std::recursive_mutex> lk(mu_); return static_cast<uint32_t>(col_.size()); }
     uint32_t colour_lane() const {
+        std::lock_guard<std::recursive_mutex> lk(mu_);
         return (c_ != nullptr) ? c_->streams[xm::kStreamHudless].lane : 0u;
     }
     uint32_t colour_width() const {
+        std::lock_guard<std::recursive_mutex> lk(mu_);
         return (c_ != nullptr) ? c_->streams[xm::kStreamHudless].width : 0u;
     }
     uint32_t colour_height() const {
+        std::lock_guard<std::recursive_mutex> lk(mu_);
         return (c_ != nullptr) ? c_->streams[xm::kStreamHudless].height : 0u;
     }
     uint32_t colour_format() const {
+        std::lock_guard<std::recursive_mutex> lk(mu_);
         return (c_ != nullptr) ? c_->streams[xm::kStreamHudless].format : 0u;
+    }
+    // ★ 2026-12-23（调试）：颜色流在共享映射内的字节偏移/槽大小（定位 stream 颜色全黑用）
+    uint64_t colour_offset() const {
+        std::lock_guard<std::recursive_mutex> lk(mu_);
+        return (c_ != nullptr) ? c_->streams[xm::kStreamHudless].offset : 0ull;
+    }
+    uint64_t colour_slot_size() const {
+        std::lock_guard<std::recursive_mutex> lk(mu_);
+        return (c_ != nullptr) ? c_->streams[xm::kStreamHudless].slot_size : 0ull;
     }
     // 颜色流槽（共享 raw buffer，256B 行距）-> 本地纹理（ColourBridge 持有目标纹理）。
     // 内含槽 fence 有界等待（同 copy_to_local 的 20ms 口径）；等不到返回 false。
@@ -102,19 +126,21 @@ public:
                             ID3D12GraphicsCommandList* cl, bool end_common = false);
     // ★ 颜色流：取最新一个"已发布且槽 fence 完成"的槽（不改 last_ 水位；配对仍走原协议）。
     bool peek_latest_ready(uint32_t& out_slot) const;
-    ID3D12Resource* mv_local() const { return mv_local_[0].Get(); }
-    ID3D12Resource* depth_local() const { return depth_local_[0].Get(); }
+    ID3D12Resource* mv_local() const { std::lock_guard<std::recursive_mutex> lk(mu_); return mv_local_[0].Get(); }
+    ID3D12Resource* depth_local() const { std::lock_guard<std::recursive_mutex> lk(mu_); return depth_local_[0].Get(); }
     // ★ 2026-12-12 对齐 lock_frame：参数就是**槽号**（本地纹理每槽一份）。
     ID3D12Resource* mv_local_at(uint32_t slot) const {
+        std::lock_guard<std::recursive_mutex> lk(mu_);
         return (slot < xm::kMaxSlots) ? mv_local_[slot].Get() : nullptr;
     }
     ID3D12Resource* depth_local_at(uint32_t slot) const {
+        std::lock_guard<std::recursive_mutex> lk(mu_);
         return (slot < xm::kMaxSlots) ? depth_local_[slot].Get() : nullptr;
     }
     CameraFrame camera(uint32_t slot) const;
 
-    uint32_t slots() const { return slots_; }
-    uint64_t head() const { return last_; }
+    uint32_t slots() const { std::lock_guard<std::recursive_mutex> lk(mu_); return slots_; }
+    uint64_t head() const { std::lock_guard<std::recursive_mutex> lk(mu_); return last_; }
     // P1-7：本次 consumer 写入的会话 token（producer 据此判断“新会话”）。
     uint64_t session() const { return session_; }
     // ★ 2026-12-16（配对协议版本化）：消费者选择配对协议并把水位反馈给生产者。
@@ -123,68 +149,98 @@ public:
     const mgpu_pair_proto::PairProtocolSpec& pair_spec() const { return pair_spec_; }
     uint32_t pair_proto_effective() const { return pair_spec_.protocol; }
     uint32_t pair_flags_effective() const { return pair_spec_.flags; }
-    uint32_t pair_producer_caps() const { return (c_ != nullptr) ? c_->pair_proto_caps : 0u; }
+    uint32_t pair_producer_caps() const { std::lock_guard<std::recursive_mutex> lk(mu_); return (c_ != nullptr) ? c_->pair_proto_caps : 0u; }
 
     ID3D12Fence* fence(uint32_t slot) const;
     uint64_t fence_value(uint32_t slot) const;
     uint64_t frame_qpc_ms(uint32_t slot) const {
+        std::lock_guard<std::recursive_mutex> lk(mu_);
         return (c_ != nullptr && slot < xm::kMaxSlots) ? c_->frames[slot].qpc_ms : 0ull;
     }
     uint64_t frame_qpc_us(uint32_t slot) const {
+        std::lock_guard<std::recursive_mutex> lk(mu_);
         return (c_ != nullptr && slot < xm::kMaxSlots) ? c_->frames[slot].qpc_us : 0ull;
     }
     bool frame_meta(uint32_t slot, xm::XmFrameShared* out) const {
+        std::lock_guard<std::recursive_mutex> lk(mu_);
         if (c_ == nullptr || slot >= xm::kMaxSlots || out == nullptr) { return false; }
         *out = c_->frames[slot];
         return true;
     }
     // 按 publication key 取真实 QPC 微秒（用于“相邻 publication 真实间隔”）
     uint64_t frame_qpc_us_by_key(uint64_t key) const {
+        std::lock_guard<std::recursive_mutex> lk(mu_);
         if (c_ == nullptr || slots_ == 0u) { return 0ull; }
         const uint32_t s = static_cast<uint32_t>(key % slots_);
         if (s >= xm::kMaxSlots) { return 0ull; }
         return (c_->frames[s].frame_key == key) ? c_->frames[s].qpc_us : 0ull;
     }
     // producer 累计发布数（输入速率用它做差分，不依赖我们自己的 acquire 频率）
-    uint64_t published() const { return (c_ != nullptr) ? c_->frames_published : 0ull; }
-    uint64_t max_key() const { return max_key_; }
-    uint32_t generation() const { return gen_; }
-    const char* data_name() const { return (anchor_ != nullptr) ? anchor_->data_name : "?"; }
+    uint64_t published() const {
+        std::lock_guard<std::recursive_mutex> lk(mu_);
+        return (c_ != nullptr) ? c_->frames_published : 0ull;
+    }
+    uint64_t max_key() const { std::lock_guard<std::recursive_mutex> lk(mu_); return max_key_; }
+    uint32_t generation() const { std::lock_guard<std::recursive_mutex> lk(mu_); return gen_; }
+    const char* data_name() const {
+        std::lock_guard<std::recursive_mutex> lk(mu_);
+        return (anchor_ != nullptr) ? anchor_->data_name : "?";
+    }
     bool wait_ready(uint32_t slot) const;
     // ★ L5：`parity` 选本地 MV/Depth 的双缓冲格（预取写另一格）
     bool copy_to_local(uint32_t slot, ID3D12GraphicsCommandList* cl, uint32_t parity = 0u);
     // §27.7 该流是否走「无损码流（buffer）」而不是像素槽（texture）
     bool stream_codec(uint32_t stream) const {
+        std::lock_guard<std::recursive_mutex> lk(mu_);
         return (c_ != nullptr && stream < xm::kMaxStreams && c_->streams[stream].codec != 0u);
     }
     uint32_t stream_lane(uint32_t stream) const {
+        std::lock_guard<std::recursive_mutex> lk(mu_);
         return (c_ != nullptr && stream < xm::kMaxStreams) ? c_->streams[stream].lane : 0u;
     }
     // 槽资源本身（codec 时是 BUFFER；否则是 TEXTURE2D）
-    ID3D12Resource* slot_mv(uint32_t s) const { return (s < mv_.size()) ? mv_[s].Get() : nullptr; }
-    ID3D12Resource* slot_depth(uint32_t s) const { return (s < dp_.size()) ? dp_[s].Get() : nullptr; }
+    ID3D12Resource* slot_mv(uint32_t s) const { std::lock_guard<std::recursive_mutex> lk(mu_); return (s < mv_.size()) ? mv_[s].Get() : nullptr; }
+    ID3D12Resource* slot_depth(uint32_t s) const { std::lock_guard<std::recursive_mutex> lk(mu_); return (s < dp_.size()) ? dp_[s].Get() : nullptr; }
     // 流的逻辑宽高（码流时槽本身是 BUFFER，不能拿 GetDesc() 当尺寸）
     uint32_t stream_width(uint32_t stream) const {
+        std::lock_guard<std::recursive_mutex> lk(mu_);
         return (c_ != nullptr && stream < xm::kMaxStreams) ? c_->streams[stream].width : 0u;
     }
     uint32_t stream_height(uint32_t stream) const {
+        std::lock_guard<std::recursive_mutex> lk(mu_);
         return (c_ != nullptr && stream < xm::kMaxStreams) ? c_->streams[stream].height : 0u;
     }
     // 档位切换：producer 通过 anchor 的 generation 宣告新数据映射；这里重开。
     bool poll_reinit(ID3D12Device* device);
+    // ★ 2026-12-27（85 §20.5）：producer adopt 会重建槽共享 fence 并更新 XmControl.fence_forward[]；
+    //   consumer attach 时先打开的是旧 fence 句柄 → ACTIVE 前等该句柄变化后重开一次 ring（shutdown+init）。
+    uint64_t fence_forward0() const { return (c_ != nullptr) ? c_->fence_forward[0] : 0ull; }
+    // init 时记下的 fence_forward[0]：producer adopt 重建槽 fence 后 ctl 值会变
+    bool fence_forward_changed() const { return (c_ != nullptr) && (c_->fence_forward[0] != fwd0_at_init_); }
+    // ★ 2026-12-27（85 §20.5 性能）：producer adopt 重建槽共享 fence 后，只重开 fence 句柄，
+    //   不销毁/重建槽资源（完整 shutdown+init 实测在热备 ACTIVE 首帧引入 ~280ms 停顿）。
+    //   失败返回 false（调用方可回退 shutdown+init）。
+    bool refresh_fences();
+    uint64_t fwd0_at_init_ = 0ull;
 
     // §27.16 方案A：把「池纹理」以共享句柄形式交给生产者，生产者直接把 MV/Depth
     //   拷进池；消费者因此**零拷贝**，且 tag 给 XeFG 的仍是它认可的池资源。
     //   失败返回 false（则回退到"生产者写槽 + 消费者拷贝"的老路径）。
     bool publish_pools(ID3D12Device* device, ID3D12Resource* const* mv, ID3D12Resource* const* dp,
                        uint32_t count, uint32_t w, uint32_t h);
-    uint32_t pool_count() const { return (c_ != nullptr) ? c_->pool_count : 0u; }
+    uint32_t pool_count() const { std::lock_guard<std::recursive_mutex> lk(mu_); return (c_ != nullptr) ? c_->pool_count : 0u; }
     // 生产者是否已经把该池填到了 seq（相等 -> 可直接用，无需拷贝）
     uint64_t pool_filled(uint32_t i) const {
+        std::lock_guard<std::recursive_mutex> lk(mu_);
         return (c_ != nullptr && i < xm::kMaxPools) ? c_->pool_filled_seq[i] : 0ull;
     }
 
 private:
+    // ★ 2026-12-26（复现台 in-proc canvas 重建后 worker 随机 0xC0000005）：跨线程安全 ——
+    //   pf worker 在 host_maybe_reinit_ring 里 poll_reinit（shutdown+init：Unmap/重映射 c_、
+    //   anchor_、槽向量 fwd_/mv_/...）时，呈现主线程（stage_present/stage_window）与 fence 探针
+    //   线程仍在读 c_/fwd_ → Use-After-Unmap。所有公开方法统一拿这把递归锁（无竞争 ~ns 级）。
+    mutable std::recursive_mutex mu_;
     bool open_slots();
     bool make_local(DXGI_FORMAT fmt, uint32_t w, uint32_t h,
                     Microsoft::WRL::ComPtr<ID3D12Resource>& out);
@@ -216,6 +272,11 @@ private:
     mgpu_pair_proto::PairProtocolSpec pair_spec_{};
     mutable uint64_t              last_ = 0;
     mutable uint64_t              max_key_ = 0;
+    uint32_t                      epoch_ = 0u;    // ★ 2026-12-23（76）：本 worker 服务的 epoch（0=旧路径不过滤）
+    bool                          worker_ready_ = false;   // ★ 76：mark_worker_ready 调用过（poll_reinit 后重写）
+    bool frame_epoch_ok(const xm::XmFrameShared& fr) const {
+        return (epoch_ == 0u) || (fr.epoch == epoch_);
+    }
     bool                          fifo_ = false;     // MGPU_ACQUIRE_FIFO（默认关 = v1）
     mutable uint64_t              jumped_ = 0;       // 被跳过的 publication 累计
 };

@@ -36,12 +36,15 @@
 //    MGPU_HOST_CLICK_THROUGH / MGPU_HOST_INPUT_FORWARD / MGPU_HOST_JSONL …
 // ============================================================================
 #include "mgpu/runtime/host_ctx.h"
+#include "mgpu/shim/shim_ini_win.h"
 
 #ifdef _WIN32
 int main() {
+    (void)mgpu::shimini::buffer();
     mgpu::host::HostRunDesc desc;
     desc.profile = mgpu::host::HostProfile::V4;
     desc.exe     = "mgpu_consumer_v4";
-    return mgpu::host::host_run(desc);
+    // ★ 2026-12-23：默认走 supervisor（FG 态开关 consumer；MGPU_FG_SUPERVISE=0 回退）
+    return mgpu::host::host_supervise_run(desc);
 }
 #endif  // _WIN32

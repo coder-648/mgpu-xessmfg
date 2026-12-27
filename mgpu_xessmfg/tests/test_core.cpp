@@ -51,10 +51,22 @@ static void test_rate_limiter() {
     m.commit(100000);
     CHECK_EQ(m.next(), 100000u);
 
-    // tick 真变化才重锚
+    // tick 真变化：保留相位重挂（旧实现 next_=0；66 §5.3 改为 (next-old_tick)+new_tick）
     m.set_tick(25000);
-    CHECK_EQ(m.next(), 0u);
+    CHECK_EQ(m.next(), 100000ull - 16666ull + 25000ull);
     CHECK_EQ(m.tick(), 25000u);
+
+    // 相位保持：稳态 tick 变更后网格相位（mod vblank 格）不变，不 burst
+    {
+        RateLimiter l(16666);
+        l.commit(0);                 // next = 16666
+        l.commit(16666);             // next = 33332
+        const uint64_t n = l.next();
+        l.set_tick(25000);
+        CHECK_EQ(l.next(), n - 16666ull + 25000ull);
+        // 收紧（tick 变大）后不得提前放行：now= n+1 仍不允许
+        CHECK(!l.allow(n + 1ull));
+    }
 
     // 仿真：70fps 游戏被限到 60fps；周期性 set_tick(同值) 不得破坏稳态
     RateLimiter s(0);

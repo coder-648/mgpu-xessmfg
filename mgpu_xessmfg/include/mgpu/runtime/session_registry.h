@@ -16,6 +16,7 @@
 // ============================================================================
 #pragma once
 #include <cstdint>
+#include <atomic>
 #include "mgpu/runtime/session.h"   // ConsumerSession / Actuation / SessionProfile / read_producer_lease / Role
 #include "mgpu_shared.h"            // mgpu::DfSync（数据通道）
 
@@ -105,6 +106,36 @@ public:
     // leader 统一 tick：对每个已绑定通道的成员 写期望状态 + 读存活/ack + 推进会话 + 需要时发基线。
     //   写：hb_consumer_ms(leader 存活)、cap_max_hz(会话常量)；send_baseline 时写基线 pace + hs_req++。
     //   读：hb_producer_ms(worker 存活)、hs_ack。返回当前 connected 数。
+    // ★ 2026-12-26（85 §18）：立即推进到 Handshaking 并写基线 + hs_req++（跳过 kAttachSettleMs 去抖）。
+    //   用于热备提升等「producer 已在线」的快速路径：不必等 150ms 在线稳定窗才开始握手。
+    bool kick_handshake(uint32_t id, uint64_t now_ms) {
+        const int i = find(id);
+        if (i < 0) { return false; }
+        SessionMember& mm = m_[static_cast<uint32_t>(i)];
+        mgpu::DfSync* ch = mm.ch;
+        if (ch == nullptr) { return false; }
+        ch->hb_consumer_ms = now_ms;
+        ch->cap_max_hz      = (profile_.cap_hz >= 20u) ? profile_.cap_hz : 0u;
+        ch->hs_k_init       = 1u;
+        ch->hs_action       = 1u;
+        ch->pace.state      = mgpu::kDfState1x;
+        ch->pace.k          = 1u;
+        ch->pace.k_target   = 0u;
+        ch->pace.refresh_hz = profile_.refresh_hz;
+        ch->pace.valid      = mgpu::kDfPaceClockValid;
+        ch->hs_req          = ch->hs_req + 1u;
+        mm.hs_last          = ch->hs_req;
+        mm.sess.phase             = ConsumerPhase::Handshaking;
+        mm.sess.pending           = ConsumerPhase::Handshaking;
+        mm.sess.pending_since_ms  = 0ull;
+        mm.sess.committed_ms      = now_ms;
+        mm.sess.committed_once    = true;
+        mm.sess.hs_since_ms       = now_ms;
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        rebind();
+        return true;
+    }
+
     uint32_t sweep(uint64_t now_ms, bool publish = true) {
         for (uint32_t i = 0; i < kMaxMembers; ++i) {
             SessionMember& mm = m_[i];

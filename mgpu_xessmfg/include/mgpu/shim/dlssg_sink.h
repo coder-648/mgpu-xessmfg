@@ -16,6 +16,11 @@ struct DlssgEvalInput {
     void*    depth        = nullptr;
     void*    motion       = nullptr;   // motion vectors
     void*    output       = nullptr;
+    // ★ 2026-12-28：SL kBufferTypeUIColorAndAlpha（UI 颜色+alpha，覆盖率的 alpha）。
+    //   有它就能让 XeFG 走 uiMode=2 (BACKBUFFER_UITEXTURE) 精修 UI，不需要 HUDless。
+    void*    ui           = nullptr;
+    uint32_t ui_w         = 0;
+    uint32_t ui_h         = 0;
     float    jitter_x     = 0.0f;
     float    jitter_y     = 0.0f;
     // sl::Constants::mvecScale * MV 尺寸（lock_frame: CaptureConstants 的同一乘法）
@@ -23,6 +28,12 @@ struct DlssgEvalInput {
     float    mv_scale_y   = 1.0f;
     uint32_t width        = 0;
     uint32_t height       = 0;
+    // SL HUDless 的逻辑尺寸（sl::ResourceTag::extent 优先；OptiScaler Streamline_Inputs.cpp:418-421
+    // 用它作为插值 rect）。0 = 未提供，producer 退回资源 desc。
+    uint32_t hudless_w    = 0;
+    uint32_t hudless_h    = 0;
+    // 2026-12-20 diag: 发布来源 lane（1=SL tag lane / 2=NGX Evaluate lane）
+    uint32_t lane         = 0;
 };
 
 class IDlssgSink {

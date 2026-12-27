@@ -174,9 +174,9 @@ struct KSwitchConfig {
     double   overhead_ratio    = 0.08;  // 渲染卡其它操作开销
     double   up_margin         = 0.05;  // "能稳 120" 所需余量（升 k 门槛）
     double   down_margin       = 0.05;  // 降 k 额外迟滞（降 k 难）
-    uint32_t stable_ticks      = 8u;     // 升档稳定窗（50ms/tick → 400ms）
+    uint32_t stable_ticks      = 12u;    // 升档稳定窗（50ms/tick → 600ms；2026-12-21 8→12）
     uint32_t down_stable_ticks = 16u;    // 降档稳定窗（更保守：降 k 难）
-    uint32_t dwell_ms          = 1500u;  // 两次换档最小间隔
+    uint32_t dwell_ms          = 3000u;  // 两次换档最小间隔（2026-12-21 1500→3000，减少瞬态抖）
 };
 
 struct KSwitchResult {

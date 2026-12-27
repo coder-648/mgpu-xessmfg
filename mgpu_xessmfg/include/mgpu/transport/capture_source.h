@@ -18,6 +18,8 @@ namespace mgpu::fg {
 struct FrameArrival {
     uint32_t frame_id = 0;      // 从 marker 解出的 12-bit id
     uint64_t qpc_ms   = 0;      // marker 里的毫秒时间
+    uint64_t arrive_ms = 0;     // ★ 延迟深挖：WGC 帧被 capture lane 取到（入 rawq）的时刻（GetTickCount64 ms，0=未知）
+    uint64_t sysrel_us = 0;     // ★ 2026-12-22 WGC 验证：Direct3D11CaptureFrame.SystemRelativeTime()（100ns→µs，WGC 捕获时刻）
     uint32_t width    = 0;
     uint32_t height   = 0;
     uint32_t flags    = 0;

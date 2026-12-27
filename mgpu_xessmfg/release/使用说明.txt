@@ -1,0 +1,56 @@
+mgpu-xessmfg v1.0.0（首个正式版）
+============================================================
+
+【这是什么】
+双显卡补帧：游戏在你的主力显卡上渲染 + DLSS 超分，第二块显卡（核显 / 副卡 / 另一张独显）
+负责 XeSS-FG 插帧并按显示器节拍上屏。120Hz 屏：30 / 40 / 60 fps → 120 fps。
+
+【系统要求】
+- Windows 10 1903+ / 11，DirectX 12
+- 两块 GPU（渲染卡 + 接显示器的消费卡；核显也算）
+- 游戏支持 DLSS 帧生成（画面设置里能开 Frame Generation）
+- 无边框 / 窗口化全屏（不支持独占全屏）
+- 仅限单机 / 离线游戏；不要用于带反作弊的在线游戏
+
+【首次使用前：先把游戏裸跑一遍】
+装好/下载好游戏后，建议不带任何补帧文件先启动一次：进到主菜单 / 实际画面，让游戏完成
+着色器编译，并建立或保存一个存档，然后退出。
+（首次启动时游戏往往还在编译着色器、又没有存档，这时直接挂补帧容易卡顿、掉帧或异常。）
+
+【怎么装：把全部文件复制到游戏根目录】
+1. 把本目录里的全部文件（含 shaders 子文件夹）复制到游戏根目录 = 游戏 exe 所在目录。
+   例：Cyberpunk 2077\bin\x64\ ；...\Project_Plague\Binaries\Win64\ ；PRAGMATA\（见下条）
+   - 会被覆盖的 dxgi.dll / nvngx_dlssg.dll 请先备份原文件；
+   - mgpu_shim.ini 已按全游戏通用配好，不需要修改；
+   - PRAGMATA 这类从 _storage_ 读文件的引擎：把同一批文件再复制一份到 _storage_\ 目录。
+2. 启动游戏，在画面设置里打开 DLSS 帧生成（无边框 / 窗口化全屏）。
+3. 其余全自动：游戏里的 fakerFG 会自动拉起 mgpu_vrr_host.exe（Job 绑定），预热后首帧上屏；
+   游戏退出时消费端自动回收，无需手动开关。
+4. 日志默认写在游戏 exe 目录：fakerFG.log、xm_producer.log（可删）。
+
+【文件说明】
+dxgi.dll / nvngx_dlssg.dll / fakerFG.dll   垫片（同一份 fakerFG.dll 的三个名字）
+xess_mfg_producer.dll                       跨卡传输（FR 码流：colour / MV / depth）
+mgpu_vrr_host.exe                           消费端（解码 + XeFG 插帧 + 自持 flip 链 / VRR 呈现）
+mgpu_launch.bat                             自动拉起脚本（由 fakerFG 调用，不用手动运行）
+mgpu_shim.ini                               全游戏通用配置（不需要改）
+shaders\*.cso、fr_codec.hlsl、fr_codec.cfg   着色器与无损码流
+libxess_fg.dll、libxell.dll                  Intel XeSS 运行时（原样再分发，见 INTEL-XESS-LICENSE.txt）
+
+【卸载】
+删除上述复制进游戏目录的文件，并恢复备份的 dxgi.dll / nvngx_dlssg.dll。
+
+【常见问题】
+- 非 120Hz 显示器：把 mgpu_shim.ini 的 MGPU_VRR_MAX_HZ 改成面板刷新率。
+- UE4.27 标题（如 Khazan）画面异常：mgpu_shim.ini 取消注释 MGPU_FORCE_UNREAL=1。
+- 多卡机器消费端选错显卡：取消注释并设置 MGPU_ADAPTER=<适配器序号>。
+- 其余个别引擎的兼容项见 mgpu_shim.ini 文末"可选"注释。
+
+【许可证与免责声明】
+- 项目本体：GPL-3.0-or-later（见 LICENSE / NOTICE）。
+  源码：https://github.com/coder-648/mgpu-xessmfg
+- Intel XeSS 运行时按 Intel Simplified Software License 原样再分发
+  （见 INTEL-XESS-LICENSE.txt），未做任何修改。
+- 仅限单机 / 离线使用；禁止用于带反作弊的在线游戏。
+- 软件按 GPL-3.0 "AS IS" 提供，不附带任何担保，使用风险自负。
+- 与 AMD / Intel / NVIDIA 无隶属或背书关系；相关名称归各自所有者。

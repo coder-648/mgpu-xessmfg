@@ -17,11 +17,17 @@ namespace xm_streams {
 
 struct SubmitCtx {
     uint32_t slot = 0;              // in/out（CMD_OPEN 可能在内部改写）
-    uint64_t published_val = 0;     // out
+    uint64_t published_val = 0;     // out：编码完成（槽 fence 值）
+    uint64_t data_fence_val = 0;    // out：V29 数据就绪（DMA 完成）值；0 = 同 published
     ID3D12CommandQueue* sig_q = nullptr;   // out
     ID3D12Fence* sig_f = nullptr;          // out
 };
 
 bool submit_streams(void* queue_raw, SubmitCtx& ctx);
+
+// ★ 2026-12-24（MV/DP 异步 DMA worker）：teardown/重布局前等在飞 DMA 作业完成；
+//   api_shutdown 停止并回收 worker 线程/队列。
+void async_dma_drain();
+void async_dma_shutdown();
 
 }  // namespace xm_streams

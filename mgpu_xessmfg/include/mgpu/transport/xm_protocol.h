@@ -11,6 +11,7 @@
 #pragma once
 #include <cstdint>
 #include <cstddef>
+#include "mgpu/proto/sl_raw.h"
 
 namespace mgpu::fg::xm {
 
@@ -23,7 +24,13 @@ namespace mgpu::fg::xm {
 //   · `XmFrameShared` 补齐验证版 FrameShared 的完整元数据（output / pub_seq /
 //     present_id / frame_time / 相机三轴 / 前后帧 clip 矩阵）。
 //   · 游戏自己提供的 UI 流不再使用：stream UI 的语义固定为 **HUDless patch**。
-inline constexpr uint32_t kVersion     = 4u;   // §27.16 池句柄 + 13 §13.8 canonical
+// v5：XmFrameShared 末尾追加 interp_w/interp_h（SL HUDless 逻辑尺寸 → XeFG 插值 rect）。
+// v6：XmFrameShared 末尾追加 sl_raw（Streamline 原始 Constants/tag 快照，dump/replay 用）。
+// v7（2026-12-23，76 顶层 epoch）：XmFrameShared 末尾追加 epoch；XmControl 末尾追加
+//   epoch/worker_epoch/producer_ready_epoch/worker_ready_epoch。两端必须同步升级。
+// v8（2026-12-25，V29 按流单独 fence）：XmFrameShared 末尾追加 data_fence。
+//   `published` = 编码完成（快）；`data_fence` = DMA/拷贝完成（慢；0 = 无 DMA，同 published）。
+inline constexpr uint32_t kVersion     = 8u;   // §27.16 池句柄 + 13 §13.8 canonical
 inline constexpr uint32_t kMagic       = 0x31564D58u;   // 'XMV1'
 inline constexpr uint32_t kFlavor      = 0x584D4647u;   // 'XMFG'
 inline constexpr const char* kName     = "Local\\mgpu_xessmfg_v1";
@@ -70,6 +77,23 @@ inline constexpr uint32_t kFrameHasUi         = 1u << 9;   // producer 真的提
 // ★ 2026-12-19（stream 颜色协议）：本 publication **只有颜色**（菜单/FG off）：
 //   槽里没有 MV/DP/UI（producer 未记录/未编码），消费端按 1X 直通呈现（跳过 MV 解码/tag）。
 inline constexpr uint32_t kFrameColourOnly    = 1u << 10;
+// ★ 2026-12-27（docs/rewrite/89 §2 / 90：FG 数据有效性）：
+//   game FG 仍 ON，但本帧数据不完整/不正确 → producer 不发 full record，改发
+//   `kFrameColourOnly | kFrameDataInvalid | (reason << 13)` 的 1X 真帧保活 publication；
+//   消费端 DataHold1X 只呈真帧、保持 session/worker/k，不当作 game FG off。
+inline constexpr uint32_t kFrameDataInvalid   = 1u << 11;
+// 相机/矩阵缺失 → 显式 fallback 标记（帧仍有效；消费端可用于相机来源切换 hold/日志）。
+inline constexpr uint32_t kFrameCameraFallback = 1u << 12;
+// reason 字段：flags[16:13]（0..15，见 mgpu/transport/fg_data_validity.h data::Reason）
+inline constexpr uint32_t kFrameDataReasonShift = 13u;
+inline constexpr uint32_t kFrameDataReasonMask  = 0xFu << kFrameDataReasonShift;
+inline constexpr uint32_t frame_data_reason_of(uint32_t flags) {
+    return (flags & kFrameDataReasonMask) >> kFrameDataReasonShift;
+}
+inline constexpr uint32_t frame_data_reason_set(uint32_t flags, uint32_t reason) {
+    return (flags & ~kFrameDataReasonMask) |
+           ((reason & 0xFu) << kFrameDataReasonShift);
+}
 
 inline constexpr uint64_t align64k(uint64_t v) { return (v + 65535ull) & ~65535ull; }
 
@@ -121,7 +145,46 @@ struct XmFrameShared {
     uint64_t pres_key = 0;
     uint32_t coded_len[3] = { 0u, 0u, 0u };
     uint32_t _pad_v5 = 0;
+    // ---- v5：插值 rect（OptiScaler Streamline_Inputs.cpp:418-421 + XeFG_Dx12.cpp:944-992）----
+    //   SL HUDless 的逻辑尺寸（sl::ResourceTag::extent 优先，producer 从 HUDless 流尺寸写入）。
+    //   0 = 未提供 / 未启用 HUDless 流 → 插值区域 = 整个输出（全屏）。
+    uint32_t interp_w = 0u;
+    uint32_t interp_h = 0u;
+    uint32_t _pad_v6 = 0u;
+    // ---- v6：Streamline 原始输入快照（未加工）：sl::Constants 全字段 + tag 元数据 ----
+    //   只有 SL lane 用共享块填入（xm_record 从跨 DLL 块拷入）；其它 lane valid=0。
+    ::mgpu::fg::SlRawSnapshot sl_raw{};
+    // ---- v7（76 epoch 边界）：本帧所属会话 epoch（与 FgLink.req_epoch/worker_epoch 同源）。
+    //   consumer 只消费 epoch == 自己 session 的帧；旧 consumer/旧布局的残留帧天然被丢弃。
+    uint32_t epoch = 0u;
+    // ---- v8（V29 按流单独 fence）：数据就绪的槽 fence 值（编码后的 DMA/拷贝完成）。
+    //   published 只在**编码完成**时 signal（快，consumer 可据此早 acquire/prepare）；
+    //   DMA 完成后在**同一槽 fence** 上再 signal 更高值 data_fence（单调：DMA 队列先
+    //   Wait(published) 再 Signal(data_fence)）。0 = 本帧无 DMA（数据在 published 时已就绪）。
+    uint64_t data_fence = 0ull;
 };
+
+// v8：帧数据（读槽里字节）就绪的 fence 值 —— data_fence==0 退化为 published（无 DMA/旧生产者）
+inline uint64_t data_fence_of(const XmFrameShared& fm) {
+    return (fm.data_fence != 0ull) ? fm.data_fence : fm.published;
+}
+
+// 由帧元数据算 XeFG 的插值 rect：HUDless 逻辑尺寸作区域；比输出小则在输出中居中
+// （OptiScaler XeFG_Dx12.cpp:958-966 的 calculatedLeft/Top）；否则全屏 (0,0,W,H)。
+inline void interp_rect_from_frame(const XmFrameShared& fm, uint32_t canvasW, uint32_t canvasH,
+                                   uint32_t& baseX, uint32_t& baseY,
+                                   uint32_t& rectW, uint32_t& rectH) {
+    baseX = 0u; baseY = 0u; rectW = canvasW; rectH = canvasH;
+    if (canvasW == 0u || canvasH == 0u) { return; }
+    if (fm.interp_w >= 64u && fm.interp_h >= 64u &&
+        fm.interp_w <= canvasW && fm.interp_h <= canvasH &&
+        (fm.interp_w != canvasW || fm.interp_h != canvasH)) {
+        rectW = fm.interp_w;
+        rectH = fm.interp_h;
+        baseX = (canvasW - rectW) / 2u;
+        baseY = (canvasH - rectH) / 2u;
+    }
+}
 
 struct XmControl {
     uint32_t magic = kMagic;
@@ -176,6 +239,11 @@ struct XmControl {
     uint32_t pair_watermark_ms12 = 0;
     uint64_t pair_stat_miss = 0;       // consumer 侧统计（诊断/对齐）
     uint64_t pair_stat_reanchor = 0;
+    // ---- v7：epoch 握手（76）----
+    uint32_t epoch = 0u;                // producer 当前 epoch（=本布局所属 epoch）
+    uint32_t worker_epoch = 0u;         // worker HELLO（写入它要服务的 epoch）
+    uint32_t producer_ready_epoch = 0u; // producer 完成该 epoch reset+layout
+    uint32_t worker_ready_epoch = 0u;   // worker 完成映射/预热
 };
 
 // ---------------------------------------------------------------- canonical 判定

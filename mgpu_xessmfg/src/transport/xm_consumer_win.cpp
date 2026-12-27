@@ -13,6 +13,7 @@
 #include "mgpu/fg/fr_codec_bridge_win.h"
 #include "mgpu/transport/acquire_policy.h"   // 26.12：acquire_next 的纯逻辑策略
 #include "mgpu/transport/xm_session.h"
+#include "mgpu/transport/fg_link.h"   // ★ 2026-12-23（76）：FgLink（worker HELLO/READY）
 #include "mgpu/transport/xm_transport.h"   // ★ 传输协议：流描述里的 lane
 #include "mgpu/transport/shared_fence_wait.h"  // ★ 2026-12-19 P0：跨卡 fence 不用 GetCompletedValue
 
@@ -34,6 +35,8 @@ DXGI_FORMAT concrete_fmt(DXGI_FORMAT f) {
 
 bool XmConsumer::make_local(DXGI_FORMAT fmt, uint32_t w, uint32_t h,
                             Microsoft::WRL::ComPtr<ID3D12Resource>& out) {
+        std::lock_guard<std::recursive_mutex> lk(mu_);
+
     if (dev_ == nullptr || w == 0 || h == 0) { return false; }
     D3D12_RESOURCE_DESC rd{};
     rd.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D; rd.Width = w; rd.Height = h;
@@ -50,10 +53,16 @@ bool XmConsumer::make_local(DXGI_FORMAT fmt, uint32_t w, uint32_t h,
 }
 
 bool XmConsumer::open_slots() {
+        std::lock_guard<std::recursive_mutex> lk(mu_);
+
     if (c_ == nullptr || dev_ == nullptr || slots_ == 0 || map_ == nullptr) { return false; }
+    // ★ 2026-12-24（PBZ 变长切换偶发 0xC0000005 硬化）：layout 换代瞬间 c_ 可能是半初始化/旧值的
+    //   短暂视图；槽数越界直接拒绝并让上层重试，绝不能用越界 slots 去 resize/索引。
+    if (slots_ > xm::kMaxSlots) { return false; }
     if (mv_.size() != slots_) { mv_.resize(slots_); dp_.resize(slots_); fwd_.resize(slots_); }
     const uint32_t ui_n = c_->streams[xm::kStreamUi].slots;
     const uint32_t dh_n = c_->streams[xm::kStreamHudless].slots;
+    if (ui_n > xm::kMaxSlots || dh_n > xm::kMaxSlots) { return false; }
     ui_.resize(ui_n); dh_.resize(dh_n);
     Microsoft::WRL::ComPtr<ID3D12Device3> d3;
     if (FAILED(dev_->QueryInterface(IID_PPV_ARGS(&d3))) || !d3) { return false; }
@@ -172,10 +181,19 @@ bool XmConsumer::open_slots() {
         }
     }
     if (proc != nullptr) { CloseHandle(proc); }
+    // ★ 2026-12-24：任一必需共享槽创建失败（换代竞态/堆映射未就绪）→ 拒绝本次 mapping，
+    //   让 host 的 poll_reinit/init 循环重试；不能带着 null 资源继续跑（后续 decode 会崩）。
+    for (uint32_t s = 0; s < slots_; ++s) {
+        if (mv_sz != 0ull && !mv_[s]) { return false; }
+        if (dp_sz != 0ull && !dp_[s]) { return false; }
+        if (dh_sz != 0ull && col_n != 0u && s < col_n && !col_[s]) { return false; }
+    }
     return true;
 }
 
 bool XmConsumer::init(ID3D12Device* device, const wchar_t* /*name*/) {
+        std::lock_guard<std::recursive_mutex> lk(mu_);
+
     if (device == nullptr) { return false; }
     dev_ = device;
     // 1) 打开固定名 anchor（producer 在槽就绪时创建；重建后只改它的 generation/data_name）。
@@ -249,16 +267,56 @@ bool XmConsumer::init(ID3D12Device* device, const wchar_t* /*name*/) {
     }
     std::fflush(stdout);
     // P1-7：写会话 token + 请求位（producer 发现变化会清 ACK/水位，避免旧 ACK 领先）。
-    session_ = xm::make_consumer_session(GetCurrentProcessId(),
-                                         static_cast<uint64_t>(GetTickCount64()));
+    // ★ 2026-12-23（76 epoch）：session token 只在**本进程首次 init** 生成；poll_reinit（anchor
+    //   generation 变化 → shutdown+init）必须沿用同一 token —— 否则每次 ring 重开都变成
+    //   "新 consumer session"，producer 会再触发 relayout → worker 再 poll_reinit → 死循环。
+    if (session_ == 0ull) {
+        session_ = xm::make_consumer_session(GetCurrentProcessId(),
+                                             static_cast<uint64_t>(GetTickCount64()));
+    }
+    // ★ 2026-12-23（consumer 重启/producer 重置竞态）：**在宣告新 session 之前**把水位放到
+    //   当前已发布处，忽略属于上一个 consumer/上一段布局的旧 publication（它们随后会被
+    //   producer 的 session reset / relayout 清掉；新布局 generation 变化后 poll_reinit
+    //   会按新 mapping 重新 init 并 last_=0）。
+    last_ = c_->frames_published;
     c_->consumer_session = session_;
+    if (epoch_ != 0u) { c_->worker_epoch = epoch_; }   // ★ 76：worker HELLO epoch（producer 据此 begin_epoch）
+    if (worker_ready_ && epoch_ != 0u) {
+        // ★ 76：producer 重新改 layout（新 XmControl）后，worker 对同一 epoch 仍是 READY，
+        //   把 worker_ready_epoch 写回新控制块，否则 producer 的 worker_ready 门控会卡死。
+        c_->worker_ready_epoch = epoch_;
+        MemoryBarrier();
+    }
     c_->request_mask = xm::kReqMv | xm::kReqDepth | xm::kReqMeta;
     slots_ = c_->slots;
+    // ★ 2026-12-24（layout 换代竞态硬化）：c_ 可能刚被 producer 重建/尚未写完；
+    //   槽数/流槽数越界直接拒绝，让调用方（host ring.init / poll_reinit）重试。
+    if (slots_ == 0u || slots_ > xm::kMaxSlots) {
+        std::printf("[xm] reject mapping '%s': bad slots=%u (retry)\n", data_name, slots_);
+        std::fflush(stdout);
+        shutdown();
+        return false;
+    }
+    for (uint32_t i = 0; i < xm::kMaxStreams; ++i) {
+        if (c_->streams[i].slots > xm::kMaxSlots) {
+            std::printf("[xm] reject mapping '%s': bad stream[%u].slots=%u (retry)\n",
+                        data_name, i, c_->streams[i].slots);
+            std::fflush(stdout);
+            shutdown();
+            return false;
+        }
+    }
     rend_w_ = c_->streams[xm::kStreamMv].width;
     rend_h_ = c_->streams[xm::kStreamMv].height;
     mvf_ = concrete_fmt(static_cast<DXGI_FORMAT>(c_->streams[xm::kStreamMv].format));
     df_ = concrete_fmt(static_cast<DXGI_FORMAT>(c_->streams[xm::kStreamDepth].format));
-    (void)open_slots();
+    if (!open_slots()) {
+        std::printf("[xm] open_slots failed for '%s' -> reject mapping (retry)\n", data_name);
+        std::fflush(stdout);
+        shutdown();
+        return false;
+    }
+    fwd0_at_init_ = c_->fence_forward[0];   // ★ 85 §20.5：记下本次 init 打开的槽 fence 句柄值（供检测 producer adopt 重建 fence）
     if (rend_w_ && rend_h_ && mvf_ != DXGI_FORMAT_UNKNOWN) {
         // ★★ 2026-12-14（MGPU_MV_RAW / 33% MV）：本地 MV/Depth 必须是**码流几何**
         //   （1267x712），不是渲染尺寸。否则 raw texcopy / decode 只写左上角，
@@ -279,6 +337,8 @@ bool XmConsumer::init(ID3D12Device* device, const wchar_t* /*name*/) {
 }
 
 void XmConsumer::pair_select(const mgpu_pair_proto::PairProtocolSpec& spec) {
+        std::lock_guard<std::recursive_mutex> lk(mu_);
+
     pair_spec_ = spec;
     if (!mgpu_pair_proto::valid_spec(pair_spec_)) {
         pair_spec_ = mgpu_pair_proto::default_spec(mgpu_pair_proto::kPairProtoV1);
@@ -311,6 +371,8 @@ void XmConsumer::pair_select(const mgpu_pair_proto::PairProtocolSpec& spec) {
 
 void XmConsumer::pair_update_watermark(uint64_t key, uint32_t seq12, uint32_t ms12,
                                        bool reanchor) {
+        std::lock_guard<std::recursive_mutex> lk(mu_);
+
     if (c_ == nullptr) { return; }
     if (reanchor) {
         ++c_->pair_stat_reanchor;
@@ -328,8 +390,17 @@ void XmConsumer::pair_update_watermark(uint64_t key, uint32_t seq12, uint32_t ms
 }
 
 void XmConsumer::shutdown() {
+        std::lock_guard<std::recursive_mutex> lk(mu_);
+
     mv_.clear(); dp_.clear(); fwd_.clear(); ui_.clear(); dh_.clear(); col_.clear();
     for (int i = 0; i < 4; ++i) { mv_local_[i].Reset(); depth_local_[i].Reset(); }
+    // ★ 2026-12-23（黑屏真根因）：heap_ 是从旧代 map_ 打开的；shutdown 必须 Reset，
+    //   否则 poll_reinit 换到新 anchor generation 后，open_slots 的 `if (!heap_)` 会
+    //   继续把全部共享槽（colour/mv/dp/ui/dh）放到**上一代旧堆**上 —— CPU 视图
+    //   （新映射）看得到 producer 数据，GPU 却从旧映射读到全 0 ⇒ stream 颜色全黑、
+    //   MV/DP 也全 0（WGC 不读共享槽所以不受影响）。
+    heap_.Reset();
+    patch_local_.Reset();
     if (c_ != nullptr) { UnmapViewOfFile(c_); c_ = nullptr; }
     if (map_ != nullptr) { CloseHandle(map_); map_ = nullptr; }
     if (anchor_ != nullptr) { UnmapViewOfFile(anchor_); anchor_ = nullptr; }
@@ -337,7 +408,42 @@ void XmConsumer::shutdown() {
     dev_ = nullptr; slots_ = 0; last_ = 0; gen_ = 0; cur_name_[0] = '\0';
 }
 
+// ★ 2026-12-27（85 §20.5 性能）：只重开槽共享 fence（producer adopt 重建 fence 后句柄变化）。
+//   槽 placed 资源/堆/映射保持不变 → 免掉 shutdown+init 的 ~280ms（热备首帧）。
+bool XmConsumer::refresh_fences() {
+        std::lock_guard<std::recursive_mutex> lk(mu_);
+
+    if (c_ == nullptr || dev_ == nullptr || slots_ == 0u || map_ == nullptr) { return false; }
+    if (slots_ > xm::kMaxSlots) { return false; }
+    HANDLE proc = nullptr;
+    if (c_->producer_pid != 0) {
+        proc = OpenProcess(PROCESS_DUP_HANDLE, FALSE, static_cast<DWORD>(c_->producer_pid));
+    }
+    if (proc == nullptr) { return false; }
+    std::vector<Microsoft::WRL::ComPtr<ID3D12Fence>> nf(slots_);
+    bool ok = true;
+    for (uint32_t s = 0; s < slots_; ++s) {
+        HANDLE src = reinterpret_cast<HANDLE>(static_cast<uintptr_t>(c_->fence_forward[s]));
+        if (src == nullptr) { ok = false; break; }
+        HANDLE dup = nullptr;
+        if (!DuplicateHandle(proc, src, GetCurrentProcess(), &dup, 0, FALSE,
+                             DUPLICATE_SAME_ACCESS)) { ok = false; break; }
+        ID3D12Fence* f = nullptr;
+        const HRESULT hr = dev_->OpenSharedHandle(dup, IID_PPV_ARGS(&f));
+        CloseHandle(dup);
+        if (FAILED(hr) || f == nullptr) { ok = false; break; }
+        nf[s].Attach(f);
+    }
+    CloseHandle(proc);
+    if (!ok) { return false; }
+    fwd_.swap(nf);
+    fwd0_at_init_ = c_->fence_forward[0];
+    return true;
+}
+
 bool XmConsumer::poll_reinit(ID3D12Device* device) {
+        std::lock_guard<std::recursive_mutex> lk(mu_);
+
     if (anchor_map_ == nullptr) {
         anchor_map_ = OpenFileMappingA(FILE_MAP_ALL_ACCESS, FALSE, xm::kAnchorName);
         if (anchor_map_ != nullptr) {
@@ -352,40 +458,112 @@ bool XmConsumer::poll_reinit(ID3D12Device* device) {
     if (dev == nullptr) { return false; }
     std::printf("[xm] anchor generation %u -> %u (%s)\n", gen_, g, anchor_->data_name);
     std::fflush(stdout);
+    const uint32_t keep_epoch = epoch_;
     shutdown();
+    epoch_ = keep_epoch;
     return init(dev);
 }
 
+// ★ 2026-12-23（76）：worker READY —— 写 XmControl/FgLink，供 producer/supervisor 推进。
+void XmConsumer::mark_worker_ready(uint32_t e) {
+        std::lock_guard<std::recursive_mutex> lk(mu_);
+
+    if (e != 0u) { epoch_ = e; }
+    worker_ready_ = true;
+    if (c_ != nullptr) {
+        c_->worker_epoch = epoch_;
+        c_->worker_ready_epoch = epoch_;
+        MemoryBarrier();
+    }
+    mgpu::fg::FgLink* L = mgpu::fg::fg_link_open();
+    if (mgpu::fg::fg_link_valid(L)) {
+        L->worker_epoch = epoch_;
+        L->worker_ready_epoch = epoch_;
+        L->worker_state = mgpu::fg::kWorkerReady;
+        L->worker_hb_ms = mgpu::fg::fg_link_tick_ms();
+        MemoryBarrier();
+    }
+}
+
 bool XmConsumer::acquire(uint32_t& out_slot, uint64_t& out_seq, uint32_t& out_frame_id) {
+        std::lock_guard<std::recursive_mutex> lk(mu_);
+
     if (c_ == nullptr || slots_ == 0) { return false; }
     // P1-7：producer 因新会话清过水位（frames_published==0）时，本地 last_ 必须归零，
     // 否则新会话的第一帧会被当成“旧帧”跳过。
     if (c_->frames_published == 0ull && last_ != 0ull) { last_ = 0ull; }
     uint32_t best = 0xFFFFFFFFu; uint64_t best_key = last_;
+    // ★ 2026-12-28 diag（UE5 回归：acquire 一直拿不到帧）：1Hz 打“跳过原因”
+    int d_epbad = 0, d_nokey = 0, d_fw = 0;
+    uint64_t d_maxk = 0; uint32_t d_epseen = 0;
     for (uint32_t s = 0; s < slots_; ++s) {
         const xm::XmFrameShared& fr = c_->frames[s];
-        if (fr.published == 0u || fr.frame_key <= best_key) { continue; }
+        if (fr.frame_key > d_maxk) { d_maxk = fr.frame_key; d_epseen = fr.epoch; }
+        if (!frame_epoch_ok(fr)) { ++d_epbad; continue; }
+        if (fr.published == 0u || fr.frame_key <= best_key) { ++d_nokey; continue; }
         // 只取“GPU 拷贝已经完成”的槽：published 在 Signal 之后写入，fence 未必完成。
         // 阻塞等待会把 consumer 主循环钉到游戏帧率（实测 heavy 10-22ms）。
         ID3D12Fence* f = (s < fwd_.size()) ? fwd_[s].Get() : nullptr;
         if (f != nullptr && fr.published != 0ull &&
             !shared_fence_completed(f, fr.published)) {
-            continue;
+            ++d_fw; continue;
         }
         best_key = fr.frame_key; best = s;
     }
-    if (best == 0xFFFFFFFFu) { return false; }
+    {
+        static uint64_t s_last_ms = 0ull, s_calls = 0ull, s_epb = 0ull, s_nk = 0ull, s_fw = 0ull, s_mk = 0ull;
+        static uint32_t s_eps = 0u;
+        ++s_calls; s_epb += static_cast<uint64_t>(d_epbad); s_nk += static_cast<uint64_t>(d_nokey);
+        s_fw += static_cast<uint64_t>(d_fw); if (d_maxk > s_mk) { s_mk = d_maxk; }
+        if (d_epseen != 0u) { s_eps = d_epseen; }
+        const uint64_t nowms = GetTickCount64();
+        if (s_last_ms == 0ull) { s_last_ms = nowms; }
+        else if (nowms - s_last_ms >= 1000ull) {
+            if (s_epb != 0ull || s_nk != 0ull || s_fw != 0ull) {
+                std::printf("[xm-acc] 1s: calls=%llu epoch_bad=%llu nokey=%llu fwait=%llu"
+                            " | epoch_=%u seen_epoch=%u max_key=%llu last_=%llu\n",
+                            static_cast<unsigned long long>(s_calls),
+                            static_cast<unsigned long long>(s_epb),
+                            static_cast<unsigned long long>(s_nk),
+                            static_cast<unsigned long long>(s_fw),
+                            epoch_, s_eps,
+                            static_cast<unsigned long long>(s_mk),
+                            static_cast<unsigned long long>(last_));
+                std::fflush(stdout);
+            }
+            s_last_ms = nowms; s_calls = s_epb = s_nk = s_fw = 0ull; s_mk = 0ull;
+        }
+    }
+    if (best == 0xFFFFFFFFu) {
+        // ★ 2026-12-28（UE5 回归：consumer 进插值后卡死、in=0、worker 空转）：
+        //   槽共享 fence 句柄陈旧（producer adopt / 重建 fence）时 `shared_fence_completed(f, published)`
+        //   永远 false → acquire 一帧也拿不到（日志同时会打 `[fence-wait] SKIP GPU wait: value=… not reached`）。
+        //   这里检测到「有候选但全卡在 fence」→ 调 refresh_fences() 重新 dup 句柄，下一次 acquire 即可恢复。
+        static uint64_t s_last_refresh_ms = 0ull;
+        const uint64_t nowms2 = GetTickCount64();
+        if (d_fw > 0 && (nowms2 - s_last_refresh_ms) >= 500ull) {
+            s_last_refresh_ms = nowms2;
+            const bool ok = refresh_fences();
+            std::printf("[xm-acc] stuck on slot fence (fwait=%d) -> refresh_fences %s\n",
+                        d_fw, ok ? "ok" : "failed");
+            std::fflush(stdout);
+        }
+        return false;
+    }
     out_slot = best; out_seq = best_key; out_frame_id = c_->frames[best].frame_id;
     last_ = best_key;
     return true;
 }
 
 bool XmConsumer::acquire_fifo(uint32_t& out_slot, uint64_t& out_seq, uint32_t& out_frame_id) {
+        std::lock_guard<std::recursive_mutex> lk(mu_);
+
     if (c_ == nullptr || slots_ == 0) { return false; }
     if (c_->frames_published == 0ull && last_ != 0ull) { last_ = 0ull; }
     uint32_t best = 0xFFFFFFFFu; uint64_t best_key = 0ull;
     for (uint32_t s = 0; s < slots_; ++s) {
         const xm::XmFrameShared& fr = c_->frames[s];
+        if (!frame_epoch_ok(fr)) { continue; }
         if (fr.published == 0u || fr.frame_key <= last_) { continue; }
         ID3D12Fence* f = (s < fwd_.size()) ? fwd_[s].Get() : nullptr;
         if (f != nullptr && fr.published != 0ull &&
@@ -398,12 +576,15 @@ bool XmConsumer::acquire_fifo(uint32_t& out_slot, uint64_t& out_seq, uint32_t& o
     return true;
 }
 bool XmConsumer::acquire_any(uint32_t& out_slot, uint64_t& out_seq, uint32_t& out_frame_id) {
+        std::lock_guard<std::recursive_mutex> lk(mu_);
+
     if (c_ == nullptr || slots_ == 0) { return false; }
     if (c_->frames_published == 0ull && last_ != 0ull) { last_ = 0ull; }
     uint32_t best = 0xFFFFFFFFu; uint64_t best_key = last_;
     max_key_ = 0;
     for (uint32_t s = 0; s < slots_; ++s) {
         const xm::XmFrameShared& fr = c_->frames[s];
+        if (!frame_epoch_ok(fr)) { continue; }
         if (fr.published != 0u && fr.frame_key > max_key_) { max_key_ = fr.frame_key; }
         if (fr.published == 0u || fr.frame_key <= last_) { continue; }
         {
@@ -424,6 +605,7 @@ bool XmConsumer::acquire_any(uint32_t& out_slot, uint64_t& out_seq, uint32_t& ou
             last_ = 0ull; best_key = 0ull; best = 0xFFFFFFFFu; max_key_ = 0ull;
             for (uint32_t s = 0; s < slots_; ++s) {
                 const xm::XmFrameShared& fr = c_->frames[s];
+                if (!frame_epoch_ok(fr)) { continue; }
                 if (fr.published != 0u && fr.frame_key > max_key_) { max_key_ = fr.frame_key; }
                 if (fr.published != 0u && fr.frame_key != 0ull && fr.frame_key > best_key) {
                     ID3D12Fence* f = (s < fwd_.size()) ? fwd_[s].Get() : nullptr;
@@ -443,6 +625,8 @@ bool XmConsumer::acquire_any(uint32_t& out_slot, uint64_t& out_seq, uint32_t& ou
 // 26_CONSUMER_V2 §26.12：严格 FIFO 取帧（v2 线程 A 唯一使用）。
 // 与 acquire_any(fifo=true) 同策略，但策略体走纯逻辑 `xm::pick_next_key()`（可离线单测）。
 bool XmConsumer::acquire_next(uint32_t& out_slot, uint64_t& out_seq, uint32_t& out_frame_id) {
+        std::lock_guard<std::recursive_mutex> lk(mu_);
+
     if (c_ == nullptr || slots_ == 0u) { return false; }
     if (c_->frames_published == 0ull && last_ != 0ull) { last_ = 0ull; }
     const uint32_t n = (slots_ < xm::kMaxSlots) ? slots_ : xm::kMaxSlots;
@@ -450,7 +634,7 @@ bool XmConsumer::acquire_next(uint32_t& out_slot, uint64_t& out_seq, uint32_t& o
     bool     pres[xm::kMaxSlots]{};
     uint64_t lmax = 0ull;   // 本帧环里现存 key 的最大值（最新发布）
     for (uint32_t s = 0; s < n; ++s) {
-        bool ready = (c_->frames[s].published != 0u);
+        bool ready = (c_->frames[s].published != 0u) && frame_epoch_ok(c_->frames[s]);
         if (ready) {
             ID3D12Fence* f = (s < fwd_.size()) ? fwd_[s].Get() : nullptr;
             if (f != nullptr && !shared_fence_completed(f, c_->frames[s].published)) {
@@ -495,6 +679,8 @@ bool XmConsumer::acquire_next(uint32_t& out_slot, uint64_t& out_seq, uint32_t& o
 }
 
 void XmConsumer::ack(uint64_t seq) {
+        std::lock_guard<std::recursive_mutex> lk(mu_);
+
     if (c_ == nullptr) { return; }
     for (uint32_t s = 0; s < slots_; ++s) {
         if (c_->frames[s].frame_key == seq) {
@@ -506,6 +692,8 @@ void XmConsumer::ack(uint64_t seq) {
 }
 
 PairHit XmConsumer::pair(const PairQuery& q) const {
+        std::lock_guard<std::recursive_mutex> lk(mu_);
+
     PairHit hit;
     if (c_ == nullptr || slots_ == 0) { return hit; }
     uint64_t best = ~0ull;
@@ -522,14 +710,19 @@ PairHit XmConsumer::pair(const PairQuery& q) const {
     return hit;
 }
 
-ID3D12Fence* XmConsumer::fence(uint32_t slot) const { return (slot < fwd_.size()) ? fwd_[slot].Get() : nullptr; }
+ID3D12Fence* XmConsumer::fence(uint32_t slot) const {
+        std::lock_guard<std::recursive_mutex> lk(mu_);
+ return (slot < fwd_.size()) ? fwd_[slot].Get() : nullptr; }
 
 bool XmConsumer::peek_latest_ready(uint32_t& out_slot) const {
+        std::lock_guard<std::recursive_mutex> lk(mu_);
+
     if (c_ == nullptr || slots_ == 0u) { return false; }
     uint32_t best = 0xFFFFFFFFu;
     uint64_t best_key = 0ull;
     for (uint32_t s = 0; s < slots_; ++s) {
         const xm::XmFrameShared& fr = c_->frames[s];
+        if (!frame_epoch_ok(fr)) { continue; }
         if (fr.published == 0ull) { continue; }
         ID3D12Fence* f = (s < fwd_.size()) ? fwd_[s].Get() : nullptr;
         if (f != nullptr && !shared_fence_completed(f, fr.published)) { continue; }
@@ -539,9 +732,13 @@ bool XmConsumer::peek_latest_ready(uint32_t& out_slot) const {
     out_slot = best;
     return true;
 }
-uint64_t XmConsumer::fence_value(uint32_t slot) const { return (c_ && slot < slots_) ? c_->frames[slot].published : 0ull; }
+uint64_t XmConsumer::fence_value(uint32_t slot) const {
+        std::lock_guard<std::recursive_mutex> lk(mu_);
+ return (c_ && slot < slots_) ? c_->frames[slot].published : 0ull; }
 
 bool XmConsumer::wait_ready(uint32_t slot) const {
+        std::lock_guard<std::recursive_mutex> lk(mu_);
+
     ID3D12Fence* f = fence(slot);
     const uint64_t val = fence_value(slot);
     if (f == nullptr || val == 0ull) { return true; }
@@ -553,6 +750,8 @@ bool XmConsumer::wait_ready(uint32_t slot) const {
 //   共享句柄必须是 SHARED 堆上的 committed 资源（UNKNOWN 布局，XeFG 认可）。
 bool XmConsumer::publish_pools(ID3D12Device* device, ID3D12Resource* const* mv,
                                ID3D12Resource* const* dp, uint32_t count, uint32_t w, uint32_t h) {
+        std::lock_guard<std::recursive_mutex> lk(mu_);
+
     if (c_ == nullptr || device == nullptr || mv == nullptr || dp == nullptr) { return false; }
     if (count == 0u || count > xm::kMaxPools) { return false; }
     Microsoft::WRL::ComPtr<ID3D12Device1> d1;
@@ -574,6 +773,8 @@ bool XmConsumer::publish_pools(ID3D12Device* device, ID3D12Resource* const* mv,
 }
 
 CameraFrame XmConsumer::camera(uint32_t slot) const {
+        std::lock_guard<std::recursive_mutex> lk(mu_);
+
     CameraFrame cam{};
     if (c_ == nullptr || slot >= slots_) { return cam; }
     const xm::XmFrameShared& fr = c_->frames[slot];

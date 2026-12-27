@@ -25,6 +25,7 @@ extern uint64_t      g_plan_req;     // 最近一次应用的请求 token
 // 主文件实现：
 void on_relayout_request();   // 作废布局（下次 on_record 重建）
 void on_teardown_request();   // 释放全部传输资源（消费者结束）
+void reset_session_layout();  // ★ 2026-12-24 P1-6：epoch/session 变更拆旧布局（等新 plan apply 重建一次）
 
 // 生产者启动：**不做任何传输初始化**（等消费者计划）。
 void init_no_transport();
@@ -36,6 +37,9 @@ void poll(mgpu::DfSync* sync);
 void teardown();
 
 inline bool plan_ready() { return g_ready; }
+// 2026-12-20: FG 输入车道 / 插帧模型（消费者在 plan 里选定）
+inline uint32_t fg_lane()  { return g_plan.fg_lane; }
+inline uint32_t fg_model() { return g_plan.fg_model; }
 // ★ 2026-12-16（配对协议版本化）：生产者按消费者选定的配对协议行为。
 inline const mgpu_pair_proto::PairProtocolSpec& pair_spec() { return g_plan.pair; }
 inline const mgpu_pair_proto::IPairProtocol* pair_protocol() {
@@ -80,16 +84,16 @@ ID3D12Resource* slot_dp(uint32_t slot);
 ID3D12Resource* slot_col(uint32_t slot);   // ★ 2026-12-16：颜色流共享槽（slot % colour_slots）
 uint64_t        slot_width(uint32_t slot);
 bool            dma_copy_enabled();
-bool            ensure_fr_stage(int stream, uint64_t bytes);
-ID3D12Resource* fr_stage(int stream);
+bool            ensure_fr_stage(int stream, uint64_t bytes, int ring = 0);
+ID3D12Resource* fr_stage(int stream, int ring = 0);
 bool            add_pending_copy(int stream, uint32_t slot, ID3D12Resource* dst,
                                  ID3D12Resource* src, uint64_t bytes);
 bool            add_pending_packed_copy(int stream, uint32_t slot, ID3D12Resource* dst,
                                         ID3D12Resource* src, uint64_t hdr_bytes,
-                                        ID3D12Resource* hdr_rb);
+                                        ID3D12Resource* hdr_rb, uint64_t max_bytes = 0ull);
 // packed wire 需要的一次性小缓冲（DLL 内懒创建）
 ID3D12Resource* packed_zero16();
-ID3D12Resource* packed_hdr_rb(int stream);
+ID3D12Resource* packed_hdr_rb(int stream, int ring = 0);
 bool            legacy_encode(ID3D12GraphicsCommandList* list, int stage_idx, int stream,
                               uint32_t slot, ID3D12Resource* src, uint32_t src_state,
                               DXGI_FORMAT fmt, ID3D12Resource* dst, uint32_t w, uint32_t h);
@@ -117,6 +121,30 @@ bool codec_mv_enabled();
 bool packet_mode_enabled();
 ID3D12GraphicsCommandList* packet_take_colour_list();
 void packet_release_colour(ID3D12CommandQueue* q);
+// ★ 2026-12-22（stream 颜色后置）：MGPU_COLOUR_POST_PRESENT=1 时，颜色命令列表仍在
+//   Present 前录制（保证后缓冲引用有效），但 GPU 执行 + 槽 fence 推迟到真实 Present 返回后
+//   （dxgi_hook → MgpuProducerPostPresent → colour_post_flush），利用随后的限帧等待异步完成。
+bool colour_post_present_enabled();
+void colour_post_pending_set(ID3D12GraphicsCommandList* col, ID3D12CommandQueue* q,
+                             ID3D12Fence* slot_f, uint64_t published_val,
+                             ID3D12Fence* wait_f, uint64_t wait_val);
+bool colour_post_flush();
+// ★ 2026-12-22（stream 颜色统一机制，默认 ON；MGPU_COLOUR_UNIFIED=0 回退旧 post-present）：
+//   Present 钩子只捕获最终 swapchain 后缓冲指针；颜色编码在 submit_streams 的
+//   g_list/g_copyq 同一命令列表里与 MV/DP/UI 一起录制/提交（同 slot ring + 同 fence + 同 publish）。
+bool colour_unified_enabled();
+bool colour_unified_record(ID3D12GraphicsCommandList* list, uint32_t slot);
+// ★ 2026-12-23（re-layout 安全）：清掉挂起的颜色/packet 状态（g_col_bb/g_pcol_*/g_pkt_*/post）。
+//   ensure_slots_impl 拆旧槽前调用（此时 inflight==0，位于 xm_producer_state_win.cpp 的全局态）。
+void colour_reset_pending();
+// ★ 2026-12-27（切 DLSS 档位 GPU 崩溃修复）：等 present-marker/colour-only 环（g_pmr）的
+//   最近一次提交完成。colour-only 路径在游戏队列上直接写 g_slot[%].col；re-layout 拆旧槽
+//   前必须等它落地，否则 GPU 访问已释放共享槽 → DRED page fault / device hung (0x887A0006)。
+//   实现在 xm_producer_win.cpp（g_pmr 为该 TU 内部状态）。
+void wait_present_marker(uint32_t timeout_ms);
+// ★ 2026-12-23：UI patch fr_direct 经本地 staging + CopyBufferRegion 写共享槽
+bool encode_ui_direct_shared(ID3D12GraphicsCommandList* cl, ID3D12Device* dev, ID3D12Resource* src,
+                             uint32_t src_state, ID3D12Resource* dst, uint32_t w, uint32_t h);
 
 bool codec_dp_enabled();
 bool codec_mv_is_fr();

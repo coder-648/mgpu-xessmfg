@@ -41,6 +41,7 @@
 #include "xm_tx_stage.h"          // staging 池（fr/raw 暂存 + 待提交拷贝）
 #include "xm_producer_state.h"      // 共享状态模块（设备/槽/队列/会话/指标）
 #include "xm_tx_layout.h"
+#include "xm_present_streams.h"   // ★ 2026-12-24：重布局前 drain async DMA worker
 
 using namespace mgpu::fg;
 using xm_tx::dbg;
@@ -50,15 +51,30 @@ using Microsoft::WRL::ComPtr;
 
 namespace xm_layout {
 
+// ★ 2026-12-23：producer 三条 DIRECT 编码队列的 GPU 优先级（默认 HIGH）。
+//   k=3（40fps）GPU 99% 满载时观测到 enc wall 尖峰达 107~112ms（GPU 调度把我们的 3 条
+//   计算队列压到游戏长帧之后），同时 pub_age 尖峰 + 消费端 prefetch miss 30%。
+//   HIGH 让 WDDM 更早把我们的小 dispatch 插进 GPU 时间线；MGPU_TX_Q_PRIO=0 回退 NORMAL 做 A/B。
+//   ★ 2026-12-24：COPY/DMA 队列（g_dma_q + present_streams 的 DmaWorker::q_copy）也改用本函数，
+//     这样 prio0 才是"渲染卡上全部自有队列 NORMAL"的干净 A/B（此前 COPY 固定 HIGH）。
+D3D12_COMMAND_QUEUE_PRIORITY tx_q_priority() {
+    static const bool hi = [] {
+        const char* e = std::getenv("MGPU_TX_Q_PRIO");
+        return !(e != nullptr && e[0] == '0');
+    }();
+    return hi ? D3D12_COMMAND_QUEUE_PRIORITY_HIGH : D3D12_COMMAND_QUEUE_PRIORITY_NORMAL;
+}
+
 bool ensure_queues() {
     if (g_copyq) { return true; }
     D3D12_COMMAND_QUEUE_DESC qd{}; qd.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+    qd.Priority = tx_q_priority();
     if (FAILED(g_dev->CreateCommandQueue(&qd, IID_PPV_ARGS(&g_copyq)))) { return false; }
     // ★ DMA（COPY）队列 —— 传输离开 3D 引擎（lock_frame 同形）
     {
         D3D12_COMMAND_QUEUE_DESC dq{};
         dq.Type = D3D12_COMMAND_LIST_TYPE_COPY;
-        dq.Priority = D3D12_COMMAND_QUEUE_PRIORITY_HIGH;
+        dq.Priority = tx_q_priority();
         HRESULT hr = g_dev->CreateCommandQueue(&dq, IID_PPV_ARGS(&g_dma_q));
         if (SUCCEEDED(hr)) {
             // ★ P1：COPY 队列也按环槽建 N 套（每槽 Reset 前只等本槽上次提交）
@@ -102,6 +118,41 @@ bool ensure_queues() {
         if (FAILED(g_dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&g_frame_fence)))) { return false; }
     }
     if (FAILED(g_dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&g_copy_done)))) { return false; }
+    // ★ 2026-12-22（stream 并行拆分）：DP / color 独立 DIRECT 队列 + 各自 per-slot 环 + fence。
+    //   （失败则保持 nullptr，submit_streams 自动回退统一单列表路径。）
+    {
+        D3D12_COMMAND_QUEUE_DESC qd2{}; qd2.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+        qd2.Priority = tx_q_priority();
+        bool ok = SUCCEEDED(g_dev->CreateCommandQueue(&qd2, IID_PPV_ARGS(&g_dp_q))) &&
+                  SUCCEEDED(g_dev->CreateCommandQueue(&qd2, IID_PPV_ARGS(&g_col_q))) &&
+                  SUCCEEDED(g_dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&g_dp_done))) &&
+                  SUCCEEDED(g_dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&g_col_done)));
+        for (uint32_t i = 0; i < kCopyRing && ok; ++i) {
+            ok = SUCCEEDED(g_dev->CreateCommandAllocator(qd2.Type, IID_PPV_ARGS(&g_dp_alloc[i]))) &&
+                 SUCCEEDED(g_dev->CreateCommandList(0, qd2.Type, g_dp_alloc[i].Get(), nullptr,
+                                                    IID_PPV_ARGS(&g_dp_list[i]))) &&
+                 SUCCEEDED(g_dev->CreateCommandAllocator(qd2.Type, IID_PPV_ARGS(&g_col_alloc[i]))) &&
+                 SUCCEEDED(g_dev->CreateCommandList(0, qd2.Type, g_col_alloc[i].Get(), nullptr,
+                                                    IID_PPV_ARGS(&g_col_list[i])));
+            if (ok) { (void)g_dp_list[i]->Close(); (void)g_col_list[i]->Close(); }
+        }
+        if (ok) {
+            {
+                char pb[96];
+                std::snprintf(pb, sizeof(pb),
+                              "producer: split stream queues ready (MV=g_copyq, DP=dp_q, colour=col_q) prio=%d",
+                              static_cast<int>(tx_q_priority()));
+                dbg(pb);
+            }
+        } else {
+            dbg("producer: split stream queues FAILED -> unified single-list fallback");
+            g_dp_q.Reset(); g_col_q.Reset(); g_dp_done.Reset(); g_col_done.Reset();
+            for (uint32_t i = 0; i < kCopyRing; ++i) {
+                g_dp_alloc[i].Reset(); g_dp_list[i].Reset();
+                g_col_alloc[i].Reset(); g_col_list[i].Reset();
+            }
+        }
+    }
     return true;
 }
 
@@ -278,9 +329,53 @@ void publish_anchor(const char* data_name, uint32_t w, uint32_t h, uint32_t slot
     g_anchor->generation = g_gen;   // release-ish：最后写
 }
 
+// ★ 2026-12-23（切 DLSS 档位崩溃修复）：拆旧槽/映射前的静默门。
+//   re-layout 由 on_record（render 线程）触发、在独立 init 线程执行；若不排在飞
+//   请求退出，init 线程会 Unmap g_c / Reset g_slot[] 的同时 present 线程仍在
+//   submit_streams / publish_frame / colour-only present 钩子里解引用它们
+//   ⇒ use-after-free（游戏进程崩溃/device removed）。这里等：
+//     1) g_tx_inflight == 0（所有 record/present/钩子都退出）；
+//     2) 三条提交队列（MV/DP/colour）+ DMA 队列的最近 fence 完成（旧槽 GPU 写落地）。
+static bool wait_layout_quiet(uint32_t timeout_ms) {
+    const uint64_t t0 = static_cast<uint64_t>(GetTickCount64());
+    while (InterlockedCompareExchange(&g_tx_inflight, 0, 0) != 0) {
+        if (static_cast<uint64_t>(GetTickCount64()) - t0 >= timeout_ms) {
+            dbg("slots: re-layout wait inflight TIMEOUT -> proceed");
+            break;
+        }
+        Sleep(1);
+    }
+    auto wait_fence = [&](ID3D12Fence* f, uint64_t v, const char* who) {
+        if (f == nullptr || v == 0ull || f->GetCompletedValue() >= v) { return; }
+        HANDLE ev = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        if (ev == nullptr) { return; }
+        const uint64_t rem = (static_cast<uint64_t>(GetTickCount64()) - t0 < timeout_ms)
+                                 ? (timeout_ms - (static_cast<uint64_t>(GetTickCount64()) - t0))
+                                 : 0ull;
+        (void)f->SetEventOnCompletion(v, ev);
+        if (WaitForSingleObject(ev, static_cast<DWORD>(rem)) != WAIT_OBJECT_0) {
+            char b[128];
+            std::snprintf(b, sizeof(b), "slots: re-layout wait %s fence TIMEOUT", who);
+            dbg(b);
+        }
+        CloseHandle(ev);
+    };
+    wait_fence(g_copy_done.Get(), g_copy_done_val, "mv");
+    wait_fence(g_dp_done.Get(),   g_dp_done_val,   "dp");
+    wait_fence(g_col_done.Get(),  g_col_done_val,  "col");
+    wait_fence(g_dma_done.Get(),  g_dma_done_value, "dma");
+    // ★ 2026-12-27（切 DLSS 档位 GPU 崩溃修复）：colour-only/marker 环 (g_pmr) 在游戏队列上
+    //   直接写共享颜色槽；旧代码没等它就释放旧槽/映射 → GPU 访问已释放资源（DRED page fault /
+    //   device hung 0x887A0006）。等该 fence 完成后再拆旧槽。
+    mgpu::fg::xm::tx::wait_present_marker(timeout_ms);
+    return true;
+}
+
 bool ensure_slots_impl(uint32_t w, uint32_t h, DXGI_FORMAT mvf, DXGI_FORMAT df,
                        uint32_t patch_w, uint32_t patch_h) {
     if (w == 0 || h == 0 || g_dev == nullptr) { return false; }
+    // ★ 2026-12-24：拆旧槽前先等在飞 async DMA worker 完成（避免引用已释放槽资源/共享句柄）
+    xm_streams::async_dma_drain();
     // patch 几何 = 输出/面板尺寸（没有输出尺寸时退回渲染尺寸）。
     // 身份比较必须用**归一化后**的值：调用方在 bb 缺失时会传 0。
     const uint32_t eff_pw = (patch_w >= 64u) ? patch_w : w;
@@ -289,6 +384,13 @@ bool ensure_slots_impl(uint32_t w, uint32_t h, DXGI_FORMAT mvf, DXGI_FORMAT df,
         g_patch_w == eff_pw && g_patch_h == eff_ph) {
         return true;
     }
+    // ★ 2026-12-23（re-layout UAF 根治）：真正重建/拆旧映射/槽的整段与 record/present/
+    //   钩子互斥（可重入临界区；持有期间 record/present 等待，不会读到被 Unmap 的 g_c）。
+    xm_p::TxLockGuard s_tx_lock;
+    // ★ 2026-12-23：先等在飞 record/present 与 GPU 旧提交结束，
+    //   并把挂起的颜色/packet 状态作废（引用的是旧 bb/旧布局）。
+    (void)wait_layout_quiet(3000u);
+    mgpu::fg::xm::tx::colour_reset_pending();
     // 重建：先释放旧的映射/堆/槽（consumer 若还持有旧句柄，会在看到 anchor
     // generation 变化后重开；旧对象由 consumer 的最后引用释放）。
     if (g_c != nullptr) { UnmapViewOfFile(g_c); g_c = nullptr; }
@@ -302,6 +404,13 @@ bool ensure_slots_impl(uint32_t w, uint32_t h, DXGI_FORMAT mvf, DXGI_FORMAT df,
         g_fv[i] = 0;
     }
     g_cmd_open_pending = false;
+    // ★ 2026-12-19（动态尺寸）：重建期间/重建后不得复用旧的待发布状态与 patch 槽位。
+    g_pending.valid = false;
+    g_pending.bb = nullptr;
+    g_pending.dh = nullptr;
+    g_rec_slot_valid = false;
+    g_patch_on_title = false;
+    g_patch_pending = false;
     uint32_t slots = xm::kMaxSlots;   // ★ 默认 8 槽（MGPU_XM_SLOTS 可改）
     {
         // kernel-depth：producer 槽环深度 = 在飞 publication 上限。
@@ -352,10 +461,13 @@ bool ensure_slots_impl(uint32_t w, uint32_t h, DXGI_FORMAT mvf, DXGI_FORMAT df,
     xm::LayoutRequest lreq{};
     lreq.transport_slots = slots;
     // ★ 2026-12-15（协议驱动）：消费者计划里 ui 流标了 kStreamFlagOff ⇒ 不建 UI 槽、不合成。
+    // ★ 2026-12-20：是否传 UI/patch **完全由消费者 plan 决定**（并据此默认关闭：消费者
+    //   自持呈现 uiMode=NONE / MGPU_UI_OFF=1 时 plan 会标 kStreamFlagOff）；生产端不再
+    //   用本地 MGPU_UI_PATCH 默认值去改行为（g_ui_patch 仅打印诊断）。
     const bool ui_off_plan = mgpu::fg::xm::tx::plan_ready() &&
         mgpu::fg::xm::stream_off(mgpu::fg::xm::tx::spec(mgpu::fg::xm::kStreamUi));
     lreq.ui_slots = ui_off_plan ? 0u : 4u;
-    lreq.ui_patch = g_ui_patch && !ui_off_plan;
+    lreq.ui_patch = !ui_off_plan;
     lreq.mv_percent = g_mv_percent;
     lreq.depth_percent = g_depth_percent;
     // ★ 2026-12-16（颜色流协议）：消费者选了 kSpStream 才建颜色槽（raw buffer）。
@@ -582,7 +694,13 @@ bool ensure_slots_impl(uint32_t w, uint32_t h, DXGI_FORMAT mvf, DXGI_FORMAT df,
     g_c->streams[xm::kStreamUi].slots = ui_slots_eff;
     g_c->streams[xm::kStreamUi].width = g_patch_w;
     g_c->streams[xm::kStreamUi].height = g_patch_h;
-    g_c->streams[xm::kStreamUi].format = (uint32_t)DXGI_FORMAT_R10G10B10A2_UNORM;
+    {
+        // ★ 2026-12-28（UI 原图 RGBA8 → XeFG uiMode=2）：UI 槽格式随模式变化（两端同 env）
+        const char* e = std::getenv("MGPU_UI8");
+        const bool ui8 = (e != nullptr && e[0] == '1');
+        g_c->streams[xm::kStreamUi].format = (uint32_t)(ui8 ? DXGI_FORMAT_R8G8B8A8_UNORM_SRGB
+                                                           : DXGI_FORMAT_R10G10B10A2_UNORM);
+    }
     g_c->streams[xm::kStreamUi].codec = codec_ui ? 1u : 0u;
     g_c->streams[xm::kStreamUi].lane =
         mgpu::fg::xm::plan_lane(mgpu::fg::xm::tx::spec(mgpu::fg::xm::kStreamUi));
@@ -611,7 +729,7 @@ bool ensure_slots_impl(uint32_t w, uint32_t h, DXGI_FORMAT mvf, DXGI_FORMAT df,
         //   双卡链路还能省掉 synth+encode+transport+decode+unblend 一整条流。
         //   原来这里无条件要求 patch 槽，`MGPU_UI_PATCH=0` 会让**整个传输**判不支持
         //   （真机症状：slots_state=-1 ⇒ frames[] 元数据全 0 ⇒ 消费者配不上 ⇒ Execute 恒 -4）。
-        if (g_ui_patch && !ui_off_plan && (!ui_on || ui_slots == 0u)) {
+        if (!ui_off_plan && (!ui_on || ui_slots == 0u)) {
             declare_unsupported(xm::kXmUnsupportedNoPatch);
             publish_anchor(data_name, w, h, slots);
             return false;
@@ -631,9 +749,15 @@ bool ensure_slots_impl(uint32_t w, uint32_t h, DXGI_FORMAT mvf, DXGI_FORMAT df,
             //   本次只改「格式」：typeless -> 具体格式。
             rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;   // 共享堆强制要求（与 cross-adapter 成对）
             rd.Flags = D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER;
-            if (FAILED(g_dev->CreatePlacedResource(g_heap.Get(), off, &rd, D3D12_RESOURCE_STATE_COMMON,
-                                                   nullptr, IID_PPV_ARGS(&r)))) {
-                dbg(kind); return false;
+            const HRESULT hr = g_dev->CreatePlacedResource(g_heap.Get(), off, &rd,
+                                                           D3D12_RESOURCE_STATE_COMMON, nullptr,
+                                                           IID_PPV_ARGS(&r));
+            if (FAILED(hr)) {
+                char b[160];
+                std::snprintf(b, sizeof(b), "%s (i=%u hr=0x%08X)", kind, i,
+                              static_cast<unsigned>(hr));
+                dbg(b);
+                return false;
             }
             return true;
         };
@@ -644,10 +768,14 @@ bool ensure_slots_impl(uint32_t w, uint32_t h, DXGI_FORMAT mvf, DXGI_FORMAT df,
             bd.Format = DXGI_FORMAT_UNKNOWN; bd.SampleDesc.Count = 1;
             bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
             bd.Flags = D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
-            if (FAILED(g_dev->CreatePlacedResource(g_heap.Get(),
+            const HRESULT hr_mv = g_dev->CreatePlacedResource(g_heap.Get(),
                     g_c->streams[xm::kStreamMv].offset + static_cast<uint64_t>(i) * mv_slot,
-                    &bd, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&g_slot[i].mv)))) {
-                dbg("slots: place mv buf fail");
+                    &bd, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&g_slot[i].mv));
+            if (FAILED(hr_mv)) {
+                char b[160];
+                std::snprintf(b, sizeof(b), "slots: place mv buf fail (i=%u hr=0x%08X)", i,
+                              static_cast<unsigned>(hr_mv));
+                dbg(b);
                 if (canonical) {
                     declare_unsupported(xm::kXmUnsupportedCodecSlot);
                     publish_anchor(data_name, w, h, slots);
@@ -662,10 +790,14 @@ bool ensure_slots_impl(uint32_t w, uint32_t h, DXGI_FORMAT mvf, DXGI_FORMAT df,
             bd.Format = DXGI_FORMAT_UNKNOWN; bd.SampleDesc.Count = 1;
             bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
             bd.Flags = D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
-            if (FAILED(g_dev->CreatePlacedResource(g_heap.Get(),
+            const HRESULT hr_dp = g_dev->CreatePlacedResource(g_heap.Get(),
                     g_c->streams[xm::kStreamDepth].offset + static_cast<uint64_t>(i) * dp_slot,
-                    &bd, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&g_slot[i].dp)))) {
-                dbg("slots: place dp buf fail");
+                    &bd, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&g_slot[i].dp));
+            if (FAILED(hr_dp)) {
+                char b[160];
+                std::snprintf(b, sizeof(b), "slots: place dp buf fail (i=%u hr=0x%08X)", i,
+                              static_cast<unsigned>(hr_dp));
+                dbg(b);
                 if (canonical) {
                     declare_unsupported(xm::kXmUnsupportedCodecSlot);
                     publish_anchor(data_name, w, h, slots);
@@ -755,6 +887,28 @@ bool ensure_slots_impl(uint32_t w, uint32_t h, DXGI_FORMAT mvf, DXGI_FORMAT df,
                       g_patch_w, g_patch_h, ui_slots, g_c->degraded);
         dbg(b);
     }
+    // ★ 2026-12-20（切档彻底重置）：传输重建（生产者侧“断开重连”）——把发布/配对序号与
+    //   帧时间状态归零，配合消费端 pair 状态全量复位，避免旧档位的序号/时间窗带入新会话。
+    g_seq = 1;
+    g_pub_seq = 0;
+    g_ft = mgpu::fg::FrameTimes{};
+    g_prev_end_us = 0;
+    g_pdt_max_us = 0;
+    g_pending.valid = false;
+    g_pending.mv = nullptr; g_pending.dp = nullptr;
+    g_pending.bb = nullptr; g_pending.dh = nullptr;
+    g_rec_slot_valid = false;
+    g_patch_on_title = false;
+    g_patch_pending = false;
+    g_cmd_open_pending = false;
+    g_last_pub_ms = 0;
+    // ★ 2026-12-23（consumer 重启/reset 完整化）：把 producer 已知的会话 token 写进新控制块
+    //   （新 consumer 随后写入的是同一个值 → 不会再次触发"新会话"）；per-session 统计/pacer
+    //   的复位在 inflight 护栏内由 producer_check_new_consumer_session() 完成（避免与正在
+    //   跑的 no-pending 限帧器并发改 g_pacer）。
+    g_c->consumer_session = g_seen_session;
+    // ★ 2026-12-23（76 epoch）：新布局标记所属 epoch 并同步 producer_ready_epoch 到 XmControl/FgLink
+    producer_epoch_mark_layout_ready();
     return true;
 }
 

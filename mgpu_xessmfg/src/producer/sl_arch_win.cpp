@@ -23,10 +23,16 @@
 #include <MinHook.h>
 #include <sl.h>
 #include <sl_dlss_g.h>
+#include <sl_pcl.h>
 #include <cstdio>
 #include <cstdlib>
+#include <vector>
 #include "mgpu/runtime/fg_api.h"
+#include "mgpu/shim/shim_ini_win.h"   // env 缺失时回退 exe 同目录 mgpu_shim.ini
 #include "sl.param/parameters.h"
+
+// reflex_hook_win.cpp（同 DLL，Step 0 观测）：nvapi 加载后装低延迟接口观察钩子
+extern "C" bool MgpuReflexHookInstall(void);
 
 namespace mgpu::fg {
 namespace sl_arch {
@@ -36,6 +42,22 @@ namespace {
 constexpr int kMaxPlugins = 8;
 constexpr uint32_t kMaxGpus = 8;
 constexpr uint32_t kNvArchMax = 0xFFFFFFFFu;   // OptiScaler spoofArch(): maxArch
+constexpr uint32_t kNvArchAd100 = 0x190u;      // NvAPI NV_GPU_ARCHITECTURE_AD100（OptiScaler spoofArch 的门限）
+constexpr uint32_t kNvVendorId = 0x10DEu;      // Nvidia
+
+// OptiScaler Streamline_Hooks.cpp:79-98 IsWritableMemory：写 SystemCaps 前先确认页面可写。
+bool is_writable_memory(const void* address, size_t size) {
+    if (address == nullptr) { return false; }
+    MEMORY_BASIC_INFORMATION mbi{};
+    if (VirtualQuery(address, &mbi, sizeof(mbi)) != sizeof(mbi)) { return false; }
+    if (mbi.State != MEM_COMMIT || (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) != 0) { return false; }
+    constexpr DWORD writable = PAGE_READWRITE | PAGE_WRITECOPY |
+                               PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
+    if ((mbi.Protect & writable) == 0) { return false; }
+    const auto end = reinterpret_cast<uintptr_t>(address) + size;
+    const auto region_end = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
+    return end <= region_end;
+}
 
 struct SlAdapter {
     LUID     id{};
@@ -87,6 +109,11 @@ int plugin_kind(const wchar_t* path) {
 }
 
 // 真插件加载后：DLSS-G 插件临时抬架构，调用真 on_load，立即恢复。
+//   对齐 OptiScaler Streamline_Hooks.cpp:911-1004 setArch/spoofArch：
+//     · 只对 architecture < AD100 的适配器伪装（Ada+ 本身能过 DLSS-G 门）；
+//     · 写前 IsWritableMemory 校验；伪装 architecture→max、vendor→Nvidia、
+//       hwsSupported=true，且原 vendor 非 Nvidia 时 driverVersionMajor=999；
+//     · 调用后全部恢复（arch/vendor/hws/driverVersion）。
 template <int N>
 bool sl_on_plugin_load(sl::param::IParameters* params, const char* loader_json,
                        const char** plugin_json) {
@@ -94,15 +121,63 @@ bool sl_on_plugin_load(sl::param::IParameters* params, const char* loader_json,
     if (params != nullptr) {
         (void)sl::param::getPointerParam(params, sl::param::common::kSystemCaps, &caps, true);
     }
-    uint32_t saved[kMaxGpus]{};
-    bool spoofed = false;
+    uint32_t saved_arch[kMaxGpus]{};
+    uint32_t saved_vendor[kMaxGpus]{};
+    uint32_t saved_count = 0;
+    bool     saved_hws = false;
+    uint32_t saved_drv_major = 0;
+    bool     spoofed = false;
     if (caps != nullptr && g_plugins[N].kind == 2) {
-        const uint32_t count = (caps->gpuCount < kMaxGpus) ? caps->gpuCount : kMaxGpus;
-        for (uint32_t i = 0; i < count; ++i) {
-            saved[i] = caps->adapters[i].architecture;
-            caps->adapters[i].architecture = kNvArchMax;
+        if (!is_writable_memory(caps, sizeof(SlSystemCaps))) {
+            static bool told_rw = false;
+            if (!told_rw) {
+                told_rw = true;
+                mgpu::fg::fg_log("sl: SystemCaps not writable - skipping DLSS-G arch spoof");
+            }
+        } else {
+            const uint32_t count = (caps->gpuCount < kMaxGpus) ? caps->gpuCount : kMaxGpus;
+            uint32_t max_arch = 0;
+            bool non_nv = false;
+            for (uint32_t i = 0; i < count; ++i) {
+                if (caps->adapters[i].architecture > max_arch) {
+                    max_arch = caps->adapters[i].architecture;
+                }
+                if (caps->adapters[i].vendor != kNvVendorId) { non_nv = true; }
+            }
+            if (count > 0u && max_arch >= kNvArchAd100) {
+                // 已经是 Ada+：OptiScaler spoofArch 不改 arch（只在 currentArch < AD100 时伪装）。
+                static bool told_ad = false;
+                if (!told_ad) {
+                    told_ad = true;
+                    char b[128];
+                    std::snprintf(b, sizeof(b),
+                                  "sl: DLSS-G arch spoof skipped (already >= AD100, arch=0x%X)", max_arch);
+                    mgpu::fg::fg_log(b);
+                }
+            } else if (count > 0u) {
+                for (uint32_t i = 0; i < count; ++i) {
+                    saved_arch[i] = caps->adapters[i].architecture;
+                    saved_vendor[i] = caps->adapters[i].vendor;
+                    caps->adapters[i].architecture = kNvArchMax;
+                    caps->adapters[i].vendor = kNvVendorId;
+                }
+                saved_hws = caps->hwsSupported;
+                saved_drv_major = caps->driverVersionMajor;
+                caps->hwsSupported = true;
+                if (non_nv) { caps->driverVersionMajor = 999; }
+                saved_count = count;
+                spoofed = true;
+                static bool told_sp = false;
+                if (!told_sp) {
+                    told_sp = true;
+                    char b[192];
+                    std::snprintf(b, sizeof(b),
+                                  "sl: DLSS-G arch spoof: arch=0x%X -> max, vendor%s -> 0x10DE, hws=1, drv=%u",
+                                  max_arch, non_nv ? "(non-NV)" : "", caps->driverVersionMajor);
+                    mgpu::fg::fg_log(b);
+                }
+            }
         }
-        spoofed = (count > 0);
     }
 
     const bool ok = (g_plugins[N].on_load != nullptr)
@@ -110,8 +185,13 @@ bool sl_on_plugin_load(sl::param::IParameters* params, const char* loader_json,
                         : true;
 
     if (spoofed) {
-        const uint32_t count = (caps->gpuCount < kMaxGpus) ? caps->gpuCount : kMaxGpus;
-        for (uint32_t i = 0; i < count; ++i) { caps->adapters[i].architecture = saved[i]; }
+        // 用加载前的 count 恢复（on_load 不会改 gpuCount，但别依赖它）。
+        for (uint32_t i = 0; i < saved_count; ++i) {
+            caps->adapters[i].architecture = saved_arch[i];
+            caps->adapters[i].vendor = saved_vendor[i];
+        }
+        caps->hwsSupported = saved_hws;
+        caps->driverVersionMajor = saved_drv_major;
     }
     return ok;
 }
@@ -232,22 +312,37 @@ using pfn_sl_constants = sl::Result (*)(const sl::Constants&, const sl::FrameTok
 pfn_sl_constants g_real_sl_constants = nullptr;
 HMODULE     g_interposer = nullptr;
 
-// sl_proxy_win.cpp（同 DLL）：把一批 SL tag 交给 tag lane。
-extern "C" void mgpu_sl_lane_capture(const void* tags, unsigned n, void* cmd);
+// sl_proxy_win.cpp（同 DLL）：把一批 SL tag 交给 tag lane（frame_id 来自 slSetTagForFrame，0=旧 API）。
+extern "C" void mgpu_sl_lane_capture(const void* tags, unsigned n, void* cmd, unsigned frame_id);
 // sl_proxy_win.cpp（同 DLL）：fake SL player 的 DLSS-G 函数表。
 extern "C" void* mgpu_sl_dummy_feature_fn(const char* name);
 // sl_proxy_win.cpp（同 DLL）：常数块落地（jitter / mvecScale / 相机块）。
-extern "C" void mgpu_sl_on_constants(const void* values);
+extern "C" void mgpu_sl_on_constants(const void* values, unsigned frame_id);
+// sl_proxy_win.cpp（同 DLL）：slInit 的引擎类型（OptiScaler Streamline_Hooks.cpp:203-207）。
+extern "C" void mgpu_sl_on_engine_type(int engine);
+// sl_proxy_win.cpp（同 DLL）：slEvaluateFeature(inputs) 里的 ResourceTag 采集。
+extern "C" void mgpu_sl_harvest_inputs(const void* const* inputs, unsigned n, void* cmd, unsigned frame_id);
+// sl_proxy_win.cpp（同 DLL）：PCL 标记 → 帧边界（ePresentStart 关闭 staged frame）。
+extern "C" void mgpu_sl_on_pcl_marker(int marker, unsigned frame_id);
 
 bool strip_dlssg() {
-    static const bool v = [] {
-        const char* e = std::getenv("MGPU_STRIP_DLSSG");
-        return !(e != nullptr && e[0] == '0');
-    }();
+    // env 优先；未设时回退 exe 同目录 mgpu_shim.ini（默认=1/剥）。
+    static const bool v = mgpu::shimini::cfg_flag("MGPU_STRIP_DLSSG", 1) != 0;
+    return v;
+}
+
+// 2026-12-25（Win+Tab 实验）：MGPU_SL_LOAD_PLUGIN=1 —— DLSS-G 插件照常加载/初始化
+//   （slSetFeatureLoaded/slIsFeatureLoaded/requirements/version/alloc/free 都转发真 interposer，
+//    插件自己会像原版一样包 swapchain），但 slGetFeatureFunction(DLSS_G, "slDLSSGSetOptions"/
+//    "slDLSSGGetState") 仍返回我们的 fake —— 游戏永远不真正打开插帧。
+bool load_plugin_mode() {
+    static const bool v = mgpu::shimini::cfg_flag("MGPU_SL_LOAD_PLUGIN", 0) != 0;
     return v;
 }
 
 sl::Result hk_sl_init(const sl::Preferences& p, uint64_t v) {
+    // OptiScaler Streamline_Hooks.cpp:203-207: slInit 的 engine 是引擎判定的 ground truth。
+    mgpu_sl_on_engine_type(static_cast<int>(p.engine));
     if (!strip_dlssg() || p.featuresToLoad == nullptr || p.numFeaturesToLoad == 0u) {
         return (g_real_sl_init != nullptr) ? g_real_sl_init(p, v)
                                            : sl::Result::eErrorFeatureFailedToLoad;
@@ -268,14 +363,14 @@ sl::Result hk_sl_init(const sl::Preferences& p, uint64_t v) {
 
 sl::Result hk_sl_tag(const sl::ViewportHandle& vp, const sl::ResourceTag* tags,
                      uint32_t n, sl::CommandBuffer* cmd) {
-    mgpu_sl_lane_capture(tags, n, cmd);
+    mgpu_sl_lane_capture(tags, n, cmd, 0u);
     return (g_real_sl_tag != nullptr) ? g_real_sl_tag(vp, tags, n, cmd)
                                       : sl::Result::eErrorFeatureFailedToLoad;
 }
 
 sl::Result hk_sl_tagf(const sl::FrameToken& f, const sl::ViewportHandle& vp,
                       const sl::ResourceTag* tags, uint32_t n, sl::CommandBuffer* cmd) {
-    mgpu_sl_lane_capture(tags, n, cmd);
+    mgpu_sl_lane_capture(tags, n, cmd, static_cast<unsigned>(f));
     return (g_real_sl_tagf != nullptr) ? g_real_sl_tagf(f, vp, tags, n, cmd)
                                        : sl::Result::eErrorFeatureFailedToLoad;
 }
@@ -285,10 +380,47 @@ sl::Result hk_sl_tagf(const sl::FrameToken& f, const sl::ViewportHandle& vp,
 //   游戏会拿到 null 从而判定 FG 不可用。这里把两个 DLSS-G 入口换成我们的实现
 //   （= lock_frame 的 FakeSlDlssg / dummy SetOptions+GetState）。
 extern "C" int mgpu_sl_fake_player_enabled();
+using pfn_sl_pcl_marker = sl::Result (*)(sl::PCLMarker, const sl::FrameToken&);
+sl::Result hk_sl_pcl_marker(sl::PCLMarker marker, const sl::FrameToken& f);
+pfn_sl_pcl_marker g_real_sl_pcl_marker = nullptr;
+// Reflex 插件的 slReflexSetMarker 与 slPCLSetMarker 同签名（OptiScaler Streamline_Hooks.cpp:1856-1868）。
+using pfn_sl_reflex_marker = sl::Result (*)(sl::PCLMarker, const sl::FrameToken&);
+sl::Result hk_sl_reflex_marker(sl::PCLMarker marker, const sl::FrameToken& f);
+pfn_sl_reflex_marker g_real_sl_reflex_marker = nullptr;
 sl::Result hk_sl_gff(sl::Feature feat, const char* name, void*& out_fn) {
+    // PCL 帧边界：PBZ 通过 slGetFeatureFunction(feature=PCL, "slPCLSetMarker") 取函数指针
+    // （OptiScaler hkslPCLSetMarker / lock_frame hk_get_func）。拿到真函数后换成我们的 thunk。
+    if (feat == sl::kFeaturePCL && name != nullptr && std::strcmp(name, "slPCLSetMarker") == 0) {
+        void* real = nullptr;
+        const sl::Result gff = (g_real_sl_gff != nullptr) ? g_real_sl_gff(feat, name, real)
+                                                          : sl::Result::eErrorFeatureMissing;
+        if (gff == sl::Result::eOk && real != nullptr) {
+            // 防自递归：某些 interposer 会把已 hook 的导出地址当插件函数返回。
+            if (real != reinterpret_cast<void*>(&hk_sl_pcl_marker)) {
+                g_real_sl_pcl_marker = reinterpret_cast<pfn_sl_pcl_marker>(real);
+            }
+            out_fn = reinterpret_cast<void*>(&hk_sl_pcl_marker);
+            return sl::Result::eOk;
+        }
+        return gff;
+    }
+    // Reflex 插件的 slReflexSetMarker 也当 PCL 帧边界用（OptiScaler 在 FGInput==DLSSG 时同样接管）。
+    if (feat == sl::kFeatureReflex && name != nullptr && std::strcmp(name, "slReflexSetMarker") == 0) {
+        void* real = nullptr;
+        const sl::Result gff = (g_real_sl_gff != nullptr) ? g_real_sl_gff(feat, name, real)
+                                                          : sl::Result::eErrorFeatureMissing;
+        if (gff == sl::Result::eOk && real != nullptr) {
+            if (real != reinterpret_cast<void*>(&hk_sl_reflex_marker)) {
+                g_real_sl_reflex_marker = reinterpret_cast<pfn_sl_reflex_marker>(real);
+            }
+            out_fn = reinterpret_cast<void*>(&hk_sl_reflex_marker);
+            return sl::Result::eOk;
+        }
+        return gff;
+    }
     if (feat == sl::kFeatureDLSS_G && name != nullptr) {
         if (void* d = mgpu_sl_dummy_feature_fn(name)) { out_fn = d; return sl::Result::eOk; }
-        if (mgpu_sl_fake_player_enabled()) {
+        if (mgpu_sl_fake_player_enabled() && !load_plugin_mode()) {
             static int told_unk = 0;
             if (told_unk < 8) { ++told_unk;
                 char ub[160];
@@ -305,17 +437,29 @@ sl::Result hk_sl_gff(sl::Feature feat, const char* name, void*& out_fn) {
 
 
 sl::Result hk_sl_supported(sl::Feature feat, const sl::AdapterInfo& info) {
-    if (feat == sl::kFeatureDLSS_G) { return sl::Result::eOk; }   // 菜单必须有 FG 选项
+    if (feat == sl::kFeatureDLSS_G) {
+        // load_plugin 模式也始终报支持：菜单要有 FG 开关，UE 才会来问 slDLSSGSetOptions/GetState（走 fake）
+        return sl::Result::eOk;
+    }
     return (g_real_sl_supported != nullptr) ? g_real_sl_supported(feat, info)
                                             : sl::Result::eErrorFeatureMissing;
 }
 sl::Result hk_sl_loaded(sl::Feature feat, bool& loaded) {
-    if (feat == sl::kFeatureDLSS_G) { loaded = true; return sl::Result::eOk; }
+    if (feat == sl::kFeatureDLSS_G) {
+        if (load_plugin_mode() && g_real_sl_loaded != nullptr) {
+            const sl::Result rr = g_real_sl_loaded(feat, loaded);
+            if (rr == sl::Result::eOk) { return rr; }
+        }
+        loaded = true; return sl::Result::eOk;
+    }
     return (g_real_sl_loaded != nullptr) ? g_real_sl_loaded(feat, loaded)
                                          : sl::Result::eErrorFeatureMissing;
 }
 sl::Result hk_sl_setloaded(sl::Feature feat, bool v) {
-    if (feat == sl::kFeatureDLSS_G) { return sl::Result::eOk; }
+    if (feat == sl::kFeatureDLSS_G) {
+        if (load_plugin_mode() && g_real_sl_setloaded != nullptr) { return g_real_sl_setloaded(feat, v); }
+        return sl::Result::eOk;
+    }
     return (g_real_sl_setloaded != nullptr) ? g_real_sl_setloaded(feat, v)
                                             : sl::Result::eErrorFeatureMissing;
 }
@@ -337,13 +481,145 @@ sl::Result hk_dlssg_get(const sl::ViewportHandle& vp, sl::DLSSGState& st, const 
 
 sl::Result hk_sl_constants(const sl::Constants& c, const sl::FrameToken& f,
                            const sl::ViewportHandle& vp) {
-    mgpu_sl_on_constants(&c);
+    mgpu_sl_on_constants(&c, static_cast<unsigned>(f));
     return (g_real_sl_constants != nullptr) ? g_real_sl_constants(c, f, vp)
                                             : sl::Result::eOk;
 }
 
+// 剥掉 DLSS-G 插件后补齐 OptiScaler 的四个回答 + Evaluate/PCL 采集
+// （OptiScaler Streamline_Hooks.cpp:371-407 / 677-726 / 1870-1948；lock_frame 同形）：
+//   slGetFeatureRequirements(DLSS_G) -> eOk；slGetFeatureVersion(DLSS_G) -> SL/NGX 版本；
+//   slAllocateResources/slFreeResources(DLSS_G) -> eOk（无副作用）；
+//   slEvaluateFeature(DLSS_G, inputs=ResourceTag...) -> 采 inputs 里的 tag 再转发；
+//   slPCLSetMarker -> ePresentStart 关闭 staged 帧再转发。
+using pfn_sl_requirements = sl::Result (*)(sl::Feature, sl::FeatureRequirements&);
+using pfn_sl_version      = sl::Result (*)(sl::Feature, sl::FeatureVersion&);
+using pfn_sl_alloc        = sl::Result (*)(sl::CommandBuffer*, sl::Feature, const sl::ViewportHandle&);
+using pfn_sl_free         = sl::Result (*)(sl::Feature, const sl::ViewportHandle&);
+using pfn_sl_eval         = sl::Result (*)(sl::Feature, const sl::FrameToken&,
+                                           const sl::BaseStructure**, uint32_t, sl::CommandBuffer*);
+pfn_sl_requirements g_real_sl_requirements = nullptr;
+pfn_sl_version      g_real_sl_version      = nullptr;
+pfn_sl_alloc        g_real_sl_alloc        = nullptr;
+pfn_sl_free         g_real_sl_free         = nullptr;
+pfn_sl_eval         g_real_sl_eval         = nullptr;
+
+sl::Result hk_sl_requirements(sl::Feature feat, sl::FeatureRequirements& req) {
+    if (feat == sl::kFeatureDLSS_G) {
+        if (load_plugin_mode() && g_real_sl_requirements != nullptr) { return g_real_sl_requirements(feat, req); }
+        return sl::Result::eOk;
+    }
+    return (g_real_sl_requirements != nullptr) ? g_real_sl_requirements(feat, req)
+                                               : sl::Result::eErrorFeatureMissing;
+}
+sl::Result hk_sl_version(sl::Feature feat, sl::FeatureVersion& ver) {
+    if (feat == sl::kFeatureDLSS_G) {
+        if (load_plugin_mode() && g_real_sl_version != nullptr) { return g_real_sl_version(feat, ver); }
+        ver.versionSL  = { 2, 11, 1 };
+        ver.versionNGX = { 4, 2, 0 };
+        return sl::Result::eOk;
+    }
+    return (g_real_sl_version != nullptr) ? g_real_sl_version(feat, ver)
+                                          : sl::Result::eErrorFeatureMissing;
+}
+sl::Result hk_sl_alloc(sl::CommandBuffer* cmd, sl::Feature feat, const sl::ViewportHandle& vp) {
+    if (feat == sl::kFeatureDLSS_G) {
+        if (load_plugin_mode() && g_real_sl_alloc != nullptr) { return g_real_sl_alloc(cmd, feat, vp); }
+        return sl::Result::eOk;
+    }
+    return (g_real_sl_alloc != nullptr) ? g_real_sl_alloc(cmd, feat, vp)
+                                        : sl::Result::eErrorFeatureMissing;
+}
+sl::Result hk_sl_free(sl::Feature feat, const sl::ViewportHandle& vp) {
+    if (feat == sl::kFeatureDLSS_G) {
+        if (load_plugin_mode() && g_real_sl_free != nullptr) { return g_real_sl_free(feat, vp); }
+        return sl::Result::eOk;
+    }
+    return (g_real_sl_free != nullptr) ? g_real_sl_free(feat, vp)
+                                       : sl::Result::eErrorFeatureMissing;
+}
+sl::Result hk_sl_eval(sl::Feature feat, const sl::FrameToken& f,
+                      const sl::BaseStructure** inputs, uint32_t n, sl::CommandBuffer* cmd) {
+    if (feat == sl::kFeatureDLSS_G && inputs != nullptr && n > 0u) {
+        mgpu_sl_harvest_inputs(reinterpret_cast<const void* const*>(inputs), n, cmd,
+                               static_cast<unsigned>(f));
+    }
+    return (g_real_sl_eval != nullptr) ? g_real_sl_eval(feat, f, inputs, n, cmd)
+                                       : sl::Result::eOk;
+}
+sl::Result hk_sl_pcl_marker(sl::PCLMarker marker, const sl::FrameToken& f) {
+    mgpu_sl_on_pcl_marker(static_cast<int>(marker), static_cast<unsigned>(f));
+    if (g_real_sl_pcl_marker != nullptr && g_real_sl_pcl_marker != &hk_sl_pcl_marker) {
+        return g_real_sl_pcl_marker(marker, f);
+    }
+    return sl::Result::eOk;
+}
+sl::Result hk_sl_reflex_marker(sl::PCLMarker marker, const sl::FrameToken& f) {
+    mgpu_sl_on_pcl_marker(static_cast<int>(marker), static_cast<unsigned>(f));
+    if (g_real_sl_reflex_marker != nullptr && g_real_sl_reflex_marker != &hk_sl_reflex_marker) {
+        return g_real_sl_reflex_marker(marker, f);
+    }
+    return sl::Result::eOk;
+}
+
+// sl.interposer 文件版本（动态取 version.dll，避免链接依赖）。OptiScaler Streamline_Hooks.cpp:2247-2265
+// 先读版本：major>=2 钩 SL2 导出，major==1 是 SL1 ABI（slSetTag 4 参 / slSetConstants 3 参，
+// 与 SL2 参数个数不同）——绝不能拿 SL2 钩子去钩 SL1 导出。
+int interposer_major_version(HMODULE m) {
+    wchar_t path[MAX_PATH]{};
+    if (GetModuleFileNameW(m, path, MAX_PATH) == 0) { return 0; }
+    HMODULE ver = LoadLibraryW(L"version.dll");
+    if (ver == nullptr) { return 0; }
+    using FnSize = DWORD (APIENTRY*)(LPCWSTR, LPDWORD);
+    using FnGet = BOOL (APIENTRY*)(LPCWSTR, DWORD, DWORD, LPVOID);
+    using FnQuery = BOOL (APIENTRY*)(LPCVOID, LPCWSTR, LPVOID*, PUINT);
+    auto fn_size = reinterpret_cast<FnSize>(reinterpret_cast<void*>(
+        GetProcAddress(ver, "GetFileVersionInfoSizeW")));
+    auto fn_get = reinterpret_cast<FnGet>(reinterpret_cast<void*>(
+        GetProcAddress(ver, "GetFileVersionInfoW")));
+    auto fn_query = reinterpret_cast<FnQuery>(reinterpret_cast<void*>(
+        GetProcAddress(ver, "VerQueryValueW")));
+    int major = 0;
+    if (fn_size != nullptr && fn_get != nullptr && fn_query != nullptr) {
+        DWORD dummy = 0;
+        const DWORD sz = fn_size(path, &dummy);
+        if (sz != 0) {
+            std::vector<unsigned char> buf(sz);
+            if (fn_get(path, 0, sz, buf.data())) {
+                // VS_FIXEDFILEINFO（13 个 DWORD）
+                struct FixedFileInfo {
+                    DWORD sig, struc, fileMS, fileLS, prodMS, prodLS;
+                    DWORD flagsMask, flags, os, type, sub, dateMS, dateLS;
+                };
+                void* p = nullptr;
+                UINT len = 0;
+                if (fn_query(buf.data(), L"\\", &p, &len) && p != nullptr &&
+                    len >= sizeof(FixedFileInfo)) {
+                    auto* ffi = reinterpret_cast<const FixedFileInfo*>(p);
+                    if (ffi->sig == 0xFEEF04BDu) { major = static_cast<int>(HIWORD(ffi->fileMS)); }
+                }
+            }
+        }
+    }
+    FreeLibrary(ver);
+    return major;
+}
+
 void hook_interposer(HMODULE m) {
     if (m == nullptr || g_interposer == m) { return; }
+    {
+        const int sl_major = interposer_major_version(m);
+        const bool has_sl2_export = (GetProcAddress(m, "slSetTagForFrame") != nullptr);
+        if (sl_major == 1 || (sl_major == 0 && !has_sl2_export)) {
+            g_interposer = m;   // 不再重试
+            char sb[192];
+            std::snprintf(sb, sizeof(sb),
+                          "sl.interposer v%d detected (SL1 ABI) - SL2 hooks NOT installed "
+                          "(unsupported: sl1:: signatures differ)", (sl_major != 0) ? sl_major : 1);
+            mgpu::fg::fg_log(sb);
+            return;
+        }
+    }
     int ok = 0;
     if (void* a = reinterpret_cast<void*>(GetProcAddress(m, "slInit"))) {
         if (MH_CreateHook(a, reinterpret_cast<void*>(&hk_sl_init),
@@ -395,10 +671,45 @@ void hook_interposer(HMODULE m) {
                           reinterpret_cast<void**>(&g_real_dlssg_get)) == MH_OK &&
             MH_EnableHook(a) == MH_OK) { ++ok; }
     }
+    if (void* a = reinterpret_cast<void*>(GetProcAddress(m, "slGetFeatureRequirements"))) {
+        if (MH_CreateHook(a, reinterpret_cast<void*>(&hk_sl_requirements),
+                          reinterpret_cast<void**>(&g_real_sl_requirements)) == MH_OK &&
+            MH_EnableHook(a) == MH_OK) { ++ok; }
+    }
+    if (void* a = reinterpret_cast<void*>(GetProcAddress(m, "slGetFeatureVersion"))) {
+        if (MH_CreateHook(a, reinterpret_cast<void*>(&hk_sl_version),
+                          reinterpret_cast<void**>(&g_real_sl_version)) == MH_OK &&
+            MH_EnableHook(a) == MH_OK) { ++ok; }
+    }
+    if (void* a = reinterpret_cast<void*>(GetProcAddress(m, "slAllocateResources"))) {
+        if (MH_CreateHook(a, reinterpret_cast<void*>(&hk_sl_alloc),
+                          reinterpret_cast<void**>(&g_real_sl_alloc)) == MH_OK &&
+            MH_EnableHook(a) == MH_OK) { ++ok; }
+    }
+    if (void* a = reinterpret_cast<void*>(GetProcAddress(m, "slFreeResources"))) {
+        if (MH_CreateHook(a, reinterpret_cast<void*>(&hk_sl_free),
+                          reinterpret_cast<void**>(&g_real_sl_free)) == MH_OK &&
+            MH_EnableHook(a) == MH_OK) { ++ok; }
+    }
+    if (void* a = reinterpret_cast<void*>(GetProcAddress(m, "slEvaluateFeature"))) {
+        if (MH_CreateHook(a, reinterpret_cast<void*>(&hk_sl_eval),
+                          reinterpret_cast<void**>(&g_real_sl_eval)) == MH_OK &&
+            MH_EnableHook(a) == MH_OK) { ++ok; }
+    }
+    if (void* a = reinterpret_cast<void*>(GetProcAddress(m, "slPCLSetMarker"))) {
+        if (MH_CreateHook(a, reinterpret_cast<void*>(&hk_sl_pcl_marker),
+                          reinterpret_cast<void**>(&g_real_sl_pcl_marker)) == MH_OK &&
+            MH_EnableHook(a) == MH_OK) { ++ok; }
+    }
+    if (void* a = reinterpret_cast<void*>(GetProcAddress(m, "slReflexSetMarker"))) {
+        if (MH_CreateHook(a, reinterpret_cast<void*>(&hk_sl_reflex_marker),
+                          reinterpret_cast<void**>(&g_real_sl_reflex_marker)) == MH_OK &&
+            MH_EnableHook(a) == MH_OK) { ++ok; }
+    }
     g_interposer = m;
     char b[160];
     std::snprintf(b, sizeof(b),
-                  "sl.interposer hooked: %d/8 exports (slInit/slSetTag/slSetTagForFrame/slGetFeatureFunction/IsFeature*/slSetConstants)", ok);
+                  "sl.interposer hooked: %d/16 exports (slInit/Tag/TagForFrame/Constants/Feature*/Evaluate/PCL/Alloc/Free)", ok);
     mgpu::fg::fg_log(b);
 }
 
@@ -410,6 +721,11 @@ void hook_module(HMODULE m) {
     const wchar_t* base = wcsrchr(path, L'\\');
     base = (base != nullptr) ? base + 1 : path;
     if (_wcsicmp(base, L"sl.interposer.dll") == 0) { hook_interposer(m); return; }
+    // ★ Step 0（docs/rewrite/70）：nvapi 模块加载后立刻装 Reflex 观测钩子。
+    if (_wcsicmp(base, L"nvapi64.dll") == 0 || _wcsicmp(base, L"nvapi.dll") == 0) {
+        (void)MgpuReflexHookInstall();
+        return;
+    }
     hook_sl_plugin(m);
 }
 
@@ -417,6 +733,8 @@ void hook_module(HMODULE m) {
 
 bool install() {
     if (g_installed) { return true; }
+    // 2026-12-25 二分开关：MGPU_SL_ARCH=0 不装 sl_arch（插件/模块钩子全不装）
+    if (mgpu::shimini::cfg_flag("MGPU_SL_ARCH", 1) == 0) { g_installed = true; return true; }
     MH_STATUS mi = MH_Initialize();
     if (mi != MH_OK && mi != MH_ERROR_ALREADY_INITIALIZED) { return false; }
 
@@ -431,6 +749,9 @@ bool install() {
         }
     }
     scan_existing();
+    // ★ Step 0（docs/rewrite/70）：Reflex 观测钩子（env MGPU_REFLEX_LOG，默认关）。
+    //   nvapi 若尚未加载，本调用只是登记开关；后续由 hook_module 在 nvapi 加载时重试。
+    (void)MgpuReflexHookInstall();
     g_installed = true;
     return hooked;
 }

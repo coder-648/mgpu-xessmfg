@@ -8,6 +8,13 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 if (MSVC)
     add_compile_options(/W4 /permissive- /utf-8)
     add_compile_definitions(_CRT_SECURE_NO_WARNINGS)
+    # 2026-12-25 (Wuchang startup AV): MSVC 14.44 makes std::mutex / std::condition_variable
+    # constexpr-constructed (zero-init, relying on the 14.4x msvcp140 embedded-SRWLOCK impl).
+    # Games that ship an older msvcp140.dll next to the exe (Wuchang does) crash in the first
+    # lock: the old _Mtx_lock dereferences the +8 slot as a pointer (AV reading 0x0).
+    # Define the STL compat switch so mutex/cv fall back to runtime init
+    # (_Mtx_init_in_situ / _Cnd_init_in_situ -- exported by both old and new msvcp140).
+    add_compile_definitions(_DISABLE_CONSTEXPR_MUTEX_CONSTRUCTOR)
 else()
     add_compile_options(-Wall -Wextra -Wpedantic)
 endif()
@@ -127,6 +134,7 @@ if (WIN32)
     find_program(MGPU_DXC NAMES dxc)
     find_program(MGPU_FXC NAMES fxc)
     set(MGPU_SHADER_NAMES colour_convert hudless_reconstruct codec_encode codec_decode xm_marker ui_synth mv_depth_upscale
+        depth_to_r32 mv_to_rg16 mv4_to_rg16
         hudless_to_pq hudless_lut_build hudless_lut_fill hudless_patch_apply hudless_final
         codec_encode_ui_sparse
         codec_encode_mv codec_encode_depth codec_encode_ui
@@ -226,7 +234,8 @@ if (WIN32)
     # NGX 前置 / Streamline 架构伪装（P1-6：以前没有任何目标编译它们）
     add_library(mgpu_win_ngxfront STATIC
         src/producer/ngx_front_win.cpp
-        src/producer/sl_arch_win.cpp)
+        src/producer/sl_arch_win.cpp
+        src/producer/reflex_hook_win.cpp)   # ★ Step 0：Reflex/NVAPI 低延迟观测（docs/rewrite/70）
     target_link_libraries(mgpu_win_ngxfront PUBLIC mgpu_core mgpu_minhook)
     target_include_directories(mgpu_win_ngxfront PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/third_party/dlss/include
@@ -242,6 +251,12 @@ if (WIN32)
     add_executable(mgpu_consumer
         src/runtime/consumer_main_win.cpp
         src/transport/wgc_capture_win.cpp
+        src/transport/fg_link_win.cpp       # ★ 2026-12-23（76）：XmConsumer epoch/FgLink
+        src/transport/fg_bus_win.cpp
+        src/runtime/fg_peer_win.cpp
+        src/runtime/fg_producer_sup_win.cpp
+        src/runtime/fg_supervisor_win.cpp
+        src/runtime/fg_worker_win.cpp
         src/transport/xm_consumer_win.cpp
         src/transport/xm_consumer_transport_win.cpp   # 消费者传输：解码/raw 拷贝（按 lane）
         src/fg/xess_fg_backend_win.cpp
@@ -262,6 +277,12 @@ if (WIN32)
     add_executable(mgpu_consumer_v3
         src/runtime/consumer_v3_win.cpp
         src/transport/wgc_capture_win.cpp
+        src/transport/fg_link_win.cpp       # ★ 2026-12-23（76）：XmConsumer epoch/FgLink
+        src/transport/fg_bus_win.cpp
+        src/runtime/fg_peer_win.cpp
+        src/runtime/fg_producer_sup_win.cpp
+        src/runtime/fg_supervisor_win.cpp
+        src/runtime/fg_worker_win.cpp
         src/transport/xm_consumer_win.cpp
         src/transport/xm_consumer_transport_win.cpp   # 消费者传输：解码/raw 拷贝（按 lane）
         src/fg/xess_fg_backend_win.cpp
@@ -282,6 +303,10 @@ if (WIN32)
     #   "窗口层能否支持 VRR" 的前置验证工具。见 docs/rewrite/27_CONSUMER_V3.md
     add_executable(mgpu_vrr_probe src/runtime/vrr_probe_win.cpp)
     target_link_libraries(mgpu_vrr_probe PRIVATE d3d12 dxgi user32 gdi32 winmm)
+
+    # V20：GPU 帧忙时探针验证工具（vtable 钩 ExecuteCommandLists + 前后 timestamp-only list）
+    add_executable(mgpu_gpu_busy_probe tools/gpu_busy_probe_win.cpp)
+    target_link_libraries(mgpu_gpu_busy_probe PRIVATE d3d12 dxgi user32)
 
     # ---- v4 消费端（docs/rewrite/37 §2 / 40 §10）--------------------------------
     #   一个静态库装**全部 host 模块**（上下文 + 五段 + 初始化 + pacer），
@@ -306,9 +331,16 @@ if (WIN32)
             src/runtime/host_window_win.cpp     # stage_window（遥测面）
             src/runtime/host_init_win.cpp       # host_init_* + host_shutdown
             src/runtime/own_presenter_win.cpp
+            src/runtime/gpu_busy_dxgk_win.cpp      # ★★ 2026-12-27 DXGK 每进程真实 GPU 忙时（消费者自身成本）
             src/runtime/host_of_fallback_win.cpp   # v2 miss 降级：FFX OF + 深度引导   # ★ S2 自持呈现（内部 Execute）自检/骨架，2026-12-11
             src/runtime/host_run_win.cpp        # host_run()（策略 + 循环骨架 + 收尾）
             src/transport/wgc_capture_win.cpp   # P1：抓游戏窗口
+            src/transport/fg_link_win.cpp       # ★ 2026-12-23（76）：FgLink（worker/supervisor 握手）
+            src/transport/fg_bus_win.cpp
+            src/runtime/fg_peer_win.cpp
+            src/runtime/fg_producer_sup_win.cpp
+            src/runtime/fg_supervisor_win.cpp
+            src/runtime/fg_worker_win.cpp
             src/transport/xm_consumer_win.cpp   # P2b：真 MV/Depth（xm 环）
             src/transport/xm_consumer_transport_win.cpp   # 传输实现：解码/raw 拷贝（按 lane）
             src/fg/shader_cso_win.cpp)          # P1：颜色桥的 colour_convert CSO
@@ -329,6 +361,17 @@ if (WIN32)
 
         add_executable(mgpu_vrr_host src/runtime/vrr_host_win.cpp)
         target_link_libraries(mgpu_vrr_host PRIVATE mgpu_win_host)
+
+        # ★ 2026-12-23（76）：ConsumerSupervisor —— 独立常驻程序（控制台 UI；管理 worker）
+        add_executable(mgpu_console
+            src/runtime/mgpu_console_win.cpp
+            src/transport/fg_link_win.cpp
+            src/transport/fg_bus_win.cpp
+            src/runtime/fg_peer_win.cpp
+            src/runtime/fg_producer_sup_win.cpp
+            src/runtime/fg_supervisor_win.cpp
+            src/runtime/fg_worker_win.cpp)
+        target_include_directories(mgpu_console PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
     endif()
 
     # producer v1（协议 v1，自有代码；部署名 xess_mfg_producer.dll，供 fakerFG 加载）
@@ -351,6 +394,12 @@ if (WIN32)
         src/transport/xm_tx_colour_win.cpp   # ★ 2026-12-16：颜色流传输协议（wgc / stream）
         src/transport/xm_dataset_dump_win.cpp  # ★ 2026-12-19：真机数据集 dump
         src/transport/xm_tx_resample_win.cpp
+        src/transport/fg_link_win.cpp        # ★ 2026-12-23（76）：FgLink / epoch 握手
+        src/transport/fg_bus_win.cpp
+        src/runtime/fg_peer_win.cpp
+        src/runtime/fg_producer_sup_win.cpp
+        src/runtime/fg_supervisor_win.cpp
+        src/runtime/fg_worker_win.cpp
         src/fg/shader_cso_win.cpp)
     add_dependencies(mgpu_producer mgpu_shaders)
     target_link_libraries(mgpu_producer PRIVATE mgpu_core)
@@ -364,7 +413,16 @@ if (WIN32)
         src/runtime/producer_loader_win.cpp
         src/runtime/fg_api_win.cpp
         src/runtime/ngx_host_bridge_win.cpp
-        src/runtime/dxgi_hook_win.cpp)
+        src/runtime/dxgi_hook_win.cpp
+        src/runtime/fg_governor_win.cpp        # ★ 2026-12-23（76）：FgGovernor（游戏态权威）
+        src/transport/fg_link_win.cpp          # ★ 2026-12-23（76）：FgLink
+        src/transport/fg_bus_win.cpp
+        src/runtime/fg_peer_win.cpp
+        src/runtime/fg_producer_sup_win.cpp
+        src/runtime/fg_supervisor_win.cpp
+        src/runtime/fg_worker_win.cpp
+        src/runtime/gpu_frame_probe_win.cpp   # ★ V21 GPU 帧忙时探针（仅观测）
+        src/runtime/gpu_busy_dxgk_win.cpp)    # ★★ 2026-12-27 DXGK 每进程真实 GPU 忙时（引擎无关）
     target_link_libraries(mgpu_fakerfg PUBLIC mgpu_core mgpu_win_shim mgpu_win_ngxfront mgpu_win_fg)
     # fakerFG 是“垫片”：NVSDK_NGX_*/SL 代理都在静态库里，静态库成员若没被引用会被丢弃，
     # 必须整库链接，否则 DLL 里没有 NVSDK_NGX_* 导出（游戏看不到 DLSS-G）。

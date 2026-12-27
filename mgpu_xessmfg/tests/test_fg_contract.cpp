@@ -77,7 +77,7 @@ void test_xm_v1_protocol() {
     using namespace mgpu::fg::xm;
     CHECK_EQ(kMaxSlots, 16u);
     CHECK_EQ(kMaxPools, 4u);
-    CHECK_EQ(kVersion, 4u);   // §27.16 池共享句柄 + 13 §13.8 canonical 定版
+    CHECK_EQ(kVersion, 7u);   // v7（76）：+ epoch（会话/epoch 边界）
     CHECK_EQ(kStreamMv, 0u);
     CHECK_EQ(kStreamDepth, 1u);
     CHECK_EQ(kStreamUi, 2u);       // 16：xm stream2 = UI/patch
@@ -109,6 +109,21 @@ void test_xm_v1_protocol() {
     CHECK_EQ(c.stream_count, kMaxStreams);
     CHECK_EQ(c.consumer_session, 0ull);
     CHECK(c.streams[kStreamUi].slots == 0u);   // UI 默认不启用，由 producer 决定
+
+    // v5 插值 rect（OptiScaler Streamline_Inputs.cpp:418-421 + XeFG_Dx12.cpp:944-992）：
+    // 无 HUDless / 过大 → 全屏；比画布小 → 居中。
+    {
+        uint32_t bx = 1u, by = 1u, rw = 0u, rh = 0u;
+        interp_rect_from_frame(f, 3840u, 2160u, bx, by, rw, rh);
+        CHECK_EQ(bx, 0u); CHECK_EQ(by, 0u); CHECK_EQ(rw, 3840u); CHECK_EQ(rh, 2160u);
+        f.interp_w = 2560u; f.interp_h = 1440u;
+        interp_rect_from_frame(f, 3840u, 2160u, bx, by, rw, rh);
+        CHECK_EQ(rw, 2560u); CHECK_EQ(rh, 1440u);
+        CHECK_EQ(bx, 640u); CHECK_EQ(by, 360u);
+        f.interp_w = 4000u; f.interp_h = 2160u;   // 超过画布 → 全屏
+        interp_rect_from_frame(f, 3840u, 2160u, bx, by, rw, rh);
+        CHECK_EQ(bx, 0u); CHECK_EQ(by, 0u); CHECK_EQ(rw, 3840u); CHECK_EQ(rh, 2160u);
+    }
 }
 
 void test_dfsync_flavor_rule() {

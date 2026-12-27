@@ -2,7 +2,7 @@
 chcp 65001 >nul
 setlocal EnableExtensions
 rem ============================================================
-rem  prod_2077.bat -- launch CP2077 with current-best 100% MV/DP + UI sparse env
+rem  prod_2077.bat -- launch CP2077 with current-best 100% MV/DP (UI patch/UI stream OFF)
 rem  (producer DLL/fakerFG/shaders must be deployed by 02_deploy.bat first)
 rem ============================================================
 set "TEST=%~dp0"
@@ -15,14 +15,15 @@ set "MGPU_LOG_DIR=%MGPU_LOG_DIR%"
 rem ---- transport / codec ----
 set "MGPU_TRANSPORT=codec"
 set "MGPU_CODEC=1"
-set "MGPU_UI_PATCH=1"
+rem ★ 2026-12-20：是否传 UI/颜色/MV/DP 均由消费者的 TransportPlan 决定（生产端只按 plan 提供）；
+rem   消费者默认：ui 流 kStreamFlagOff（MGPU_OWN_UI_MODE=1 / MGPU_UI_OFF=1），颜色 wgc，MV/DP 100% fr_direct。
 if not defined MGPU_FR_CODEC set "MGPU_FR_CODEC=1"
 if not defined MGPU_MV_IMPL set "MGPU_MV_IMPL=fr_direct"
 if not defined MGPU_DP_IMPL set "MGPU_DP_IMPL=fr_direct"
 if not defined MGPU_UI_PROTO set "MGPU_UI_PROTO=codec"
 if not defined MGPU_UI_IMPL set "MGPU_UI_IMPL=fr_direct"
 if not defined MGPU_MV_SCALE_PCT set "MGPU_MV_SCALE_PCT=100"
-if not defined MGPU_UI_SPARSE set "MGPU_UI_SPARSE=1"
+if not defined MGPU_UI_SPARSE set "MGPU_UI_SPARSE=0"
 if not defined MGPU_DEPTH_FP16 set "MGPU_DEPTH_FP16=1"
 if not defined MGPU_MARKER set "MGPU_MARKER=1"
 set "MGPU_PACE=1"

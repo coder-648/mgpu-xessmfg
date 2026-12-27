@@ -28,6 +28,7 @@
 
 #include <condition_variable>
 #include <cstdint>
+#include <cstdlib>
 #include <mutex>
 #include <atomic>
 #include <thread>
@@ -136,6 +137,30 @@ public:
         std::unique_lock<std::mutex> lk{mu_};
         cv_.wait(lk, [this] { return closing_ || count_ > 0u; });
         if (count_ == 0u) { return false; }
+        out = ring_[head_];
+        head_ = (head_ + 1u) % kCap;
+        --count_;
+        ++held_;
+        ++n_taken_;
+        pub_hint();
+        cv_.notify_all();
+        return true;
+    }
+
+    // ★ 2026-12-23（latest-wins）：取**最新**已填槽，把更旧的已填槽丢进 dropped[] 交调用方清理。
+    //   深度>1 时 FIFO 会形成持久 1 批积压（显示相位晚一批）；latest-wins 让"提前准备的那一批"
+    //   在 presenter 空下来时立刻被取走。返回被丢弃数量（>max_drop 的只计数不拷出）。
+    bool take_newest(SlotT& out, SlotT* dropped, uint32_t max_drop, uint32_t& n_drop) {
+        n_drop = 0u;
+        std::unique_lock<std::mutex> lk{mu_};
+        cv_.wait(lk, [this] { return closing_ || count_ > 0u; });
+        if (count_ == 0u) { return false; }
+        while (count_ > 1u) {
+            if (dropped != nullptr && n_drop < max_drop) { dropped[n_drop] = ring_[head_]; }
+            ++n_drop;
+            head_ = (head_ + 1u) % kCap;
+            --count_;
+        }
         out = ring_[head_];
         head_ = (head_ + 1u) % kCap;
         --count_;

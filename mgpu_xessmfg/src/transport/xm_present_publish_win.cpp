@@ -71,7 +71,7 @@ void metrics_log_1s(bool force) {
         " data(bb=%llu mv=%llu dp=%llu h=%llu hmiss=%llu hstale_use=%llu hstale_drop=%llu)"
         " path(rsp=%llu fuseenc=%llu hdown=%llu hfused=%llu hcodec=%llu mk_ok=%llu mk_skip=%llu)"
         " fail(unsup=%llu enc=%llu rsp_init=%llu dma=%llu fmt=%llu)"
-        " wait(slot_sum=%llu slot_max=%llu dma_sum=%llu dma_max=%llu)"
+        " wait(slot_sum=%llu slot_max=%llu dma_sum=%llu dma_max=%llu ringw_sum=%llu ringw_max=%llu)"
         " cpu(rec_avg=%llu sub_avg=%llu tot_avg=%llu tot_max=%llu)"
         " bytes(b_mv=%llu b_dp=%llu b_h=%llu)"
         " lim(calls=%llu engage=%llu waits=%llu wait_sum=%llu wait_max=%llu lk=%llu)",
@@ -108,6 +108,8 @@ void metrics_log_1s(bool force) {
         static_cast<unsigned long long>(g_m.wait_slot_us_max),
         static_cast<unsigned long long>(g_m.wait_dma_us_sum),
         static_cast<unsigned long long>(g_m.wait_dma_us_max),
+        static_cast<unsigned long long>(g_m.ring_wait_us_sum),
+        static_cast<unsigned long long>(g_m.ring_wait_us_max),
         static_cast<unsigned long long>(g_m.rec_us_sum / n),
         static_cast<unsigned long long>(g_m.submit_us_sum / n),
         static_cast<unsigned long long>(g_m.total_us_sum / n),
@@ -185,6 +187,24 @@ void metrics_log_1s(bool force) {
             s_pub0 = s_pub_cum; s_frames0 = s_frames_cum; s_n = 0; s_t0 = s_now;
         }
     }
+    // ★ 2026-12-24：发布渲染卡 producer 成本（CPU busy rec+sub + [split] enc sum）
+    //   供 consumer auto-k 计算 T_render = gpu_busy_game + cpu_prod + encode_prod。
+    if (g_sync != nullptr && InterlockedCompareExchange(&g_render_enc_ready, 0, 0) != 0) {
+        auto& rc = g_sync->render;
+        rc.valid = mgpu::kDfRenderCostValid;
+        rc.qpc_ms = g_render_enc_qpc_ms;   // ★ 用 encode 样本自己的时间戳（无新样本时自然过期）
+        rc.frames = g_render_enc_n;
+        rc.cpu_avg_us = static_cast<uint32_t>((g_m.rec_us_sum + g_m.submit_us_sum) / n);
+        rc.cpu_p95_us = static_cast<uint32_t>(g_m.total_us_max);
+        rc.enc_sum_us = g_render_enc_sum_us;
+        rc.enc_p90_us = g_render_enc_p90_us;
+        rc.enc_wall_us = g_render_enc_wall_us;
+        rc.enc_mv_us = g_render_enc_mv_us;
+        rc.enc_dp_us = g_render_enc_dp_us;
+        rc.enc_col_us = g_render_enc_col_us;
+        MemoryBarrier();
+        InterlockedIncrement(reinterpret_cast<volatile LONG*>(&rc.gen));
+    }
     metrics_reset_window();
 
     // ★★ 2026-12-13：**设备移除看门狗**。
@@ -209,7 +229,8 @@ void metrics_log_1s(bool force) {
 }
 
 bool publish_frame(uint32_t slot, uint64_t published_val,
-                   ID3D12CommandQueue* sig_q, ID3D12Fence* sig_f) {
+                   ID3D12CommandQueue* sig_q, ID3D12Fence* sig_f,
+                   uint64_t data_fence_val) {
     // ④b credit live 时**不发布“无数据帧”**（published_val == 0）：
     //     消费者永远拿不到它，只会让 head/frames_published 虚增 —— `acq≈pub` 永远不成立；
     //     而且这条路径会绕过闸门（实测：consumer 退出后 head 仍以 ~50/s 前进，
@@ -266,8 +287,10 @@ bool publish_frame(uint32_t slot, uint64_t published_val,
     //    必须已经是这一帧的内容；顺序颠倒会让它读到上一帧的相机/抖动（抖一帧）。
     const uint64_t now_ms = static_cast<uint64_t>(GetTickCount64());
     g_meta.frame_key      = g_seq;
+    g_meta.epoch          = g_epoch;        // ★ 2026-12-23（76）：帧所属 epoch（consumer 过滤）
     g_meta.pub_seq        = ++g_pub_seq;
     g_meta.qpc_us         = qpc_us_now();   // 真实微秒时间戳（D/延迟的唯一可信来源）
+    g_last_pub_us         = g_meta.qpc_us;
     if (g_meta.qpc_ms == 0ull) { g_meta.qpc_ms = now_ms; }   // 与 provider 同一时钟域
     // 帧间隔（生产者实测）：present 到 present
     if (g_prev_end_us != 0ull && g_meta.qpc_us > g_prev_end_us) {
@@ -278,8 +301,26 @@ bool publish_frame(uint32_t slot, uint64_t published_val,
     if (g_patch_pending || g_patch_on_title) { g_meta.flags |= xm::kFrameHasUi; }
     else                 { g_meta.flags &= ~xm::kFrameHasUi; }
     g_meta.published      = published_val;   // 0 = 本帧没有可读槽（mode 0）
+    g_meta.data_fence     = data_fence_val;  // ★ V29：DMA/数据就绪值（0 = 同 published）
     g_c->frames[slot]     = g_meta;
+    // 2026-12-20 diag: 最终发布的记录来自哪条 lane（_pad_v4；变化时<=1Hz 打印）
+    {
+        static uint32_t s_pl = 0xFFFFFFFFu;
+        static uint64_t s_pt = 0ull;
+        const uint32_t lane = g_meta._pad_v4;
+        const uint64_t nowp = static_cast<uint64_t>(GetTickCount64());
+        if (lane != s_pl && nowp - s_pt >= 1000ull) {
+            s_pl = lane; s_pt = nowp;
+            char b3[160];
+            std::snprintf(b3, sizeof(b3),
+                "publish: lane=%u g_seq=%llu frame_key=%llu (last record wins)\n",
+                lane, static_cast<unsigned long long>(g_seq),
+                static_cast<unsigned long long>(g_meta.frame_key));
+            dbg(b3);
+        }
+    }
     g_last_pub_ms = static_cast<uint64_t>(GetTickCount64());
+    g_last_full_pub_ms = g_last_pub_ms;     // ★ 2026-12-23：完整 FG 发布（menus 去抖基准）
     g_c->frames_published = g_seq;          // head（12.5 验收：head 单调增长）
     MemoryBarrier();
 
@@ -337,7 +378,18 @@ bool publish_frame(uint32_t slot, uint64_t published_val,
         const uint32_t dk = g_sync->df_lim_k;
         if (dk != g_prev_dlk) { g_prev_dlk = dk; ++g_dlk_chg; }
     }
-    (void)mgpu::fg::frame_times_feed(g_work, g_ft);   // work = end_work - begin
+    // ★ Step 1b（docs/rewrite/70）：reflex 相位下把 D3D_Sleep 处的网格等待计入 WorkSampler 的
+    //   wait（补齐 present_us；work/period 不变）→ wait_p50 ≥1ms（wait_high 语义与 pre 一致）→
+    //   ceiling 的 auto cap 不再把 tick 当原生供给。否则 Ftail=1000/period=target/k，
+    //   降档条件 (k−1)·Ftail ≥ target·1.03 永不成立 ⇒ k 只升不降。
+    if (g_wait_reflex) {
+        mgpu::fg::FrameTimes ft2 = g_ft;
+        const uint64_t rw = g_reflex_wait_us.load(std::memory_order_relaxed);
+        if (rw > 0ull) { ft2.present_us += rw; }
+        (void)mgpu::fg::frame_times_feed(g_work, ft2);
+    } else {
+        (void)mgpu::fg::frame_times_feed(g_work, g_ft);   // work = end_work - begin
+    }
     if (g_sync != nullptr && now_ms - g_last_cap_ms >= 1000ull && g_work.ready()) {
         g_last_cap_ms = now_ms;
         if (mgpu::fg::publish_cap(g_work, *g_sync, g_acc.p50())) {
@@ -351,7 +403,9 @@ bool publish_frame(uint32_t slot, uint64_t published_val,
         }
     }
     if (g_sync != nullptr && g_pace_on && g_psess_engage) {
-        g_pacer.after_present(end_us);
+        // ★ Step 1（docs/rewrite/70）：reflex 相位下节拍由 MgpuProducerReflexSleep 推进
+        //   （在游戏线程 D3D_Sleep 处 commit）；这里再 commit 会把网格拉回 present 时间并乱序。
+        if (!g_wait_reflex) { g_pacer.after_present(end_us); }
         g_sync->pub_qpc = end_us;           // 纪律：先写 qpc，再 release 写 seq
         g_sync->pub_seq = g_seq;
         g_sync->fg_enabled = 1u;            // 发布本身就是“FG 在跑”的证据

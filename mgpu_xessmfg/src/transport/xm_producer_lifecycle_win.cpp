@@ -18,6 +18,7 @@
 #include "mgpu_contract/mgpu_fg_api.h"
 #include "mgpu_contract/mgpu_producer_api.h"
 #include "mgpu/transport/xm_protocol.h"
+#include "mgpu/transport/fg_link.h"       // ★ 2026-12-25（84 §17.5）：bus 状态（bus_on / pub_mode）
 #include "mgpu/transport/xm_session.h"
 #include "mgpu/transport/xm_layout.h"
 #include "mgpu/transport/xm_marker.h"
@@ -30,6 +31,7 @@
 #include "mgpu/metrics/acc_stats.h"          // acc_p50 / acc_p90
 #include "mgpu/metrics/telemetry.h"          // P5：生产者 JSONL（acc/head/tick）
 #include "mgpu/core/env_flag.h"              // MGPU_CODEC / MGPU_PACE / MGPU_MARKER 按值解析
+#include "mgpu/shim/shim_ini_win.h"          // mgpu_shim.ini -> process env (Steam drops launcher env)
 #include "mgpu/runtime/credit_gate.h"        // 26_CONSUMER_V2 §26.5：producer credit
 #include "mgpu/proto/marker.h"
 #include "mgpu/fg/codec_win.h"
@@ -41,6 +43,7 @@
 #include "xm_tx_stage.h"          // staging 池（fr/raw 暂存 + 待提交拷贝）
 #include "xm_producer_state.h"      // 共享状态模块（设备/槽/队列/会话/指标）
 #include "xm_producer_lifecycle.h"
+#include "xm_present_streams.h"   // ★ 2026-12-24：shutdown 停 async DMA worker
 #include "xm_present_publish.h"
 #include "xm_prod_util.h"
 #include "xm_record.h"
@@ -61,8 +64,18 @@ int MGPU_PRODUCER_CALL api_start(const void* fg_api) {
     g_fg = static_cast<const MgpuFgApi*>(fg_api);
     if (g_fg == nullptr || g_fg->subscribe == nullptr) { return 1; }
 
+    // ★ Step 1：先把游戏目录 mgpu_shim.ini 的 MGPU_* 写进 env，再解析（Steam 启动无 launcher env）
+    (void)mgpu::shimini::buffer();
     // 20.3：环境开关**按值解析**（`MGPU_PACE=0` / `MGPU_CODEC=0` 不再误开）。
     g_pace_on  = env_bool("MGPU_PACE", true);
+    // ★ Step 1（docs/rewrite/70）：限帧等待相位；默认 pre（Present 路径，现状）。
+    //   reflex = 在游戏线程的 NvAPI_D3D_Sleep 处睡（SimulationStart 前 ~0.7ms），Present 不再等。
+    g_wait_reflex = false;
+    if (const char* e = std::getenv("MGPU_LIM_WAIT_PHASE")) {
+        g_wait_reflex = (std::strcmp(e, "reflex") == 0);
+    }
+    // ★ 2026-12-20：是否传 UI/patch 由**消费者的 TransportPlan**（ui 流 kStreamFlagOff）决定；
+    //   g_ui_patch 仅作本地诊断/兼容标志（默认 true = 按 plan），不再作为生产端默认门控。
     g_ui_patch = env_bool("MGPU_UI_PATCH", true);
     g_marker_on = env_bool("MGPU_MARKER", false);
     mgpu::fg::marker_set_log([](const char* s2) { if (s2 != nullptr) { dbg(s2); } });
@@ -102,6 +115,7 @@ int MGPU_PRODUCER_CALL api_start(const void* fg_api) {
     g_credit.set_enabled(g_credit_on);
     // ★ 生产端持续轻微欠供（OptiScaler VRR 目标 = C·(1 − C/3600)，120Hz→116fps，约 3.3% 余量）。
     //   生产端默认开 auto；MGPU_PACE_HEADROOM=0 关掉（回到精确钉 C/k）。
+    (void)mgpu::shimini::buffer();   // apply mgpu_shim.ini MGPU_* into process env first
     {
         bool auto_h = true;
         if (const char* e = std::getenv("MGPU_PACE_HEADROOM")) { auto_h = std::atoi(e) != 0; }
@@ -143,11 +157,12 @@ int MGPU_PRODUCER_CALL api_start(const void* fg_api) {
     {
         char b[320];
         std::snprintf(b, sizeof(b),
-                      "start: TRANSPORT=%s PACE=%d CODEC=%d UI_PATCH=%d MARKER=%d COPY=%d"
+                      "start: TRANSPORT=%s PACE=%d(%s) CODEC=%d UI_PATCH=%d MARKER=%d COPY=%d"
                       " mv=%u%% depth=%u%% CREDIT=%d inflight=%u(0=auto) BISECT=%d",
                       (g_transport == kTransportCodec) ? "canonical(codec 100% + own queue + patch)"
                                                        : "DEGRADED(resample copy)",
-                      g_pace_on ? 1 : 0, g_codec_on ? 1 : 0, g_ui_patch ? 1 : 0,
+                      g_pace_on ? 1 : 0, g_wait_reflex ? "reflex" : "pre",
+                      g_codec_on ? 1 : 0, g_ui_patch ? 1 : 0,
                       g_marker_on ? 1 : 0, g_copy_mode, g_mv_percent, g_depth_percent,
                       g_credit_on ? 1 : 0, g_credit.fixed_limit(), g_bisect);
         dbg(b);
@@ -193,21 +208,76 @@ int MGPU_PRODUCER_CALL api_ui_tag(void*, void*, uint32_t, void*, uint32_t) { ret
 
 // P2-7：游戏侧 FG 门控 -> DfSync（消费者立刻切 1X，不等 200ms 停发推断）。
 void MGPU_PRODUCER_CALL api_set_game_fg(int enabled) {
+    // 2026-12-25 Wuchang: MGPU_GAME_FG_IGNORE=1 时忽略游戏的 eOff（游戏内 FG 保持关，
+    //   门控按一直“想要 FG”处理）。
+    {
+        static const bool ignore_off = (mgpu::shimini::cfg_flag("MGPU_GAME_FG_IGNORE", 0) != 0);
+        if (ignore_off && !enabled) { enabled = 1; }
+    }
     if (g_sync == nullptr) { (void)open_sync(); }
-    if (g_sync == nullptr) { return; }
-    g_sync->fg_enabled = enabled ? 1u : 0u;
-    ++g_sync->fg_epoch;
+    // ★ 2026-12-23（FG 态开关 consumer）：记录游戏侧门控（-1/0/1）。
+    //   enabled=1 时**不立刻**把 DfSync.fg_enabled 置 1 —— 关菜单后有 600ms quiet，
+    //   真正的 FG 帧要等 on_record/publish_frame 才会出现；supervisor 以 fg_enabled=1
+    //   作为"可以拉起 consumer"的信号。enabled=0 立即广播 off。
+    // ★ 2026-12-25（Wuchang 频繁重复 eOff）：UE5/Streamline 会每帧用相同值调用
+    //   slDLSSGSetOptions(eOff)；原来这里**无条件**把 g_game_fg 置 0，导致 on_record 的
+    //   30 帧宽限被反复清零（record x30 -> gate on 周期循环，菜单/静默期也丢帧）。
+    //   「游戏状态」只在真正状态切换（changed）时落 g_game_fg / 清 fg_enabled。
+    static int s_last_enabled = -1;
+    static int s_logged = 0;
+    const int nv = enabled ? 1 : 0;
+    const bool changed = (s_last_enabled != nv);
+    s_last_enabled = nv;
+    if (g_sync == nullptr) {
+        if (changed) { InterlockedExchange(&g_game_fg, nv); }
+        return;
+    }
+    // ★ 2026-12-25（84 §17.5）：事件总线开启时，pause 语义由 bus 决定：
+    //   · 不设 600ms quiet（resume 立即可用，§13.4 第 3 条）
+    //   · 不调 colour_reset_pending（保住后缓冲引用以便 Suspended 继续发 colour-only，§13.4 第 4 条）
+    bool bus_on = false;
+    {
+        mgpu::fg::FgLink* Lb = mgpu::fg::fg_link_open();
+        bus_on = mgpu::fg::fg_link_valid(Lb) && Lb->bus_on != 0u;
+    }
+    if (changed) {
+        InterlockedExchange(&g_game_fg, nv);
+        if (!enabled) {
+            // 2026-12-25: FG 被打断时先放掉任何持有的后缓冲引用（Win+Tab/切档时 ResizeBuffers 需要）
+            if (!bus_on) { mgpu::fg::xm::tx::colour_reset_pending(); }
+            if (g_sync->fg_enabled != 0u || g_sync->fg_valid != mgpu::kDfFgFlagValid) {
+                g_sync->fg_enabled = 0u;
+                ++g_sync->fg_epoch;
+            }
+        }
+    }
     g_sync->fg_valid = mgpu::kDfFgFlagValid;
-    char b[96];
-    std::snprintf(b, sizeof(b), "fg gate: enabled=%d epoch=%u", enabled ? 1 : 0,
-                  g_sync->fg_epoch);
-    dbg(b);
+    // 2026-12-20 (menu DLSS/RT toggle crash guard): the quiet window is armed only on a
+    // real state TRANSITION. Some titles (PBZ/UE5) call slDLSSGSetOptions every frame with
+    // the same value; re-arming on every call kept the quiet window permanently active and
+    // starved api_present early-return (which sits before tx::poll -> plan handshake).
+    if (changed) {
+        const uint64_t qms = bus_on ? 0ull : (enabled ? 600ull : 300ull);
+        g_fg_quiet_until_ms = static_cast<uint64_t>(GetTickCount64()) + qms;
+        char qb[128];
+        std::snprintf(qb, sizeof(qb), "fg gate quiet: %s -> skip marker/present/record %llums",
+                      enabled ? "enable" : "disable", static_cast<unsigned long long>(qms));
+        dbg(qb);
+    }
+    if (changed || s_logged < 4) {
+        ++s_logged;
+        char b[96];
+        std::snprintf(b, sizeof(b), "fg gate: enabled=%d epoch=%u", enabled ? 1 : 0,
+                      g_sync->fg_epoch);
+        dbg(b);
+    }
 }
 
 // P2-5：帧首时间戳（GPU 忙碌区间起点；work = end - begin）。
 void MGPU_PRODUCER_CALL api_frame_begin(void*) { g_frame_begin_us = qpc_us_now(); }
 
 void MGPU_PRODUCER_CALL api_shutdown() {
+    xm_streams::async_dma_shutdown();   // ★ 2026-12-24：先停/join DMA worker（drain 在飞拷贝）
     metrics_log_1s(true);           // ★ 46：退出前把最后一个窗口打出来
     if (g_fg != nullptr && g_fg->unsubscribe != nullptr) { g_fg->unsubscribe(); }
     g_fg = nullptr;

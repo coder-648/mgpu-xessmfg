@@ -59,6 +59,7 @@ public:
     void after_present(uint64_t now_us) { lim_.commit(now_us); }
 
     uint64_t tick_us() const { return lim_.tick_us(); }
+    uint64_t next_us() const { return lim_.next_us(); }   // ★ P0 埋点
     bool     engaged() const { return lim_.engaged(); }
     // 诊断透传（上一帧 on_frame 快照）。
     uint32_t last_lk()       const { return lim_.last_lk(); }

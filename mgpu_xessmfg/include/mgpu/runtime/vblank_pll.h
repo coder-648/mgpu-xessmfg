@@ -43,10 +43,32 @@ public:
     void set_period_ns(int64_t p) {
         if (p <= 0 || p == cfg_.period_ns) { return; }
         cfg_.period_ns = p;
+        grid_ns_ = -1;
+        stride_ = 1;
         // 周期变了（面板/上限被改过）⇒ 相位必须重新锁定
         locked_ = false;
         next_ns_ = 0;
     }
+
+    // ★ 2026-12-21（66 §5.2）：vblank 格 + 步长模型。
+    //   grid_ns = 面板 vblank 周期；stride = 每批占几个 vblank（= k）。
+    //   只改 stride（换 k）时**保持 locked_ 与 next_ns_ 不变** → 网格相位连续；
+    //   只有 grid 本身变化（面板刷新率变）才重新锁相。
+    void set_grid_stride(int64_t grid_ns, int stride) {
+        if (grid_ns <= 0) { return; }
+        if (stride < 1) { stride = 1; }
+        if (grid_ns_ == grid_ns && stride_ == stride) { return; }
+        const bool grid_changed = (grid_ns_ > 0 && grid_ns_ != grid_ns);
+        grid_ns_ = grid_ns;
+        stride_ = stride;
+        cfg_.period_ns = grid_ns_ * static_cast<int64_t>(stride_);
+        if (grid_changed) {
+            locked_ = false;
+            next_ns_ = 0;
+        }
+    }
+    int64_t grid_ns() const { return grid_ns_; }
+    int     stride()  const { return stride_; }
 
     void reset() {
         locked_ = false;
@@ -58,6 +80,8 @@ public:
         last_late_ns_ = 0;
         last_skip_ = 0;
         corr_ns_ = 0;
+        grid_ns_ = -1;
+        stride_ = 1;
     }
 
     bool     locked() const { return locked_; }
@@ -157,6 +181,8 @@ public:
 
 private:
     VblankPllConfig cfg_{};
+    int64_t  grid_ns_     = -1;     // vblank 格（<0 = 未设置，兼容旧 period_ns 模式）
+    int      stride_      = 1;      // 每批占几个 vblank（k）
     bool     locked_      = false;
     int64_t  next_ns_     = 0;
     int64_t  last_obs_ns_ = 0;

@@ -6,6 +6,7 @@
 #define NOMINMAX
 #include <windows.h>
 #include <atomic>
+#include <mutex>
 #include <d3d12.h>
 #include <d3dcompiler.h>
 #include <dxgi.h>
@@ -63,34 +64,62 @@ uint64_t qpc_us_now() {
                                  static_cast<uint64_t>(f.QuadPart == 0 ? 1 : f.QuadPart));
 }
 
-// 精确等待：高分辨率可等待计时器 + 末段忙等（**不用 Sleep(1ms)**，18.5/02 I6）。
-// 末段 <1ms 忙等，落点精度 ~100µs；超过 100ms 的目标视为异常，不等待（防呆）。
+// 精确等待（切片版）：复用线程级高精度可等待定时器；末段 ~200µs 忙等。
+//   ★ 2026-12-21（66 §5.3）：不再每次 wait 创建/销毁定时器（原实现每次 Create+Close + 末段 1ms 忙等）；
+//     切片上限由调用者给（限帧器用 1ms 以便检测 pace/tick 变化并重算）。
+void wait_until_us_slice(uint64_t target_us, uint64_t max_slice_us) {
+    const uint64_t start = qpc_us_now();
+    if (target_us <= start) { return; }
+    uint64_t goal = target_us;
+    if (max_slice_us > 0ull && target_us - start > max_slice_us) { goal = start + max_slice_us; }
+    static thread_local HANDLE tl_timer = nullptr;
+    for (;;) {
+        const uint64_t now = qpc_us_now();
+        if (now >= goal) { return; }
+        const uint64_t remain = goal - now;
+        if (remain <= 400ull) { YieldProcessor(); continue; }      // 末段忙等 ≤400µs（吸收定时器唤醒误差）
+        if (tl_timer == nullptr) {
+            tl_timer = CreateWaitableTimerExW(nullptr, nullptr,
+                                              CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                                              TIMER_ALL_ACCESS);
+        }
+        if (tl_timer != nullptr) {
+            LARGE_INTEGER due{};
+            const uint64_t wait_us = (remain > 350ull) ? (remain - 350ull) : 0ull;
+            due.QuadPart = -static_cast<LONGLONG>(wait_us * 10ull);   // 100ns 单位
+            if (SetWaitableTimer(tl_timer, &due, 0, nullptr, nullptr, FALSE)) {
+                const DWORD to_ms = static_cast<DWORD>((remain / 1000ull) + 2ull);
+                (void)WaitForSingleObject(tl_timer, to_ms);
+            } else {
+                Sleep(static_cast<DWORD>((remain + 999ull) / 1000ull));
+            }
+        } else {
+            Sleep(static_cast<DWORD>((remain + 999ull) / 1000ull));
+        }
+    }
+}
+
+// 兼容旧签名：整体等到 target（内部按 2ms 切片；>100ms 的目标视为异常不等待）
 void wait_until_us(uint64_t target_us) {
     const uint64_t start = qpc_us_now();
     if (target_us <= start || target_us - start > 100000ull) { return; }
     for (;;) {
         const uint64_t now = qpc_us_now();
         if (now >= target_us) { return; }
-        const uint64_t remain = target_us - now;
-        if (remain <= 1000ull) { continue; }             // 末段忙等（≤1ms）
-        HANDLE t = CreateWaitableTimerExW(nullptr, nullptr,
-                                          CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
-                                          TIMER_ALL_ACCESS);
-        if (t == nullptr) {
-            Sleep(static_cast<DWORD>((remain - 1000ull + 999ull) / 1000ull));
-            continue;
-        }
-        LARGE_INTEGER due{};
-        due.QuadPart = -static_cast<LONGLONG>((remain - 1000ull) * 10ull);   // 100ns 单位
-        if (SetWaitableTimer(t, &due, 0, nullptr, nullptr, FALSE)) {
-            WaitForSingleObject(t, 50);
-        }
-        CloseHandle(t);
+        wait_until_us_slice(target_us, 2000ull);
     }
 }
 
 // 打开（或创建）DfSync 热页。12.6 决策 4：flavor 统一为 magic^version，并**校验**。
+// ★ 2026-12-22 修复（真机/复现台偶发 "sync: flavor/version mismatch m=00000000"）：
+//   open_sync() 会被 lifecycle/present/gate 多个线程并发调用；原实现无锁且用同一组
+//   全局 g_sync_map/g_sync：线程 A 刚 CreateFileMapping（还没写 magic）时线程 B Open 成功
+//   看到 magic=0 → mismatch 分支把**共享的** g_sync_map/g_sync 关掉/清空 ⇒ 整个 producer
+//   的 DfSync 永久失效（consumer 报 "DfSync unavailable" / "xm producer not ready"）。
+//   ⇒ 加锁串行 + 锁内二次检查；mismatch 时不破坏已存在的全局态（随后重试即可）。
 bool open_sync() {
+    static std::mutex s_mu;
+    std::lock_guard<std::mutex> lk(s_mu);
     if (g_sync != nullptr) { return true; }
     g_sync_map = OpenFileMappingW(FILE_MAP_ALL_ACCESS, FALSE, mgpu::kDfSyncName);
     const bool created = (g_sync_map == nullptr);
@@ -110,6 +139,15 @@ bool open_sync() {
         g_sync->generation   = 1u;
         g_sync->producer_pid = GetCurrentProcessId();
         dbg("sync: created (flavor=magic^version)");
+    } else if (g_sync->magic == 0u && g_sync->version == 0u && g_sync->flavor == 0u) {
+        // ★ 2026-12-22：若 mapping 已存在但全零（例如 consumer 先启动时 CreateFileMapping 后未初始化），
+        //   由 producer 接管初始化（否则会永久 mismatch）。
+        g_sync->magic        = mgpu::kDfSyncMagic;
+        g_sync->version      = mgpu::kDfSyncVersion;
+        g_sync->flavor       = want_flavor;
+        g_sync->generation   = 1u;
+        g_sync->producer_pid = GetCurrentProcessId();
+        dbg("sync: adopted uninitialized mapping (init flavor=magic^version)");
     } else if (g_sync->magic != mgpu::kDfSyncMagic ||
                g_sync->version != mgpu::kDfSyncVersion ||
                g_sync->flavor != want_flavor) {
@@ -142,6 +180,25 @@ bool open_camera() {
     if (v == nullptr) { CloseHandle(g_cam_map); g_cam_map = nullptr; return false; }
     g_cam = static_cast<mgpu::fg::CameraFrame*>(v);
     if (GetLastError() != ERROR_ALREADY_EXISTS) { std::memset(g_cam, 0, sizeof(*g_cam)); }
+    return true;
+}
+
+// ★ v6：跨 DLL Streamline 原始输入快照块（shim 写、producer 读；同 open_camera）。
+bool open_slraw() {
+    if (g_slraw != nullptr) { return true; }
+    g_slraw_map = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0,
+                                     static_cast<DWORD>(sizeof(mgpu::fg::SlRawSnapshot)),
+                                     mgpu::fg::kSlRawBlockName);
+    if (g_slraw_map == nullptr) { return false; }
+    void* v = MapViewOfFile(g_slraw_map, FILE_MAP_ALL_ACCESS, 0, 0,
+                            sizeof(mgpu::fg::SlRawSnapshot));
+    if (v == nullptr) { CloseHandle(g_slraw_map); g_slraw_map = nullptr; return false; }
+    g_slraw = static_cast<mgpu::fg::SlRawSnapshot*>(v);
+    if (GetLastError() != ERROR_ALREADY_EXISTS) {
+        std::memset(g_slraw, 0, sizeof(*g_slraw));
+        g_slraw->magic = mgpu::fg::kSlRawMagic;
+        g_slraw->version = mgpu::fg::kSlRawVersion;
+    }
     return true;
 }
 

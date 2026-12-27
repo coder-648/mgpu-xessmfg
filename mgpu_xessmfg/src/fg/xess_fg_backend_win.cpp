@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <cwchar>
 #include <cstdint>
+#include <cmath>
 #include <wrl/client.h>               // ComPtr（P29 waitable 取 proxy 的 IDXGISwapChain2）
 #include <xess_fg/xefg_swapchain.h>
 #include <xess_fg/xefg_swapchain_d3d12.h>
@@ -152,7 +153,16 @@ void XessFgBackend::shutdown() {
         CloseHandle(impl_->frameWaitable);
         impl_->frameWaitable = nullptr;
     }
-    if (impl_->h && impl_->destroy) { (void)impl_->destroy(impl_->h); }
+    if (impl_->h && impl_->destroy) {
+        // ★ 2026-12-25（85 §4 / SDK §Shutdown）：destroy 在还有 proxy chain 引用 / 在飞 tag 时返回负值，
+        //   不能静默吞掉（否则下一次 create 可能在旧 context 仍活着的库里踩 UAF）。
+        const int32_t dr = impl_->destroy(impl_->h);
+        if (dr < 0) {
+            std::printf("fg: xefgSwapChainDestroy failed rc=%d (context leaked / lifetime uncertain)\n",
+                        static_cast<int>(dr));
+            std::fflush(stdout);
+        }
+    }
     impl_->h = nullptr;
     impl_->dev = nullptr;
     // ★ 不 FreeLibrary(libxess_fg)：进程退出时在 DllMain detach 里会访问越界
@@ -490,6 +500,24 @@ static void xefg_log_cb(const char* message, xefg_swapchain_logging_level_t leve
     }
     std::printf("[xefg/%s] %s\n", n, (message != nullptr) ? message : "");
     std::fflush(stdout);
+    // 2026-12-25: the game has no console -- also append the library's own messages to a file
+    //   next to the exe so the XeFG diagnostics survive (mgpu_xefg_lib.log).
+    static FILE* lf = nullptr;
+    static bool tried = false;
+    if (!tried) {
+        tried = true;
+        wchar_t path[MAX_PATH]{};
+        if (GetModuleFileNameW(nullptr, path, MAX_PATH) != 0) {
+            wchar_t* slash = wcsrchr(path, 0x5C);
+            if (slash != nullptr) { *(slash + 1) = 0; }
+            lstrcatW(path, L"mgpu_xefg_lib.log");
+            lf = _wfsopen(path, L"w", _SH_DENYNO);
+        }
+    }
+    if (lf != nullptr) {
+        std::fprintf(lf, "[xefg/%s] %s\n", n, (message != nullptr) ? message : "");
+        std::fflush(lf);
+    }
 }
 
 bool XessFgBackend::enable_log(uint32_t level) {
@@ -511,6 +539,68 @@ bool XessFgBackend::tag_resource(ID3D12CommandList* command_list, uint32_t prese
     return impl_ && impl_->tagres && okr(impl_->tagres(
         impl_->h, command_list, present_id,
         static_cast<const xefg_swapchain_d3d12_resource_data_t*>(intel_res_data)));
+}
+
+bool XessFgBackend::tag_frame(const XefgFrameTag& t, uint32_t frame_id) {
+    if (!impl_ || impl_->h == nullptr || frame_id == 0u) { return false; }
+    bool any = false;
+    auto tagres = [&](xefg_swapchain_resource_type_t ty, void* res, unsigned w, unsigned h) {
+        if (impl_->tagres == nullptr || res == nullptr || w < 8u || h < 8u) { return; }
+        xefg_swapchain_d3d12_resource_data_t d{};
+        d.type          = ty;
+        d.validity      = XEFG_SWAPCHAIN_RV_UNTIL_NEXT_PRESENT;
+        d.resourceBase  = { 0u, 0u };
+        d.resourceSize  = { w, h };
+        d.pResource     = static_cast<ID3D12Resource*>(res);
+        d.incomingState = D3D12_RESOURCE_STATE_COMMON;
+        (void)impl_->tagres(impl_->h, reinterpret_cast<ID3D12CommandList*>(1), frame_id, &d);
+        any = true;
+    };
+    tagres(XEFG_SWAPCHAIN_RES_MOTION_VECTOR, t.mv, t.mv_w, t.mv_h);
+    tagres(XEFG_SWAPCHAIN_RES_DEPTH,         t.dp, t.dp_w, t.dp_h);
+    tagres(XEFG_SWAPCHAIN_RES_HUDLESS_COLOR, t.hud, t.hud_w, t.hud_h);
+    // 2026-12-25: the BACKBUFFER rect tag is NOT sent: with generation off (1X) the library
+    //   appears to keep a reference to the tagged back buffer (its ResizeBuffers then reports
+    //   "Back buffers have outstanding references"). MV / depth / HUDless + constants +
+    //   SetPresentId are enough to keep the 1X state machine advancing.
+    (void)t.bb_w; (void)t.bb_h;
+if (impl_->tag != nullptr) {
+        xefg_swapchain_frame_constant_data_t cd{};
+        if (t.has_view) { std::memcpy(cd.viewMatrix, t.view, sizeof(cd.viewMatrix)); }
+        else { cd.viewMatrix[0] = cd.viewMatrix[5] = cd.viewMatrix[10] = cd.viewMatrix[15] = 1.0f; }
+        float zn = t.near_plane, zf = t.far_plane;
+        if (t.depth_inverted) { const float tmp = zn; zn = zf; zf = tmp; }
+        const float fov = (t.fov_y > 0.05f && t.fov_y < 2.5f) ? t.fov_y : 1.0471976f;
+        const float asp = (t.aspect > 0.1f && t.aspect < 10.0f) ? t.aspect : 1.777778f;
+        const float fl = 1.0f / std::tan(fov * 0.5f);
+        cd.projectionMatrix[0] = fl / asp;
+        cd.projectionMatrix[5] = fl;
+        cd.projectionMatrix[10] = 1.0f;
+        cd.projectionMatrix[11] = 1.0f;
+        cd.projectionMatrix[14] = -((zn > 0.0f && std::isfinite(zn)) ? zn : 0.1f);
+        cd.jitterOffsetX = t.jitter_x;
+        cd.jitterOffsetY = t.jitter_y;
+        cd.motionVectorScaleX = t.mv_scale_x;
+        cd.motionVectorScaleY = t.mv_scale_y;
+        cd.resetHistory = t.reset_history ? 1u : 0u;
+        cd.frameRenderTime = (t.frame_render_ms > 0.1f && t.frame_render_ms < 200.0f) ? t.frame_render_ms : 16.7f;
+        (void)impl_->tag(impl_->h, frame_id, &cd);
+    }
+    return any;
+}
+
+bool XessFgBackend::tag_backbuffer_rect(uint32_t w, uint32_t h, uint32_t frame_id) {
+    if (!impl_ || impl_->h == nullptr || impl_->tagres == nullptr || frame_id == 0u ||
+        w < 8u || h < 8u) { return false; }
+    // OptiScaler Dispatch(): BACKBUFFER rect tag right AFTER SetPresentId (no pResource: the
+    //   interpolation rectangle inside the library's own back buffer).
+    xefg_swapchain_d3d12_resource_data_t b{};
+    b.type          = XEFG_SWAPCHAIN_RES_BACKBUFFER;
+    b.validity      = XEFG_SWAPCHAIN_RV_UNTIL_NEXT_PRESENT;
+    b.resourceBase  = { 0u, 0u };
+    b.resourceSize  = { w, h };
+    b.pResource     = nullptr;
+    return okr(impl_->tagres(impl_->h, reinterpret_cast<ID3D12CommandList*>(1), frame_id, &b));
 }
 
 bool XessFgBackend::set_enabled(bool on) {

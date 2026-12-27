@@ -166,6 +166,11 @@ ComPtr<ID3D11Texture2D> wgc_surface_tex(const WGC::Direct3D11CaptureFrame& frame
 
 struct WgcCapture::Impl {
     ComPtr<ID3D11Device>        device;
+    // ★ 2026-12-19（颜色动态尺寸）：记录 init 参数，窗口分辨率变化（4K<->2K）时可重建
+    //   frame pool/session（WGC 的池尺寸绑定 item.Size，窗口缩放后必须重建）。
+    HWND                        init_hwnd = nullptr;
+    ComPtr<ID3D11Device>        init_dev;
+    uint32_t                    init_buffers = 4u;
     ComPtr<ID3D11DeviceContext> ctx;
     WGC::GraphicsCaptureItem    item{ nullptr };
     WGC::Direct3D11CaptureFramePool pool{ nullptr };
@@ -199,6 +204,8 @@ struct WgcCapture::Impl {
         ComPtr<ID3D11Texture2D> tex;
         uint32_t fid = 0u;
         uint64_t qpc = 0ull;
+        uint64_t arrive = 0ull;   // ★ WGC 帧到达 lane 的时刻（GetTickCount64 ms；延迟分解用）
+        uint64_t sysrel_us = 0ull; // ★ 2026-12-22 WGC 验证：frame.SystemRelativeTime()（100ns→µs）
         bool marker_ok = false;
     };
     std::deque<QColour> colq;
@@ -210,6 +217,7 @@ struct WgcCapture::Impl {
     // ★ 2026-12-19 P4：独立 capture lane —— 持续 drain WGC 池 -> rawq FIFO，
     //   与 worker 的 pf_q.wait_room() 解耦；worker 只从 rawq 最旧优先取帧。
     bool lane_on = false;
+    std::atomic<bool> onex{false};   // ★ 1X/菜单：跳过 marker 去重（见 set_onex）
     std::thread lane_thread;
     std::mutex lane_mu;
     std::condition_variable lane_cv;
@@ -234,6 +242,8 @@ struct WgcCapture::Impl {
                 //   避免 lane 与 worker 跨线程并发碰 D3D11/COM 资源（视觉伪影风险）。
                 QColour q;
                 q.frame = f;
+                q.arrive = static_cast<uint64_t>(GetTickCount64());
+                q.sysrel_us = static_cast<uint64_t>(f.SystemRelativeTime().count() / 10);
                 {
                     std::lock_guard<std::mutex> lk(lane_mu);
                     while (rawq.size() >= raw_cap) {
@@ -504,6 +514,9 @@ bool WgcCapture::init(HWND hwnd, ID3D11Device* device, uint32_t buffers) {
     if (hwnd == nullptr || device == nullptr) return false;
     try { winrt::init_apartment(winrt::apartment_type::multi_threaded); } catch (...) {}
     if (buffers == 0u) buffers = 4u;
+    impl_->init_hwnd = hwnd;
+    impl_->init_dev = device;
+    impl_->init_buffers = buffers;
 
     // ★ 2026-12-19 P4：重采纳/重建前先停旧 lane 并释放旧队列/借用帧。
     impl_->stop_lane();
@@ -633,7 +646,13 @@ bool WgcCapture::init(HWND hwnd, ID3D11Device* device, uint32_t buffers) {
         return false;
     }
     if (!impl_->pool || !impl_->session) { return false; }
-    impl_->session.IsCursorCaptureEnabled(false);
+    // ★ 2026-12-19：默认捕获光标（暂停菜单背景静止 + WGC 不抓硬件光标 ⇒ 菜单看起来"卡死"）。
+    //   游戏中光标通常被游戏隐藏；如不需可 MGPU_WGC_CURSOR=0 关闭。
+    {
+        bool cap_cursor = true;
+        if (const char* ce = std::getenv("MGPU_WGC_CURSOR")) { cap_cursor = (ce[0] != '0'); }
+        try { impl_->session.IsCursorCaptureEnabled(cap_cursor); } catch (...) {}
+    }
     // Win11 22H2+：边框与“附带其它窗口”都不要（会进入颜色，且增加工作量）。
     try { impl_->session.IsBorderRequired(false); } catch (...) {}
     try { impl_->session.IncludeSecondaryWindows(false); } catch (...) {}
@@ -777,6 +796,34 @@ bool WgcCapture::init(HWND hwnd, ID3D11Device* device, uint32_t buffers) {
 uint32_t WgcCapture::width() const { return impl_ ? impl_->width : 0u; }
 uint32_t WgcCapture::height() const { return impl_ ? impl_->height : 0u; }
 
+void WgcCapture::set_onex(bool on) {
+    if (impl_) { impl_->onex.store(on, std::memory_order_relaxed); }
+}
+
+// ★ 2026-12-19（颜色动态尺寸）：检查被捕获窗口的尺寸是否变化；变化则重建 frame pool/
+//   session（旧池尺寸与新窗口不一致时 WGC 不再正常交付）。重建后 ColourBridge 会在
+//   update() 里按新源尺寸重建 source（sink 仍保持输出分辨率 4K，缩放由 convert pass 做）。
+bool WgcCapture::refresh_size() {
+    if (!impl_ || !impl_->inited || !impl_->item) { return false; }
+    uint32_t nw = 0u, nh = 0u;
+    try {
+        const auto sz = impl_->item.Size();
+        nw = static_cast<uint32_t>(sz.Width);
+        nh = static_cast<uint32_t>(sz.Height);
+    } catch (...) { return false; }
+    if (nw == 0u || nh == 0u) { return false; }
+    if (nw == impl_->width && nh == impl_->height) { return false; }
+    HWND hw = impl_->init_hwnd;
+    uint32_t bufs = impl_->init_buffers;
+    Microsoft::WRL::ComPtr<ID3D11Device> dev = impl_->init_dev;
+    if (hw == nullptr || dev == nullptr) { return false; }
+    std::printf("[wgc] item size changed %ux%u -> %ux%u: recreate capture pool/session\n",
+                impl_->width, impl_->height, nw, nh);
+    std::fflush(stdout);
+    shutdown();
+    return init(hw, dev.Get(), bufs);
+}
+
 bool WgcCapture::wait_arrival(uint32_t timeout_ms) {
     if (!impl_ || !impl_->arrival || impl_->arrival->h == nullptr) { return false; }
     return WaitForSingleObject(impl_->arrival->h, static_cast<DWORD>(timeout_ms)) ==
@@ -908,6 +955,8 @@ bool WgcCapture::next_from_lane(FrameArrival& out) {
             }
             if (kept) {
                 Impl::QColour q; q.frame = kept;
+                q.arrive = static_cast<uint64_t>(GetTickCount64());
+                q.sysrel_us = static_cast<uint64_t>(kept.SystemRelativeTime().count() / 10);
                 std::lock_guard<std::mutex> lk(I.lane_mu);
                 I.rawq.push_back(std::move(q));
             }
@@ -936,9 +985,20 @@ bool WgcCapture::next_from_lane(FrameArrival& out) {
         }
         batch.swap(I.rawq);
     }
+    const bool onex_now = I.onex.load(std::memory_order_relaxed);
     for (auto& q : batch) {
         if (!q.tex && q.frame) { q.tex = wgc_surface_tex(q.frame); }
         if (!q.tex) { if (q.frame) q.frame.Close(); continue; }
+        if (onex_now) {
+            // ★ 1X/菜单：生产端 marker 冻结/缺失，不能按 fid 去重（否则实时的菜单/
+            //   加载画面全被当重复丢弃 → worker Skip、主线程 take 卡 ~1s）。
+            //   跳过 marker 解码（Map 同步 ~15ms/帧也省掉），每帧都作为新颜色交付。
+            q.fid = 0u;
+            q.qpc = static_cast<uint64_t>(GetTickCount64());
+            q.marker_ok = false;
+            I.colq.push_back(std::move(q));
+            continue;
+        }
         uint32_t fid = 0u;
         uint64_t qpc = 0ull;
         const bool mok = I.read_marker_tex(q.tex.Get(), &fid, &qpc);
@@ -972,6 +1032,8 @@ bool WgcCapture::next_from_lane(FrameArrival& out) {
     out = {};
     out.frame_id = e.fid;
     out.qpc_ms = e.qpc;
+    out.arrive_ms = e.arrive;
+    out.sysrel_us = e.sysrel_us;
     out.flags = e.marker_ok ? 0u : 1u;
     D3D11_TEXTURE2D_DESC td{};
     e.tex->GetDesc(&td);
@@ -1321,15 +1383,20 @@ bool WgcCapture::next_queued(FrameArrival& out) {
         if (!tex) { frame.Close(); continue; }
         uint32_t fid = 0u;
         uint64_t qpc = 0ull;
-        const bool mok = I.read_marker_tex(tex.Get(), &fid, &qpc);
-        marker_stat_note(mok);
-        // WGC 合法重复交付（同一 marker 身份）→ 立即回池，不算输入帧。
-        if (mok && I.q_last_fid != 0u && fid == I.q_last_fid) {
-            ++I.q_dup;
-            frame.Close();
-            continue;
+        bool mok = false;
+        if (I.onex.load(std::memory_order_relaxed)) {
+            // ★ 1X/菜单：跳过 marker 去重，每帧都是新颜色（见 set_onex）。
+        } else {
+            mok = I.read_marker_tex(tex.Get(), &fid, &qpc);
+            marker_stat_note(mok);
+            // WGC 合法重复交付（同一 marker 身份）→ 立即回池，不算输入帧。
+            if (mok && I.q_last_fid != 0u && fid == I.q_last_fid) {
+                ++I.q_dup;
+                frame.Close();
+                continue;
+            }
+            if (mok) { I.q_last_fid = fid; }
         }
-        if (mok) { I.q_last_fid = fid; }
         Impl::QColour q;
         q.frame = frame;
         q.tex = tex;
@@ -1384,6 +1451,8 @@ bool WgcCapture::next_queued(FrameArrival& out) {
     out = {};
     out.frame_id = e.fid;
     out.qpc_ms = e.qpc;
+    out.arrive_ms = e.arrive;
+    out.sysrel_us = e.sysrel_us;
     out.flags = e.marker_ok ? 0u : 1u;
     D3D11_TEXTURE2D_DESC td{};
     e.tex->GetDesc(&td);
@@ -1427,6 +1496,7 @@ bool WgcCapture::emit(ID3D11Texture2D* src, FrameArrival& out) {
     }();
     static uint32_t s_marker_n = 0u;
     const bool want_marker = (s_marker_every > 0) &&
+                             !impl_->onex.load(std::memory_order_relaxed) &&
                              ((s_marker_n++ % static_cast<uint32_t>(s_marker_every)) == 0u);
     MarkerReadResult mr{};
     if (want_marker) {
@@ -1538,7 +1608,7 @@ bool WgcCapture::emit(ID3D11Texture2D* src, FrameArrival& out) {
         out.qpc_ms   = static_cast<uint64_t>(GetTickCount64());
         out.flags    = 1u;
     }
-    marker_stat_note(mr.ok);
+    if (!impl_->onex.load(std::memory_order_relaxed)) { marker_stat_note(mr.ok); }
     if (ring_slot_used != 0xFFFFFFFFu && ring_slot_used < impl_->ring_fid.size()) {
         impl_->ring_fid[ring_slot_used] = out.frame_id;
         impl_->ring_qpc[ring_slot_used] = out.qpc_ms;

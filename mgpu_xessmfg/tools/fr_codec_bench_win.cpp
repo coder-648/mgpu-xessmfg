@@ -65,11 +65,20 @@ std::string ReadText(const std::string& p) {
 }
 
 struct FrameIn {
-    std::string mv_path, dp_path;
+    std::string mv_path, dp_path, col_path;
     uint32_t mv_w = 0, mv_h = 0, dp_w = 0, dp_h = 0;
+    uint32_t col_w = 0, col_h = 0, col_fmt = 0;
 };
 
-// 极简 manifest 解析：只取 mv/depth 的路径与几何（字段名与 frames.txt 一致）
+// manifest 的 color_fmt 可能是数字（24=R10G10B10A2）或字符串（r10）
+uint32_t ParseFmt(const std::string& s) {
+    if (s.empty()) { return 0u; }
+    if (s == "r10" || s == "R10" || s == "R10G10B10A2" || s == "R10G10B10A2_UNORM") { return 24u; }
+    if (s == "rgba16f" || s == "RGBA16F" || s == "f16x4") { return 10u; }
+    return static_cast<uint32_t>(std::strtoul(s.c_str(), nullptr, 0));
+}
+
+// 极简 manifest 解析：只取 mv/depth/colour 的路径与几何（字段名与 frames.txt 一致）
 bool LoadManifest(const std::string& path, std::vector<FrameIn>& out) {
     std::string s = ReadText(path);
     if (s.empty()) { return false; }
@@ -107,13 +116,27 @@ bool LoadManifest(const std::string& path, std::vector<FrameIn>& out) {
         };
         FrameIn fr;
         auto itm = kv.find("mv"); auto itd = kv.find("depth");
+        auto itc = kv.find("color");
+        if (itc == kv.end()) { itc = kv.find("colour"); }
         if (itm != kv.end()) { fr.mv_path = itm->second; }
         if (itd != kv.end()) { fr.dp_path = itd->second; }
+        if (itc != kv.end()) { fr.col_path = itc->second; }
         fr.mv_w = getu("mv_w"); fr.mv_h = getu("mv_h");
         fr.dp_w = getu("depth_w"); fr.dp_h = getu("depth_h");
+        fr.col_w = getu("color_w"); if (fr.col_w == 0u) { fr.col_w = getu("colour_w"); }
+        fr.col_h = getu("color_h"); if (fr.col_h == 0u) { fr.col_h = getu("colour_h"); }
+        {
+            auto itf = kv.find("color_fmt");
+            if (itf == kv.end()) { itf = kv.find("colour_fmt"); }
+            if (itf != kv.end()) { fr.col_fmt = ParseFmt(itf->second); }
+        }
         if (fr.mv_w == 0u) { fr.mv_w = 3840u; fr.mv_h = 2160u; }
         if (fr.dp_w == 0u) { fr.dp_w = fr.mv_w; fr.dp_h = fr.mv_h; }
-        if (!fr.mv_path.empty() || !fr.dp_path.empty()) { out.push_back(std::move(fr)); }
+        if (fr.col_path.empty()) { fr.col_w = 0u; fr.col_h = 0u; }
+        if (fr.col_w == 0u) { fr.col_w = 3840u; fr.col_h = 2160u; }
+        if (!fr.mv_path.empty() || !fr.dp_path.empty() || !fr.col_path.empty()) {
+            out.push_back(std::move(fr));
+        }
     }
     return !out.empty();
 }
@@ -141,6 +164,7 @@ struct Stats {
     std::vector<double> ratio, coded_mb, enc_ms, dec_ms, occupancy;
     std::vector<uint32_t> tile_hist;   // 每帧 tiles 的字节直方图（16 桶，按 66B 步长）
     uint32_t escape_tiles = 0;
+    uint32_t const_tiles = 0;   // TileLen == 8B（mode 0 / width 0：整块常量）
     uint32_t tile_total = 0;
     uint32_t frames_exact = 0;
     uint32_t frames = 0;
@@ -277,9 +301,24 @@ bool UploadTex(ID3D12Device* dev, ID3D12GraphicsCommandList* l, ID3D12Resource* 
     return true;
 }
 
+// dump 的 .raw 前缀 16B 头 {w,h,fmt,pitch}：匹配时剥掉（像素数据从 +16 开始）。
+// wantFmt != 0 时要求头里的 fmt 完全一致，否则返回 false（例如非 R10 的 colour dump）。
+bool StripRawHeader(std::vector<uint8_t>& v, uint32_t w, uint32_t h, uint32_t wantFmt) {
+    if (v.size() < 16u) { return true; }
+    uint32_t hdr[4] = {};
+    std::memcpy(hdr, v.data(), 16u);
+    if (hdr[0] != w || hdr[1] != h) { return true; }
+    if (hdr[3] < w * 4u) { return true; }
+    if (v.size() < 16ull + static_cast<uint64_t>(hdr[3]) * h) { return true; }
+    if (wantFmt != 0u && hdr[2] != wantFmt) { return false; }
+    v.erase(v.begin(), v.begin() + 16);
+    return true;
+}
+
 struct Stream {
     std::string name;
     bool is_depth = false;
+    bool is_colour = false;
     uint32_t w = 0, h = 0;
     uint32_t tilesX = 0, tilesY = 0, tiles = 0;
     uint32_t slot_words = 264;
@@ -381,14 +420,22 @@ bool BuildRootSigs(Ctx& c, Stream& s, std::string& err) {
 
 
 bool g_depth_fp16 = false;   // ★ A：--depth-fp16（深度码字按 fp16 取整，解码端不变）
+std::vector<std::pair<std::string, std::string>> g_defines;   // --define NAME[=VAL]
 
 bool BuildShaders(Ctx& c, Stream& s, const std::string& src, const std::string& dbg,
                   std::string& err) {
-    D3D_SHADER_MACRO macros[5]{};
+    D3D_SHADER_MACRO macros[24]{};
     int nm = 0;
     if (s.is_depth) { macros[nm].Name = "DEPTH32"; macros[nm].Definition = "1"; ++nm; }
     if (s.is_depth && g_depth_fp16) { macros[nm].Name = "DEPTH_FP16"; macros[nm].Definition = "1"; ++nm; }
+    if (s.is_colour) { macros[nm].Name = "UIFMT_R10"; macros[nm].Definition = "1"; ++nm; }
     if (s.packed) { macros[nm].Name = "PACKED_WIRE"; macros[nm].Definition = "1"; ++nm; }
+    for (const auto& kv : g_defines) {
+        if (nm >= 22) { break; }
+        macros[nm].Name = kv.first.c_str();
+        macros[nm].Definition = kv.second.c_str();
+        ++nm;
+    }
     macros[nm].Name = nullptr;
     ComPtr<ID3DBlob> enc, dec, e1, e2;
     const UINT flags = D3DCOMPILE_OPTIMIZATION_LEVEL3;
@@ -491,10 +538,11 @@ struct Args {
     std::string manifest, shader, json;
     int frames = 16, warmup = 4;
     uint32_t vendor = 0;
-    bool do_mv = true, do_dp = true;
+    bool do_mv = true, do_dp = true, do_col = false;
     bool verify = true;
     bool packed = false;   // ★ 2026-12-14：EncodePacked/DecodePacked 紧凑线格式
     bool depth_fp16 = false;   // ★ 2026-12-14：DepthFp16（深度按 f16 精度编码）
+    bool load_all = false;     // 载入 manifest 的全部帧（默认只载入 16 帧并循环计时）
 };
 
 // ★ 2026-12-14（packed）：清零 header 的 word0（atomic 计数器）。
@@ -656,7 +704,7 @@ bool TimeStream(Ctx& c, Stream& s, const std::vector<FrameIn>& man,
     bool pending[kRing] = {};
     uint64_t pval[kRing] = {};
     std::vector<ComPtr<ID3D12Resource>> keep[kRing];   // ★ 每槽的上传缓冲，drain 时释放
-    const uint32_t nfr = static_cast<uint32_t>(man.size());
+    const uint32_t nfr = static_cast<uint32_t>(raw.size());
     const int total = a.warmup + a.frames;
 
     auto drain_slot = [&](uint32_t slot) {
@@ -690,6 +738,7 @@ bool TimeStream(Ctx& c, Stream& s, const std::vector<FrameIn>& man,
             for (uint32_t i = 0; i < s.tiles; ++i) {
                 coded += tl[i];
                 if (tl[i] >= 1024u) { ++escape; }
+                if (tl[i] == 8u) { ++s.st.const_tiles; }
             }
             tlrb[slot]->Unmap(0, nullptr);
         }
@@ -781,13 +830,28 @@ bool ParseArgs(int argc, char** argv, Args& a) {
         else if (s == "--warmup") { a.warmup = std::atoi(nxt().c_str()); }
         else if (s == "--vendor") { a.vendor = static_cast<uint32_t>(std::strtoul(nxt().c_str(), nullptr, 0)); }
         else if (s == "--no-verify") { a.verify = false; }
+        else if (s == "--load-all") { a.load_all = true; }
         else if (s == "--packed") { a.packed = true; }
         else if (s == "--depth-fp16") { a.depth_fp16 = true; }
         else if (s == "--slot-words") { g_slot_words = static_cast<uint32_t>(std::atoi(nxt().c_str())); }
         else if (s == "--streams") {
             const std::string v = nxt();
-            a.do_mv = (v.find("mv") != std::string::npos);
-            a.do_dp = (v.find("depth") != std::string::npos) || (v.find("dp") != std::string::npos);
+            if (v == "all") {
+                a.do_mv = true; a.do_dp = true; a.do_col = true;
+            } else {
+                a.do_mv = (v.find("mv") != std::string::npos);
+                a.do_dp = (v.find("depth") != std::string::npos) || (v.find("dp") != std::string::npos);
+                a.do_col = (v.find("color") != std::string::npos) || (v.find("colour") != std::string::npos);
+            }
+        } else if (s == "--define") {
+            // 透传 shader 宏：--define ABLATE_SCAN=1（不带 = 时默认 1）
+            const std::string kv = nxt();
+            const size_t eq = kv.find('=');
+            if (eq == std::string::npos) {
+                g_defines.emplace_back(kv, "1");
+            } else {
+                g_defines.emplace_back(kv.substr(0, eq), kv.substr(eq + 1));
+            }
         } else {
             std::printf("[fr] 未知参数 %s\n", s.c_str());
             return false;
@@ -815,8 +879,10 @@ void PrintStats(const Stream& s, const std::wstring& adapter) {
     std::printf("     decode  p50=%.3f p95=%.3f max=%.3f ms\n", de.p50, de.p95, de.mx);
     const double esc = (s.st.tile_total != 0u)
         ? 100.0 * static_cast<double>(s.st.escape_tiles) / static_cast<double>(s.st.tile_total) : 0.0;
-    std::printf("     tiles   escape(>=1024B)=%.2f%% (%u/%u)\n",
-                esc, s.st.escape_tiles, s.st.tile_total);
+    const double ct = (s.st.tile_total != 0u)
+        ? 100.0 * static_cast<double>(s.st.const_tiles) / static_cast<double>(s.st.tile_total) : 0.0;
+    std::printf("     tiles   escape(>=1024B)=%.2f%% (%u/%u) const(8B)=%.1f%%\n",
+                esc, s.st.escape_tiles, s.st.tile_total, ct);
     const bool fp16_depth = s.is_depth && g_depth_fp16;
     std::printf("     bitexact maxdiff=%llu diff_bytes=%llu %s\n",
                 static_cast<unsigned long long>(s.st.maxdiff),
@@ -869,7 +935,9 @@ bool SetupStream(Ctx& c, Stream& s, const std::string& shaderSrc, std::string& e
         return false;
     }
     if (!BuildRootSigs(c, s, err)) { return false; }
-    return BuildShaders(c, s, shaderSrc, s.is_depth ? "fr_codec(depth)" : "fr_codec(mv)", err);
+    const std::string dbg = s.is_colour ? "fr_codec(colour)"
+                                        : (s.is_depth ? "fr_codec(depth)" : "fr_codec(mv)");
+    return BuildShaders(c, s, shaderSrc, dbg, err);
 }
 
 }  // namespace
@@ -881,7 +949,9 @@ int main(int argc, char** argv) {
     if (!ParseArgs(argc, argv, a)) {
         std::printf("usage: fr_codec_bench --manifest frames.txt [--shader fr_codec.hlsl]\n"
                     "                      [--frames 16] [--warmup 4] [--vendor 0x1002]\n"
-                    "                      [--streams mv,depth] [--no-verify]\n");
+                    "                      [--streams mv,depth,color|all] [--no-verify]\n"
+                    "                      [--depth-fp16] [--packed] [--slot-words 258]\n"
+                    "                      [--define NAME[=VAL]]...\n");
         return 2;
     }
     if (a.shader.empty()) { a.shader = "fr_codec.hlsl"; }
@@ -905,17 +975,39 @@ int main(int argc, char** argv) {
     std::printf("[fr] device: %ls\n", adapter.c_str());
 
     int rc = 0;
-    for (int which = 0; which < 2; ++which) {
+    const FrameIn& f0 = man.front();
+    for (int which = 0; which < 3; ++which) {
         if (which == 0 && !a.do_mv) { continue; }
         if (which == 1 && !a.do_dp) { continue; }
+        if (which == 2 && !a.do_col) { continue; }
         Stream s;
-        s.name = (which == 0) ? "mv" : "depth";
+        s.name = (which == 0) ? "mv" : ((which == 1) ? "depth" : "colour");
         s.is_depth = (which == 1);
-        s.tex_fmt = s.is_depth ? DXGI_FORMAT_R32_FLOAT : DXGI_FORMAT_R16G16_FLOAT;
+        s.is_colour = (which == 2);
+        if (s.is_colour) {
+            if (f0.col_path.empty()) {
+                std::printf("[fr] manifest 没有 colour 路径，跳过 colour\n");
+                continue;
+            }
+            if (a.packed) {
+                std::printf("[fr] colour 不支持 --packed，跳过 colour\n");
+                continue;
+            }
+            if (f0.col_fmt != 0u && f0.col_fmt != 24u) {
+                std::printf("[fr] colour_fmt=%u 不是 R10G10B10A2(24)，跳过 colour"
+                            "（该 dump 可能是 RGBA16F）\n", f0.col_fmt);
+                continue;
+            }
+            s.tex_fmt = DXGI_FORMAT_R10G10B10A2_UNORM;
+            s.w = f0.col_w;
+            s.h = f0.col_h;
+        } else {
+            s.tex_fmt = s.is_depth ? DXGI_FORMAT_R32_FLOAT : DXGI_FORMAT_R16G16_FLOAT;
+            s.w = s.is_depth ? f0.dp_w : f0.mv_w;
+            s.h = s.is_depth ? f0.dp_h : f0.mv_h;
+        }
         s.bpp = 4;
-        const FrameIn& f0 = man.front();
-        s.w = s.is_depth ? f0.dp_w : f0.mv_w;
-        s.h = s.is_depth ? f0.dp_h : f0.mv_h;
+        const uint32_t wantFmt = s.is_colour ? 24u : 0u;
         std::string err;
         if (!SetupStream(c, s, shaderSrc, err, a.packed)) {
             std::printf("[fr] %s 初始化失败: %s\n", s.name.c_str(), err.c_str());
@@ -927,20 +1019,34 @@ int main(int argc, char** argv) {
                     static_cast<double>(s.slot_bytes) / (1024.0 * 1024.0));
         if (a.verify) {
             std::vector<uint8_t> raw0;
-            const std::string& p0 = s.is_depth ? f0.dp_path : f0.mv_path;
+            const std::string& p0 = s.is_colour ? f0.col_path
+                                                : (s.is_depth ? f0.dp_path : f0.mv_path);
             if (ReadFileVec(p0, raw0)) {
+                if (!StripRawHeader(raw0, s.w, s.h, wantFmt)) {
+                    std::printf("[fr] %s 源头 fmt 不匹配（%s）\n", s.name.c_str(), p0.c_str());
+                    rc = 5;
+                    continue;
+                }
                 if (!VerifyOne(c, s, raw0)) { std::printf("[fr] %s verify 失败\n", s.name.c_str()); }
             } else {
                 std::printf("[fr] 读不到 %s\n", p0.c_str());
             }
         }
-        const uint32_t nfr = static_cast<uint32_t>(man.size());
+        // 默认只载入 16 帧循环计时（--load-all 才读全部），避免每次读 150 帧×33MB
+        const uint32_t nfr = static_cast<uint32_t>(
+            a.load_all ? man.size() : std::min<size_t>(man.size(), 16u));
         std::vector<std::vector<uint8_t>> raws(nfr);
         bool loadOk = true;
         for (uint32_t i = 0; i < nfr; ++i) {
-            const std::string& p = s.is_depth ? man[i].dp_path : man[i].mv_path;
+            const std::string& p = s.is_colour ? man[i].col_path
+                                               : (s.is_depth ? man[i].dp_path : man[i].mv_path);
             if (!ReadFileVec(p, raws[i])) {
                 std::printf("[fr] 读不到 %s\n", p.c_str());
+                loadOk = false;
+                break;
+            }
+            if (!StripRawHeader(raws[i], s.w, s.h, wantFmt)) {
+                std::printf("[fr] %s 源头 fmt 不匹配（%s）\n", s.name.c_str(), p.c_str());
                 loadOk = false;
                 break;
             }

@@ -42,6 +42,9 @@ struct ColourBridge {
     Microsoft::WRL::ComPtr<ID3D12Resource>  sink;    // 当前 R10G10B10A2 输出（UAV，最后写入的那张）
     Microsoft::WRL::ComPtr<ID3D12Resource>  sinkA_;  // 双 sink：convert 交替写入，避免覆盖上一帧
     Microsoft::WRL::ComPtr<ID3D12Resource>  sinkB_;
+    // ★ 2026-12-25（消费卡·颜色预取）：stream direct 用 4 张 sink 环（A→B→C→D）。
+    //   预取会在「上一批还在呈现」时就解下一帧颜色，2 张不够（会覆盖正在被 Execute/呈现用的那张）。
+    Microsoft::WRL::ComPtr<ID3D12Resource>  sinkC_, sinkD_;
     // ★ 2026-12-16（颜色流协议 stream）：D3D12 直接纹理源（不经 WGC / D3D11）。
     //   consumer 的 copy_colour_to_tex 把共享 raw buffer 拷进 stream_tex_（NON_PIXEL_SRV），
     //   convert() 直接用它在 res_local 的位置上采样（write_srv 绑定它），无需 D3D11 共享纹理。
@@ -171,6 +174,7 @@ struct ColourBridge {
                                              D3D12_RESOURCE_STATE_COMMON, nullptr,
                                              IID_PPV_ARGS(&sinkB_));
         if (FAILED(hsink)) { std::printf("[colour] sinkB tex hr=0x%08lX\n", (unsigned long)hsink); return false; }
+        sinkC_.Reset(); sinkD_.Reset();   // ★ 2026-12-25：重建时作废，由 ensure_direct_sink 按新尺寸懒建
         sink = sinkA_;
         D3D12_DESCRIPTOR_HEAP_DESC hd{};
         hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
@@ -334,6 +338,19 @@ struct ColourBridge {
     bool ensure(uint32_t sw, uint32_t sh, DXGI_FORMAT sfmt) {
         if (d11_conv_ && d11_ready_) { src_w = sw; src_h = sh; src_fmt = sfmt; return true; }
         if (ready_ && sw == src_w && sh == src_h && sfmt == src_fmt) { return true; }
+        // ★ 2026-12-19（颜色动态尺寸）：源分辨率变化（WGC 4K<->2K）时只重建 source
+        //   （源纹理/共享句柄/SRV），保留 sink / 描述符堆 / PSO / fence —— presenter 与
+        //   管线节点仍持有 sink 指针，重建 sink 会悬空；sink 固定为输出分辨率，缩放由
+        //   convert pass（全屏采样）完成。
+        if (ready_ && heap && sinkA_ && sinkB_ && pso && d12_ != nullptr) {
+            const uint32_t old_w = src_w, old_h = src_h;
+            mutex.Reset(); tex.Reset(); res.Reset(); res_local.Reset();
+            if (!make_source(d12_, dev_, sw, sh, sfmt)) { ready_ = false; return false; }
+            std::printf("[colour] source size %ux%u -> %ux%u fmt=%d (sink kept %ux%u)\n",
+                        old_w, old_h, sw, sh, static_cast<int>(sfmt), w, h);
+            std::fflush(stdout);
+            return true;
+        }
         mutex.Reset(); tex.Reset(); res.Reset(); res_local.Reset();
         if (!make_sink(d12_)) { return false; }
         if (!make_source(d12_, dev_, sw, sh, sfmt)) { return false; }
@@ -392,9 +409,28 @@ struct ColourBridge {
 
     // ★ 2026-12-19：stream 直通快路径（源已是 R10 = sink 格式，输出参考）。
     //   ensure_direct_sink：只建双 sink（够 XeFG tag / 后续 HUDless/LUT）；不建 convert 管线。
+    bool make_sink_one(Microsoft::WRL::ComPtr<ID3D12Resource>& out) {
+        // ★ 2026-12-25：stream direct 额外两张 sink（与 A/B 同规格）
+        if (d12_ == nullptr || w == 0u || h == 0u || out != nullptr) { return false; }
+        D3D12_RESOURCE_DESC rd{};
+        rd.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        rd.Width = w; rd.Height = h;
+        rd.DepthOrArraySize = 1; rd.MipLevels = 1;
+        rd.Format = DXGI_FORMAT_R10G10B10A2_UNORM;
+        rd.SampleDesc.Count = 1;
+        rd.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        D3D12_HEAP_PROPERTIES hp{}; hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+        hp.CreationNodeMask = 1; hp.VisibleNodeMask = 1;
+        return SUCCEEDED(d12_->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd,
+                                                       D3D12_RESOURCE_STATE_COMMON, nullptr,
+                                                       IID_PPV_ARGS(&out)));
+    }
     bool ensure_direct_sink() {
-        if (direct_sink_ && sinkA_ != nullptr && sinkB_ != nullptr) { ready_ = true; return true; }
+        if (direct_sink_ && sinkA_ != nullptr && sinkB_ != nullptr &&
+            sinkC_ != nullptr && sinkD_ != nullptr) { ready_ = true; return true; }
         if (!sinkA_ || !sinkB_) { if (!make_sink(d12_)) { return false; } }
+        if (sinkC_ == nullptr) { if (!make_sink_one(sinkC_)) { return false; } }
+        if (sinkD_ == nullptr) { if (!make_sink_one(sinkD_)) { return false; } }
         direct_sink_ = true;
         stream_src_ = false;
         direct_ready_ = false;
@@ -407,11 +443,49 @@ struct ColourBridge {
         }
         return true;
     }
+    // ★ 2026-12-26（86 §4-1）：canvas 尺寸变化 → 重建 sink（A/B 双缓冲 + 懒建的 C/D）。
+    //   源（stream_tex_ / WGC 共享纹理）与 compute pipeline（rs/pso/fence）**保留**：
+    //   源尺寸与 canvas 无关；直通（direct_sink_）标志复位，下一次 ensure_direct_sink() 按新尺寸懒建 C/D。
+    bool resize_sink(ID3D12Device* d12, uint32_t nw, uint32_t nh) {
+        if (d12 == nullptr || nw < 16u || nh < 16u) { return false; }
+        if (w == nw && h == nh && sinkA_ != nullptr && sinkB_ != nullptr) { return true; }
+        // 旧 sink / 描述符堆作废（旧资源可能仍在飞 → 调用方负责先等 GPU 空转）
+        sink.Reset(); pending_sink_.Reset();
+        sinkA_.Reset(); sinkB_.Reset(); sinkC_.Reset(); sinkD_.Reset();
+        heap.Reset();
+        w = nw; h = nh;
+        d12_ = d12;
+        direct_sink_ = false;
+        direct_ready_ = false;
+        // make_sink 建 A/B + 4 项描述符堆（只写 UAV 描述符）；SRV 由下面按现有源重写
+        if (!make_sink(d12)) { ready_ = false; return false; }
+        {
+            ID3D12Resource* sres = stream_src_ ? stream_tex_.Get()
+                                 : ((direct_srv_ && res != nullptr) ? res.Get() : res_local.Get());
+            if (sres != nullptr) {
+                if (!write_srv()) { ready_ = false; return false; }
+            }
+        }
+        ready_ = true;
+        std::printf("[colour] sink resized -> %ux%u R10G10B10A2 (source kept)\n", w, h);
+        std::fflush(stdout);
+        return true;
+    }
     // 双 sink 交替（与 convert() 同一选择规则）；返回本帧 copy 目标。
     // ★ 2026-12-19：修正三元条件（原来 `sink == sinkA_ ? sinkA_ : sinkB_` 恒等 ⇒ 永远写同一张，
     //   双缓冲失效）。现在：!dual → A；否则取**另一张**（A↔B 交替）。
     ID3D12Resource* stream_next_sink() {
         const bool dual = !mgpu::env_flag_value(std::getenv("MGPU_DUAL_COLOUR_OFF"), false);
+        if (dual && sinkC_ != nullptr && sinkD_ != nullptr) {
+            // ★ 2026-12-25（消费卡·颜色预取）：4 张 sink 环（A→B→C→D→A）
+            ID3D12Resource* cand = nullptr;
+            if (sink == sinkA_)      { cand = sinkB_.Get(); }
+            else if (sink == sinkB_) { cand = sinkC_.Get(); }
+            else if (sink == sinkC_) { cand = sinkD_.Get(); }
+            else                     { cand = sinkA_.Get(); }
+            pending_sink_ = cand;
+            return pending_sink_.Get();
+        }
         pending_sink_ = (!dual || sink == sinkB_) ? sinkA_ : sinkB_;
         return pending_sink_.Get();
     }

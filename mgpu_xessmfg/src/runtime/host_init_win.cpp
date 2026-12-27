@@ -6,9 +6,14 @@
 //  失败返回码保持原值（host_run 直接 `return rc`）。
 // ============================================================================
 #include "mgpu/runtime/host_ctx.h"
+#include "mgpu/runtime/gpu_busy_dxgk.h"   // ★★ 2026-12-27 DXGK 每进程 GPU 忙时
+#include <filesystem>
+#include <fstream>
+#include <ctime>
 #include "mgpu/runtime/own_presenter_win.h"
 #include "mgpu/fg/fr_codec_win.h"
 #include "mgpu/transport/wgc_capture.h"   // FrameArrival（预热用）     // fr_detail::dred_enable()（异常感知）
+#include "mgpu/transport/fg_link.h"        // ★ 2026-12-24（P0-3/P0-4）：session init 统一读 FgLink FG 态
 
 namespace mgpu::host {
 
@@ -36,7 +41,7 @@ int host_init_params(HostInitParams& p) {
     vcfg.c_max_hz = static_cast<double>(env_int("MGPU_VRR_MAX_HZ", 120));
     vcfg.c_min_hz = static_cast<double>(env_int("MGPU_VRR_MIN_HZ", 48));
     vcfg.kmin = 2u;
-    vcfg.kmax = 4u;
+    vcfg.kmax = 6u;   // ★ 自动档放开到 k=6（kXefgCapacity=5 → interp≤5）
     p.force_off = mgpu::env_flag_value(std::getenv("MGPU_VRR_FORCE_OFF"), false);
     p.secs      = std::max(1, env_int("MGPU_VRR_SECS", 5));
     p.host_osd  = mgpu::env_flag_value(std::getenv("MGPU_HOST_OSD"), false);
@@ -77,19 +82,57 @@ int host_init_params(HostInitParams& p) {
         p.game_exe_buf[i] = L'\0';
         p.game_exe_custom = true;
     }
-    p.game_secs = std::max(3, env_int("MGPU_HOST_SECS", 30));
+    // ★ 2026-12-27（early supervisor）：MGPU_FG_SUP_PERSIST=1 或 MGPU_HOST_SECS<=0 → 不限时
+    //   （常驻等待/长时间游戏会话；不写 host_deadline.txt，避免启动/菜单期间被 deadline 踢掉）。
+    const bool sup_persist_env = mgpu::env_flag_value(std::getenv("MGPU_FG_SUP_PERSIST"), false) ||
+                                 mgpu::env_flag_value(std::getenv("MGPU_FG_SUP_BOUND"), false);
+    const int secs_raw = env_int("MGPU_HOST_SECS", 30);
+    if (sup_persist_env || secs_raw <= 0) {
+        p.game_secs = 86400 * 365;
+        std::printf("[host] deadline: unlimited (persist=%d secs_raw=%d)\n",
+                    sup_persist_env ? 1 : 0, secs_raw);
+        std::fflush(stdout);
+    } else {
+        p.game_secs = std::max(3, secs_raw);
+    }
+    // 2026-12-20 (switch-triggered consumer restart): keep the absolute deadline across restarts.
+    //   MGPU_LOG_DIR/host_deadline.txt = epoch seconds (first host writes now+game_secs;
+    //   restarted host uses remaining = deadline - now; stale file -> fresh deadline).
+    if (!sup_persist_env && secs_raw > 0) {
+        if (const char* ld_ = std::getenv("MGPU_LOG_DIR"); ld_ != nullptr && ld_[0] != 0) {
+            const std::filesystem::path pth = std::filesystem::path(ld_) / "host_deadline.txt";
+            const long long now_ = static_cast<long long>(std::time(nullptr));
+            long long dl_ = 0;
+            { std::ifstream f_(pth); if (f_.good()) { f_ >> dl_; } }
+            if (dl_ > now_ + 2) {
+                long long rem_ = dl_ - now_;
+                if (rem_ < 3) rem_ = 3;
+                p.game_secs = static_cast<int>(rem_);
+                std::printf("[host] restart deadline: remaining %llds (deadline %lld)\n", rem_, dl_);
+            } else {
+                dl_ = now_ + p.game_secs;
+                std::ofstream f_(pth); f_ << dl_ << "\n";
+                std::printf("[host] deadline set: now+%ds (epoch %lld)\n", p.game_secs, dl_);
+            }
+            std::fflush(stdout);
+        }
+    }
     p.nrates = parse_rates(p.rates);
 
     {
         const char* jv = std::getenv("MGPU_HOST_JSONL");
-        const char* path = "host_metrics.jsonl";
+        const char* ld_ = std::getenv("MGPU_LOG_DIR");
+        std::string path = "host_metrics.jsonl";
+        if (ld_ != nullptr && ld_[0] != 0) {
+            path = std::string(ld_) + "\\host_metrics.jsonl";   // ★ 2026-12-21 统一落到 log dir
+        }
         bool on = true;
         if (jv != nullptr) {
             if (!mgpu::env_flag_value(jv, true)) { on = false; }
             else if (std::strcmp(jv, "1") != 0) { path = jv; }
         }
-        if (on) { p.jf = std::fopen(path, "a"); }
-        if (p.jf != nullptr) { std::printf("[host] jsonl -> %s\n", path); }
+        if (on) { p.jf = std::fopen(path.c_str(), "a"); }
+        if (p.jf != nullptr) { std::printf("[host] jsonl -> %s\n", path.c_str()); }
     }
 
     std::printf("[host] P0 vrr host: vrr=[%.0f,%.0f] rates=", vcfg.c_min_hz, vcfg.c_max_hz);
@@ -158,7 +201,11 @@ int host_init_window(HostCtx& h, HostInitParams& p, HostSetup& s) {
     if (normal_win) {
         RECT wr{ 0, 0, static_cast<LONG>(win_w), static_cast<LONG>(win_h) };
         AdjustWindowRect(&wr, WS_OVERLAPPEDWINDOW, FALSE);
-        h.win = CreateWindowExW(WS_EX_TOOLWINDOW, L"mgpu_vrr_host", L"mgpu vrr host",
+        // ★ 2026-12-25（PBZ 启动死循环根因）：隐藏窗创建时带 NOACTIVATE，且下面 SetWindowPos 必须带
+        //   SWP_NOACTIVATE —— 缺它时 Windows 会把隐藏窗激活成前台窗（进程名 mgpu_vrr_host）→
+        //   游戏失活 → UE slDLSSGSetOptions(eOff) → FgGovernor game_fg=0 → supervisor 杀 worker →
+        //   下一个 worker 再次激活 → 无限重启（focus log 的 was=mgpu_vrr_host）。
+        h.win = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, L"mgpu_vrr_host", L"mgpu vrr host",
                                 WS_OVERLAPPEDWINDOW, win_x, win_y,
                                 wr.right - wr.left, wr.bottom - wr.top,
                                 nullptr, nullptr, wc.hInstance, nullptr);
@@ -169,7 +216,8 @@ int host_init_window(HostCtx& h, HostInitParams& p, HostSetup& s) {
             const LONG dh = static_cast<LONG>(win_h) - (cr.bottom - cr.top);
             if (dw != 0 || dh != 0) {
                 SetWindowPos(h.win, nullptr, 0, 0, (wr.right - wr.left) + dw,
-                             (wr.bottom - wr.top) + dh, SWP_NOZORDER | SWP_NOMOVE);
+                             (wr.bottom - wr.top) + dh,
+                             SWP_NOZORDER | SWP_NOMOVE | SWP_NOACTIVATE);
             }
         }
     } else {
@@ -253,6 +301,16 @@ int host_init_device(HostCtx& h, HostInitParams& p, HostSetup& s) {
         std::printf("[host] D3D12CreateDevice failed\n");
         return 3;
     }
+    // ★★ 2026-12-27：DXGK 每进程 GPU 忙时（消费者自身成本；引擎无关）
+    {
+        if (mgpu::env_flag_value(std::getenv("MGPU_GPU_BUSY_DXGK"), true)) {
+            const LUID l = h.dev->GetAdapterLuid();
+            const bool ok = mgpu::gpu_busy::init(l);
+            std::printf("[host] gpu busy (DXGK): %s\n", mgpu::gpu_busy::status());
+            std::fflush(stdout);
+            (void)ok;
+        }
+    }
     // GPU 分段计时（诊断；失败就静默停用）
     if (h.q_prep != nullptr && h.queue != nullptr) {
         if (h.gt_prep.init(h.dev.Get(), h.q_prep.Get()) &&
@@ -335,6 +393,33 @@ int host_init_device(HostCtx& h, HostInitParams& p, HostSetup& s) {
                 return 5;
             }
             (void)h.prep_list[i]->Close();
+        }
+        // ★ 2026-12-22（Phase 2）：颜色 decode 独立队列（与 q_prep MV/DP decode 并行）。
+        // ★ 2026-12-23：改成 DIRECT —— stream 颜色 raw lane 的 CopyTextureRegion 在
+        //   COMPUTE list 上会被 D3D12 静默忽略（raw 全黑）；DIRECT 同时允许 compute decode
+        //   （fr lane）与 CopyTextureRegion（raw lane）。
+        {
+            D3D12_COMMAND_QUEUE_DESC qc{};
+            qc.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+            qc.Priority = D3D12_COMMAND_QUEUE_PRIORITY_HIGH;
+            bool ok = SUCCEEDED(h.dev->CreateCommandQueue(&qc, IID_PPV_ARGS(&h.q_col))) &&
+                      SUCCEEDED(h.dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&h.col_fence)));
+            for (int i = 0; i < 4 && ok; ++i) {
+                ok = SUCCEEDED(h.dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,
+                                                              IID_PPV_ARGS(&h.col_alloc[i]))) &&
+                     SUCCEEDED(h.dev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT,
+                                                        h.col_alloc[i].Get(), nullptr,
+                                                        IID_PPV_ARGS(&h.col_list[i])));
+                if (ok) { (void)h.col_list[i]->Close(); }
+            }
+            if (ok) {
+                std::printf("[host] split decode ON: colour decode on q_col (parallel with MV/DP on q_prep)\n");
+            } else {
+                std::printf("[host] split decode FAILED -> colour stays on q_prep\n");
+                h.q_col.Reset(); h.col_fence.Reset();
+                for (int i = 0; i < 4; ++i) { h.col_alloc[i].Reset(); h.col_list[i].Reset(); }
+            }
+            std::fflush(stdout);
         }
     }
     // ---- L4：COPY 队列（sink→realTex / hud→hudTex 的纯拷贝，DMA 引擎）----
@@ -752,7 +837,7 @@ int host_init_chain(HostCtx& h, HostInitParams& p, HostSetup& s) {
             cc.c_hz       = p.vcfg.c_max_hz;
             cc.refresh_hz = static_cast<uint32_t>(p.vcfg.c_max_hz);
             cc.kmin = 2u;
-            cc.kmax = 4u;   // VRR 带内可选档（37fps x2..4）
+            cc.kmax = 6u;   // ★ 自动档放开到 k=6（原 4）
             h.ctl = mgpu::fg::ConsumerControl(cc);
         }
         h.fg_on = true;
@@ -769,10 +854,28 @@ int host_init_chain(HostCtx& h, HostInitParams& p, HostSetup& s) {
             }
             if (own_k < 2u) { own_k = 2u; }
             if (own_k > 6u) { own_k = 6u; }
-            const unsigned init_k = h.k_auto ? 2u : own_k;
+            // ★ 2026-12-21（V8b）：ceiling 状态机默认 start_k=4；自动档直接把 own presenter
+            //   初始 k 设为 4，避免"启动第一帧再 2→4 换档"造成一次启动漏 vblank。
+            const bool ceil_on = [] {
+                const char* e = std::getenv("MGPU_K_CEILING");
+                return !(e != nullptr && e[0] == '0');   // ★ V22：默认开启
+            }();
+            const unsigned init_k = h.k_auto ? (ceil_on ? 4u : 2u) : own_k;
             if (!h.k_auto) {
                 h.fg_k = static_cast<int>(own_k);
                 h.fg_target_k = h.fg_k;
+            }
+            // ★ 2026-12-22（方案 A）：异步批环依赖 COPY 队列做 A 段（sink/hud→槽位）。
+            //   COPY 队列不可用时必须在 create 之前关掉 MGPU_OWN_ASYNC（否则 async 环已建、
+            //   legacy 路径却用空的 outs[2] → 越界）。own_async_on() 的缓存此时尚未初始化。
+            {
+                const char* ae = std::getenv("MGPU_OWN_ASYNC");
+                if (ae != nullptr && ae[0] == '1' &&
+                    !(h.own_copy_q && h.q_copy != nullptr && h.copy_fence != nullptr)) {
+                    (void)_putenv_s("MGPU_OWN_ASYNC", "0");
+                    std::printf("[own] ASYNC requested but COPY queue unavailable -> legacy path\n");
+                    std::fflush(stdout);
+                }
             }
             h.own_presenter = mgpu::host::own_presenter_create(h.dev.Get(), h.queue.Get(),
                                                                h.swap.Get(),
@@ -999,8 +1102,12 @@ int host_init_targets(HostCtx& h, HostInitParams& p, HostSetup& s) {
 }
 
 // ---- P2b：合成 MV/Depth + 真 MV/Depth（xm 环）+ HUDless ----
-int host_init_inputs(HostCtx& h, HostInitParams& p, HostSetup& s) {
+// ★ 2026-12-26（85 §18）：host_init_inputs 拆两段 —— pre 段只建本进程内 D3D 资源（与 producer 无关，
+//   热备可在 parked 阶段预建，提升时只剩 ring 等待/配对/pools）；ring 段要等 xm producer 布局。
+int host_init_inputs_pre(HostCtx& h, HostInitParams& p, HostSetup& s) {
     (void)s;
+    if (!(p.want_fg && (h.k_auto || h.fg_k > 1))) { h.inputs_pre_done = true; return 0; }
+    if (h.inputs_pre_done) { return 0; }
     // ---- P2b-step1：合成 MV/Depth（零运动 / 远深度）----
     //   目的：在没有 xm 环的情况下验证 "k>=2 的 tag + 插值 + 输出率" 这条链路。
     //   真 MV/Depth（P2b-step2）要接 XmConsumer + MvDepthUpscale。
@@ -1071,15 +1178,83 @@ int host_init_inputs(HostCtx& h, HostInitParams& p, HostSetup& s) {
             std::printf("[host] fake MV/Depth ready (%ux%u: zero motion, far depth)\n", h.W, h.H);
         }
     }
+    // ---- 真 MV/Depth 里与 producer 无关的 D3D 资源：upscale / up2 / hudless ----
+    if (mgpu::env_flag_value(std::getenv("MGPU_HOST_FG_MV"), false)) {
+        if (!h.inputs_up_done) {
+            if (!h.up.init(h.dev.Get(), h.W, h.H)) {
+                std::printf("[host] MvDepthUpscale init failed\n");
+                return 9;
+            }
+            h.inputs_up_done = true;
+        }
+        if (!h.inputs_up2_done) {
+            bool up_ok = true;
+            for (int i = 0; i < 4; ++i) {
+                if (!h.up2[i].init(h.dev.Get(), h.W, h.H)) { up_ok = false; break; }
+            }
+            if (!up_ok) { std::printf("[host] up2[4] init failed\n"); return 9; }
+            h.inputs_up2_done = true;
+            std::printf("[host] up2 x4 ready (%ux%u)\n", h.W, h.H);
+        }
+        if (!h.inputs_hud_done) {
+            h.tag_hudless = mgpu::env_flag_value(std::getenv("MGPU_TAG_HUDLESS"), false);
+            if (h.tag_hudless && !h.hud.init(h.dev.Get(), h.W, h.H)) {
+                std::printf("[host] hudless init failed -> tag off\n");
+                h.tag_hudless = false;
+            }
+            if (h.tag_hudless) { std::printf("[host] hudless reconstruct ready (tag HUDLESS_COLOR)\n"); }
+            h.inputs_hud_done = true;
+        }
+    }
+    h.inputs_pre_done = true;
+    return 0;
+}
+
+int host_init_inputs_ring(HostCtx& h, HostInitParams& p, HostSetup& s) {
+    (void)s;
     // ---- P2b-step2：真 MV/Depth（等 xm producer，然后 槽 -> 本地 -> 联合上采样）----
     if (p.want_fg && (h.k_auto || h.fg_k > 1) &&
         mgpu::env_flag_value(std::getenv("MGPU_HOST_FG_MV"), false)) {
-        for (int i = 0; i < 600 && h.ring.slots() == 0u; ++i) {   // 最多 ~30s
+        // ★ 2026-12-23（76 epoch）：worker 带上 supervisor 指定的 epoch（HELLO 已在 host_run 入口写）
+        const uint32_t w_epoch = host_worker_epoch();
+        if (w_epoch != 0u) { h.ring.set_worker_epoch(w_epoch); }
+        int fg_off_ticks = 0;
+        // ★ 2026-12-25（85 冷启动）：等待循环的 Sleep(50) 会白丢最多 50ms/次（实测 inputs 阶段
+        //   170-300ms 里相当一部分是这个轮询粒度）；改为 5ms 轮询，循环数等比放大保持 ~30s 上限。
+        for (int i = 0; i < 6000 && h.ring.slots() == 0u; ++i) {   // 最多 ~30s
             // ★★ 2026-12-14（传输计划）：生产者要等我们的 plan 才会建布局；
             //   在这个等待循环里持续发送（幂等），否则双方互等。
             host_publish_plan(h);
             (void)h.ring.init(h.dev.Get());
-            if (h.ring.slots() == 0u) { Sleep(50); }
+            if (h.ring.slots() != 0u) { break; }
+            // ★ 2026-12-24（启动首 worker 误退 43）：有 FgGovernor 时按 FgLink 权威判定本 epoch；
+            //   无 governor（旧路径）才检查 DfSync fg_enabled。
+            mgpu::fg::FgLink* gl = mgpu::fg::fg_link_open();
+            const bool gov = mgpu::fg::fg_link_valid(gl) && gl->game_pid != 0u;
+            bool epoch_bad = false;
+            if (w_epoch != 0u && gov) {
+                epoch_bad = !host_fg_link_epoch_stable(w_epoch);
+            } else if (w_epoch != 0u && host_fg_link_active()) {
+                epoch_bad = (!host_fg_link_fg_on() || host_fg_link_game_epoch() != w_epoch);
+            } else if (!mgpu::host::host_bus_worker_on()) {
+                // ★ 2026-12-27（early supervisor 竞态）：bus worker 的会话生命周期由事件总线
+                //   EvStreamPause/Resume/End 管；刚 ACTIVE 时 P 可能尚未执行 go_on_locked()，
+                //   DfSync.fg_enabled 还是 0（但 FgLink/事件已 ON）→ 不能据此 exit 43。
+                //   这里只等 ring slots（最多 30s），不再用旧 DfSync gate 判死。
+                epoch_bad = (host_fg_gate_state() == 0);
+            }
+            if (epoch_bad) {
+                // ★ 2026-12-23（76 epoch）：本 epoch 已作废（游戏切回 1X / epoch 变了）→ 立刻退出，
+                //   不等 30s 也不用等 producer 重新布局。
+                if (++fg_off_ticks >= 3) {
+                    std::printf("[host] epoch %u invalidated/FG off while waiting slots -> exit 43\n", w_epoch);
+                    std::fflush(stdout);
+                    return 43;
+                }
+            } else {
+                fg_off_ticks = 0;
+            }
+            Sleep(5);
         }
         if (h.ring.slots() == 0u) {
             std::printf("[host] xm producer not ready (start 03_run_game first)\n");
@@ -1097,9 +1272,12 @@ int host_init_inputs(HostCtx& h, HostInitParams& p, HostSetup& s) {
             std::printf("[host] xm stream has no MV geometry\n");
             return 9;
         }
-        if (!h.up.init(h.dev.Get(), h.W, h.H)) {
-            std::printf("[host] MvDepthUpscale init failed\n");
-            return 9;
+        if (!h.inputs_up_done) {
+            if (!h.up.init(h.dev.Get(), h.W, h.H)) {
+                std::printf("[host] MvDepthUpscale init failed\n");
+                return 9;
+            }
+            h.inputs_up_done = true;
         }
         h.mv_on = true;
         h.fake_mv = false;   // 真 MV 优先，不再用合成平面
@@ -1136,24 +1314,35 @@ int host_init_inputs(HostCtx& h, HostInitParams& p, HostSetup& s) {
         //   ★ 2026-12-11：**不能**放在 `if (prefetch_on)` 里面。
         //   `MGPU_HOST_PREFETCH=0` 时 up2 全没建 ⇒ record() 空转、ready()=false
         //   ⇒ mv_ok=false ⇒ 每批丢帧 ⇒ 剧烈闪烁（真机复现）。
-        {
+        if (!h.inputs_up2_done) {
             bool up_ok = true;
             for (int i = 0; i < 4; ++i) {
                 if (!h.up2[i].init(h.dev.Get(), h.W, h.H)) { up_ok = false; break; }
             }
             if (!up_ok) { std::printf("[host] up2[4] init failed\n"); return 9; }
+            h.inputs_up2_done = true;
             std::printf("[host] up2 x4 ready (%ux%u)\n", h.W, h.H);
         }
         // ---- HUDless/UI 支撑域（v3 §27.8：UI 走 mode 4，不参与插值）----
-        h.tag_hudless = mgpu::env_flag_value(std::getenv("MGPU_TAG_HUDLESS"), true);
-        if (h.tag_hudless && !h.hud.init(h.dev.Get(), h.W, h.H)) {
-            std::printf("[host] hudless init failed -> tag off\n");
-            h.tag_hudless = false;
+        // ★ 2026-12-20：HUDless/UI 默认关闭（自持呈现 uiMode=NONE 本就不用；性价比过低）。
+        if (!h.inputs_hud_done) {
+            h.tag_hudless = mgpu::env_flag_value(std::getenv("MGPU_TAG_HUDLESS"), false);
+            if (h.tag_hudless && !h.hud.init(h.dev.Get(), h.W, h.H)) {
+                std::printf("[host] hudless init failed -> tag off\n");
+                h.tag_hudless = false;
+            }
+            if (h.tag_hudless) { std::printf("[host] hudless reconstruct ready (tag HUDLESS_COLOR)\n"); }
+            h.inputs_hud_done = true;
         }
-        if (h.tag_hudless) { std::printf("[host] hudless reconstruct ready (tag HUDLESS_COLOR)\n"); }
     }
 
     return 0;
+}
+
+int host_init_inputs(HostCtx& h, HostInitParams& p, HostSetup& s) {
+    int rc = host_init_inputs_pre(h, p, s);
+    if (rc != 0) { return rc; }
+    return host_init_inputs_ring(h, p, s);
 }
 
 // host_init_session —— DfSync 握手基线 + SessionRegistry 成员表 + credit
@@ -1165,27 +1354,47 @@ int host_init_session(HostCtx& h, HostInitParams& p, HostSetup& s) {
     std::fflush(stdout);
     if (p.want_game) {
         HANDLE sm = OpenFileMappingW(FILE_MAP_ALL_ACCESS, FALSE, mgpu::kDfSyncName);
-        if (sm == nullptr) {
-            sm = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0,
-                                    mgpu::kDfSyncBytes, mgpu::kDfSyncName);
-        }
+        // ★ 2026-12-22：consumer **不再**在自己没找到时创建空映射 —— 那会留下 magic=0 的
+        //   同名 mapping（后续 producer Open 成功却校验失败 / 或 consumer 误以为自己 sync ok）。
+        //   没有 producer 时就是 "DfSync unavailable"。
+        const bool made_new = false;
         if (sm != nullptr) {
             void* v = MapViewOfFile(sm, FILE_MAP_ALL_ACCESS, 0, 0, mgpu::kDfSyncBytes);
             if (v != nullptr) {
                 auto* dfs = static_cast<mgpu::DfSync*>(v);
                 const uint32_t want = mgpu::kDfSyncMagic ^ mgpu::kDfSyncVersion;
-                std::printf("[host] dfsync probe: magic=%08x/%08x ver=%u/%u flavor=%08x/%08x\n",
+                std::printf("[host] dfsync probe: %s magic=%08x/%08x ver=%u/%u flavor=%08x/%08x pid=%u prod_pid=%u\n",
+                            made_new ? "CREATED-NEW" : "opened",
                             static_cast<unsigned>(dfs->magic),
                             static_cast<unsigned>(mgpu::kDfSyncMagic),
                             static_cast<unsigned>(dfs->version),
                             static_cast<unsigned>(mgpu::kDfSyncVersion),
                             static_cast<unsigned>(dfs->flavor),
-                            static_cast<unsigned>(want));
+                            static_cast<unsigned>(want),
+                            static_cast<unsigned>(GetCurrentProcessId()),
+                            static_cast<unsigned>(dfs->producer_pid));
                 std::fflush(stdout);
                 if (dfs->magic == mgpu::kDfSyncMagic && dfs->version == mgpu::kDfSyncVersion &&
                     dfs->flavor == want) {
                     h.sync = dfs;
                     dfs->consumer_pid = GetCurrentProcessId();
+                    // ★ 2026-12-24（P0-4）：worker/session 启动统一初始化 DfSync 控制字段（DfSync 跨 worker
+                    //   进程复用，旧值会污染新 worker：df_lim_k/pace/credit/df_presented/cap 等）。
+                    h.sync->df_lim_k = 1u;
+                    h.sync->cap_max_hz = (p.vcfg.c_max_hz > 1.0)
+                                             ? static_cast<uint32_t>(p.vcfg.c_max_hz + 0.5) : 0u;
+                    h.sync->df_credit_flags = 0u;
+                    h.sync->df_presented_seq = 0ull;
+                    h.sync->df_presented_qpc = 0ull;
+                    ZeroMemory(&h.sync->pace, sizeof(h.sync->pace));
+                    // ★ 2026-12-24（P0-3）：FgGovernor 在场时 fg_* 从 FgLink 派生（不再沿用旧值/等 record）。
+                    if (mgpu::fg::fg_link_valid(mgpu::fg::fg_link_open()) &&
+                        mgpu::fg::fg_link_open()->game_pid != 0u) {
+                        h.sync->fg_valid = mgpu::kDfFgFlagValid;
+                        h.sync->fg_enabled = (mgpu::host::host_fg_link_fg_on() &&
+                                              mgpu::host::host_fg_link_user_enabled()) ? 1u : 0u;
+                    }
+                    MemoryBarrier();
                     // ★ 33 握手（loop-driven）：这里只**算好基线参数**存进 HostCtx（cap 用 vcfg+overhead），
                     //   真正"落基线 + 发 hs_req + 等/重发 ack + ready_to_run 启动 FSM"由主循环
                     //   host_session_tick() 用 ConsumerSession 非阻塞驱动（不再是启动时阻塞 400ms）。
@@ -1251,27 +1460,40 @@ int host_init_overlay(HostCtx& h, HostInitParams& p, HostSetup& s) {
     s.click_through = (s.ct_mode != 0);
     s.layered_ct = (s.ct_mode == 1);
     fwd::hit_transparent = (s.ct_mode == 2);
+    // ★ 2026-12-22（WGC 遮挡 A/B，纯观测）：MGPU_HOST_NOTOPMOST=1 时不占 TOPMOST，
+    //   让游戏窗口盖住我们的覆盖窗（游戏窗口变成“可见”，不再被遮挡），用于验证
+    //   「PresentEnd→WGC capture ≈35ms 是否由遮挡引起」。默认关（行为不变）。
+    const bool s_notop = mgpu::env_flag_value(std::getenv("MGPU_HOST_NOTOPMOST"), false);
+    const LONG_PTR ex_common = WS_EX_TOOLWINDOW | (s_notop ? 0 : WS_EX_TOPMOST) | WS_EX_NOACTIVATE;
     SetWindowLongPtrW(h.win, GWL_EXSTYLE,
                       s.layered_ct
-                          ? (WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_TRANSPARENT |
-                             WS_EX_NOACTIVATE | WS_EX_LAYERED)
+                          ? (ex_common | WS_EX_TRANSPARENT | WS_EX_LAYERED)
                           : (s.click_through
-                                 ? (WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_TRANSPARENT |
-                                    WS_EX_NOACTIVATE)
-                                 : (WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE)));
+                                 ? (ex_common | WS_EX_TRANSPARENT)
+                                 : ex_common));
     if (s.layered_ct) { SetLayeredWindowAttributes(h.win, 0, 255, LWA_ALPHA); }
     std::printf("[host] input: vrr window is the input owner (forward layer -> game); "
                 "passthrough=%s\n",
                 (s.ct_mode == 1) ? "layered" : ((s.ct_mode == 2) ? "httransparent" : "off"));
     std::printf("[host] overlay exstyle=0x%08lX (LAYERED=0x80000 TRANSPARENT=0x20 NOACTIVATE=0x8000000)\n",
                 static_cast<unsigned long>(GetWindowLongPtrW(h.win, GWL_EXSTYLE)));
-    SetWindowPos(h.win, HWND_TOPMOST, s.mi.rcMonitor.left, s.mi.rcMonitor.top, s.mw, s.mh,
-                 SWP_FRAMECHANGED | SWP_NOACTIVATE | SWP_SHOWWINDOW);
-    ShowWindow(h.win, s.click_through ? SW_SHOWNOACTIVATE : SW_SHOW);
-    UpdateWindow(h.win);
+    if (s_notop) {
+        std::printf("[host] MGPU_HOST_NOTOPMOST=1 -> overlay sent to z-order BOTTOM (below the game window; "
+                    "the game window must be foreground to cover us)\n");
+    }
+    // ★ 2026-12-23（启动无白屏）：窗口保持隐藏，直到 stage_present 第一帧内容就绪时才
+    //   调用 host_show_overlay()。此前 HUD 区域会被一块未 Present 的空白覆盖层盖住 1~2s。
+    //   注意：这里仍做 SetWindowPos 设定 z-order/尺寸/样式，但**不带 SWP_SHOWWINDOW**。
+    h.overlay_noactivate = s.click_through;
+    SetWindowPos(h.win, s_notop ? HWND_BOTTOM : HWND_TOPMOST, s.mi.rcMonitor.left, s.mi.rcMonitor.top, s.mw, s.mh,
+                 SWP_FRAMECHANGED | SWP_NOACTIVATE);
+    if (!mgpu::env_flag_value(std::getenv("MGPU_AMD_FLIPMETER"), false)) {
+        std::printf("[host] overlay deferred: hidden until the first presented frame\n");
+    }
     // AMD 驱动级 flip meter **探测**（MGPU_AMD_FLIPMETER=1）：在窗口已 show 成全屏覆盖之后，
     //   于真实 swapchain 上试建 IAmdExtFlipMeter（flip metering 需"覆盖整屏/独立翻转"，隐藏窗口上建不了）。
     if (mgpu::env_flag_value(std::getenv("MGPU_AMD_FLIPMETER"), false)) {
+        host_show_overlay(h);   // flip-meter 探测需要全屏可见窗口
         mgpu::fg::AmdFlipMeter probe;
         IDXGISwapChain* probeSwap = (h.real_swap != nullptr) ? h.real_swap : h.swap.Get();
         if (probe.create(h.dev.Get(), probeSwap)) {
@@ -1321,13 +1543,68 @@ int host_init_overlay(HostCtx& h, HostInitParams& p, HostSetup& s) {
     return 0;
 }
 
+// ★ 2026-12-23（启动无白屏）：把延迟显示的覆盖窗在"第一帧内容已就绪、即将 Present"时 show。
+//   幂等；只改可见性/z-order，不改样式。
+void host_show_overlay(HostCtx& h) {
+    if (h.win_shown || h.win == nullptr) { return; }
+    h.win_shown = true;
+    const LONG_PTR ex = GetWindowLongPtrW(h.win, GWL_EXSTYLE);
+    const bool top = (ex & WS_EX_TOPMOST) != 0;
+    SetWindowPos(h.win, top ? HWND_TOPMOST : HWND_BOTTOM, 0, 0, 0, 0,
+                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    ShowWindow(h.win, h.overlay_noactivate ? SW_SHOWNOACTIVATE : SW_SHOW);
+    UpdateWindow(h.win);
+    std::printf("[host] overlay shown (first frame ready)\n");
+    std::fflush(stdout);
+    // ★ 2026-12-26（85 §15 / P3 增强）：首帧真的上屏 → W 发 EvPresentReady（真 present-ready 信号）
+    host_bus_notify_presented();
+}
+
 // host_init_capture —— 游戏窗口 + WGC 抓取 + 颜色桥
 int host_init_capture(HostCtx& h, HostInitParams& p, HostSetup& s) {
     // ------------------------------------------------- P1：游戏窗口 + 抓取 ----
     if (p.want_game) {
         std::printf("[host] source=game (exe=%ls): waiting for the window ...\n", p.exe());
+        // ★ 2026-12-24（P1-8 窗口选择）：显式 override（多开/多窗口时避免连错 producer supervisor）：
+        //   MGPU_GAME_HWND（十进制或 0x hex）优先；否则 MGPU_GAME_PID；否则 FgLink.game_pid；否则 exe 名。
+        static const HWND s_hw_override = [] {
+            const char* e = std::getenv("MGPU_GAME_HWND");
+            if (e == nullptr || e[0] == '\0') { return static_cast<HWND>(nullptr); }
+            const unsigned long long v = std::strtoull(e, nullptr, 0);
+            HWND hw = reinterpret_cast<HWND>(static_cast<uintptr_t>(v));
+            if (v != 0ull && IsWindow(hw)) {
+                std::printf("[host] window override MGPU_GAME_HWND=%p\n", static_cast<void*>(hw));
+                std::fflush(stdout);
+                return hw;
+            }
+            std::printf("[host] WARN MGPU_GAME_HWND=%s invalid -> ignore\n", e);
+            std::fflush(stdout);
+            return static_cast<HWND>(nullptr);
+        }();
+        static const uint32_t s_pid_override = [] {
+            const char* e = std::getenv("MGPU_GAME_PID");
+            return (e != nullptr && e[0] != '\0')
+                       ? static_cast<uint32_t>(std::strtoul(e, nullptr, 0)) : 0u;
+        }();
+        if (s_pid_override != 0u) {
+            std::printf("[host] window binding prefers MGPU_GAME_PID=%u\n",
+                        static_cast<unsigned>(s_pid_override));
+            std::fflush(stdout);
+        }
         for (int i = 0; i < 60 && h.game == nullptr; ++i) {   // 最多 ~30s
-            h.game = find_game_window(p.exe());
+            if (s_hw_override != nullptr) {
+                h.game = IsWindow(s_hw_override) ? s_hw_override : nullptr;
+            }
+            if (h.game == nullptr && s_pid_override != 0u) {
+                h.game = find_game_window_for_pid(s_pid_override);
+            }
+            // ★ 2026-12-24（窗口 ↔ producer supervisor 绑定）：优先按 FgGovernor 在 FgLink 登记的
+            //   game_pid 找它自己的窗口；没有 FgLink（旧路径/harness 无 governor）时退回 exe 名匹配。
+            if (h.game == nullptr) {
+                const uint32_t fgpid = host_fg_link_game_pid();
+                h.game = (fgpid != 0u) ? find_game_window_for_pid(fgpid) : nullptr;
+            }
+            if (h.game == nullptr) { h.game = find_game_window(p.exe()); }
             if (h.game == nullptr) { Sleep(500); }
         }
         if (h.game == nullptr) {
@@ -1345,6 +1622,13 @@ int host_init_capture(HostCtx& h, HostInitParams& p, HostSetup& s) {
             h.game_pid = gpid;
             std::printf("[host] input diag %s (game pid=%lu)\n",
                         h.input_diag ? "on" : "off", static_cast<unsigned long>(h.game_pid));
+            const uint32_t fgpid = host_fg_link_game_pid();
+            if (fgpid != 0u && gpid != 0u && static_cast<uint32_t>(gpid) != fgpid) {
+                std::printf("[host] WARN: selected window pid=%lu != FgLink game_pid=%u "
+                            "(producer supervisor mismatch; using exe fallback)\n",
+                            static_cast<unsigned long>(gpid), fgpid);
+                std::fflush(stdout);
+            }
         }
         // ---- 穿透模式：把游戏设为**前台** ----
         //   Raw Input/DirectInput 只认前台窗口；而"前台"无法用 z 序操作伪造（实测

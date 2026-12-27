@@ -30,6 +30,9 @@ struct PendingCopy {
     uint32_t packed;
     uint64_t hdr_bytes;
     ID3D12Resource* hdr_rb;
+    // ★ 2026-12-25（packed colour wire）：packed 帧实际字节上限（= 目标槽宽度）；0=不限。
+    //   packed 最坏情况（几乎不可压帧）可能比目标槽大一点 ⇒ 超了就不发布（避免 DMA 越界写）。
+    uint64_t max_bytes;
 };
 
 void bind_device(ID3D12Device* dev);
@@ -38,13 +41,15 @@ void bind_device(ID3D12Device* dev);
 void set_dma_copy(bool on);
 bool dma_copy();
 
-bool ensure_fr(int stream, uint64_t bytes);
-ID3D12Resource* fr(int stream);
+// ★ 2026-12-24：fr 专用 staging 支持 2 格环（ring = slot&1），使 MV/DP 编码与上一帧
+//   异步 DMA 读 staging 并行；非环调用默认 ring=0。
+bool ensure_fr(int stream, uint64_t bytes, int ring = 0);
+ID3D12Resource* fr(int stream, int ring = 0);
 
 bool add_copy(int stream, uint32_t slot, ID3D12Resource* dst, uint64_t bytes,
               ID3D12Resource* src);
 bool add_packed_copy(int stream, uint32_t slot, ID3D12Resource* dst, ID3D12Resource* src,
-                     uint64_t hdr_bytes, ID3D12Resource* hdr_rb);
+                     uint64_t hdr_bytes, ID3D12Resource* hdr_rb, uint64_t max_bytes = 0ull);
 uint32_t pending_count();
 const PendingCopy& pending(uint32_t i);
 PendingCopy& pending_mut(uint32_t i);

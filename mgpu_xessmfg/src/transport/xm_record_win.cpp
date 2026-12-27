@@ -19,6 +19,7 @@
 #include "mgpu_contract/mgpu_fg_api.h"
 #include "mgpu_contract/mgpu_producer_api.h"
 #include "mgpu/transport/xm_protocol.h"
+#include "mgpu/transport/fg_data_validity.h"   // ★ 2026-12-27（89 §2 / 90）：FG 数据有效性判定
 #include "mgpu/transport/xm_session.h"
 #include "mgpu/transport/xm_layout.h"
 #include "mgpu/transport/xm_marker.h"
@@ -57,17 +58,25 @@ using Microsoft::WRL::ComPtr;
 
 namespace xm_rec {
 
-// patch 几何 = **输出/面板尺寸**（13 §13.8）。优先用 backbuffer 的实际尺寸（那是
-// 面板尺寸、也是 P 的真身），其次 f->output_w/h，最后退回渲染尺寸。
+// patch 几何 = **输出/面板尺寸**（13 §13.8）。
+// ★ 2026-12-20（DLSS 质量/平衡档 patch 尺寸每帧抖动 → 反复重排槽）：
+//   DLSS 上采样档位下，游戏在部分 record 里把 BACKBUFFER 资源换成了渲染分辨率
+//   （2560x1440 / 2227x1253），另一些 record 仍是输出分辨率（3840x2160）⇒ 之前
+//   先取 bb->GetDesc() 作 patch 几何 ⇒ patch 尺寸在 4K↔2K 之间来回跳 ⇒
+//   `patch_changed` 每帧触发 re-layout（真机 226 次 size CHANGE，FG 彻底不可用）。
+//   输出尺寸 f->output_w/h 是稳定的（provider 按颜色/输出资源填），优先用它；
+//   bb 描述仅作兜底。
 void patch_dims_from_frame(const MgpuFgFrame* f, uint32_t rw, uint32_t rh,
                            uint32_t* out_w, uint32_t* out_h) {
-    uint32_t pw = 0, ph = 0;
-    if (auto* bb = static_cast<ID3D12Resource*>(f->stream[MGPU_FG_STREAM_BACKBUFFER].resource)) {
-        const D3D12_RESOURCE_DESC d = bb->GetDesc();
-        pw = static_cast<uint32_t>(d.Width);
-        ph = d.Height;
+    uint32_t pw = (f->output_w >= 64u) ? f->output_w : 0u;
+    uint32_t ph = (f->output_h >= 64u) ? f->output_h : 0u;
+    if (pw < 64u || ph < 64u) {
+        if (auto* bb = static_cast<ID3D12Resource*>(f->stream[MGPU_FG_STREAM_BACKBUFFER].resource)) {
+            const D3D12_RESOURCE_DESC d = bb->GetDesc();
+            pw = static_cast<uint32_t>(d.Width);
+            ph = d.Height;
+        }
     }
-    if (pw < 64u || ph < 64u) { pw = f->output_w; ph = f->output_h; }
     if (pw < 64u || ph < 64u) { pw = rw; ph = rh; }
     if (out_w != nullptr) { *out_w = pw; }
     if (out_h != nullptr) { *out_h = ph; }
@@ -76,7 +85,13 @@ void patch_dims_from_frame(const MgpuFgFrame* f, uint32_t rw, uint32_t rh,
 bool record_patch_on_title_list(ID3D12GraphicsCommandList* cl, uint32_t slot) {
     if (cl == nullptr || g_c == nullptr || g_dev == nullptr) { return false; }
     if (g_c->streams[xm::kStreamUi].slots == 0u || g_c->streams[xm::kStreamUi].codec == 0u) { return false; }
-    if (g_pending.bb == nullptr || g_pending.dh == nullptr) { return false; }
+    {
+        const char* e8 = std::getenv("MGPU_UI8");
+        const bool ui8 = (e8 != nullptr && e8[0] == '1');
+        if (!(ui8 && g_pending.ui != nullptr) && (g_pending.bb == nullptr || g_pending.dh == nullptr)) {
+            return false;
+        }
+    }
     if (g_pending.pw < 64u || g_pending.ph < 64u) { return false; }
     const uint32_t uslot = slot % g_c->streams[xm::kStreamUi].slots;
     ID3D12Resource* dst = g_slot[uslot].ui.Get();
@@ -91,6 +106,22 @@ bool record_patch_on_title_list(ID3D12GraphicsCommandList* cl, uint32_t slot) {
         t.Transition.StateAfter = b;
         cl->ResourceBarrier(1, &t);
     };
+    // ★★ 2026-12-28：游戏给了 UI（RGBA8，SL kBufferTypeUIColorAndAlpha）→ 直接把它编进 UI 槽
+    //   （XeFG uiMode=2 BACKBUFFER_UITEXTURE 用）；没有 UI 时回退老的 P-vs-H patch 合成。
+    {
+        const char* e8 = std::getenv("MGPU_UI8");
+        const bool ui8 = (e8 != nullptr && e8[0] == '1');
+        if (ui8 && g_pending.ui != nullptr &&
+            (mgpu::fg::xm::tx::impl_is_fr(xm::kStreamUi) ||
+             mgpu::fg::xm::tx::impl_is_fr_direct(xm::kStreamUi))) {
+            // ★ 2026-12-28（并行化实验）：不在这里（游戏自己的 list）编码 —— 会拖长游戏帧。
+            //   只登记待编码，真正的 encode 在 g_col_q 的 colour list 上做（等 g_frame_fence 后与渲染并行）。
+            (void)dst; (void)cl;
+            g_ui8_pending = true;
+            g_ui8_slot = uslot;
+            return true;
+        }
+    }
     bar(g_pending.bb, g_pending.bbs, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     bar(g_pending.dh, g_pending.dhs, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     const bool synth_ok = synth_patch(cl, g_pending.bb, g_pending.dh, nullptr,
@@ -113,6 +144,63 @@ bool record_patch_on_title_list(ID3D12GraphicsCommandList* cl, uint32_t slot) {
 
 void MGPU_FG_CALL on_record(const MgpuFgFrame* f, void* /*user*/) {
     if (f == nullptr) { return; }
+    // ★ 2026-12-23（re-layout UAF 根治）：与 re-layout 拆映射/槽互斥（可重入）。
+    TxLockGuard s_tx_lock;
+    // ★ 2026-12-23（切档崩溃修复）：与 api_present/present 钩子同护栏（会读写 g_c/g_slot；
+    //   re-layout 触发的 init 线程等所有在飞 record/present 退出后才拆旧槽/映射）。
+    TxInflightGuard s_inflight_guard;
+    if (static_cast<uint64_t>(GetTickCount64()) < g_fg_quiet_until_ms) {
+        g_pending.valid = false;
+        ++g_dbg_e_state;
+        return;
+    }
+    // ★ 2026-12-23（FG 态开关 consumer 架构）：
+    //   · gate=0（游戏 SetOptions(eOff)/菜单）时本帧不做记录（避免菜单期间产出 FG 数据）；
+    //     连续 30 次 Evaluate 仍称 gate=0 ⇒ 该标题的 SetOptions 信号陈旧，改以记录为准；
+    //   · 能走到 record 本身就是"FG 正在跑"的证据 → 把 DfSync.fg_enabled 置 1 并广播
+    //     （消费者不在/已关闭时也写，supervisor 据此重新拉起 consumer）。
+    {
+        static uint32_t s_gate0_n = 0;
+        const LONG gf = InterlockedCompareExchange(&g_game_fg, 0, 0);
+        // 2026-12-25 (Wuchang): SetOptions(eOff/eOn) flaps every few hundred ms; keep the FG
+        //   gate open for a grace window after it was last on so records are not dropped.
+        const uint64_t nowg = static_cast<uint64_t>(GetTickCount64());
+        static uint64_t s_last_on_ms = 0ull;
+        if (gf != 0) { s_last_on_ms = nowg; }
+        const bool gate_grace = (s_last_on_ms != 0ull) && (nowg <= s_last_on_ms + 1500ull);
+        if (gf == 0 && gate_grace) { InterlockedExchange(&g_game_fg, 1); }
+        if (gf == 0 && !gate_grace) {
+            if (++s_gate0_n < 30u) {
+                g_pending.valid = false;
+                ++g_dbg_e_state;
+                return;
+            }
+            s_gate0_n = 0;
+            InterlockedExchange(&g_game_fg, 1);
+            dbg("fg gate: record x30 while gate=0 -> switch to FG on");
+        } else {
+            s_gate0_n = 0;
+        }
+        if (g_sync != nullptr && g_sync->fg_valid == mgpu::kDfFgFlagValid &&
+            g_sync->fg_enabled == 0u) {
+            g_sync->fg_enabled = 1u;
+            ++g_sync->fg_epoch;
+            MemoryBarrier();
+        }
+    }
+    // ★ 2026-12-23（consumer 重启 → producer 重置）：新 consumer session（菜单关闭重开 consumer、
+    //   切档重启）→ 清 per-session 状态并在"非首次连接"时强制 re-layout（新 mapping/g_seq=1）。
+    //   必须在读取 g_slots_state 之前调用：on_relayout_request 把 state 置 0，下面走
+    //   `st == 0 -> start_slot_init(rw,rh,...)` 用本帧正确渲染尺寸重建。
+    if (xm_p::producer_epoch_sync()) {
+        dbg("xm: new worker epoch / session -> per-epoch reset (defer layout reset)");
+    }
+    (void)xm_p::producer_apply_pending_layout_reset();   // ★ 2026-12-24 P1-6：先拆旧布局，poll 只重建一次
+    if (xm_p::producer_layout_reset_pending()) {         // 旧会话资源尚未安全拆完 → 本帧不记录/poll
+        g_pending.valid = false;
+        ++g_dbg_e_state;
+        return;
+    }
     ++g_dbg_rec;
     // ★ 2026-12-14（传输协议）：记录路径也要应用协商（有些标题在没有 Present 时也记录）。
     mgpu::fg::xm::tx::poll(g_sync);
@@ -161,7 +249,17 @@ void MGPU_FG_CALL on_record(const MgpuFgFrame* f, void* /*user*/) {
     }
     auto* mv = static_cast<ID3D12Resource*>(f->stream[MGPU_FG_STREAM_MV].resource);
     auto* dp = static_cast<ID3D12Resource*>(f->stream[MGPU_FG_STREAM_DEPTH].resource);
-    if (mv == nullptr || dp == nullptr) { ++g_dbg_e_mv; return; }
+    if (mv == nullptr || dp == nullptr) {
+        ++g_dbg_e_mv;
+        g_pending.valid = false;
+        // ★ 2026-12-27（FG 数据有效性）：game FG 仍 ON 但本帧缺 MV/DP → 标 data-invalid
+        //   （本帧不发 full record，present hook 发 colour-only 1X 保活，会话/worker 不动）。
+        if (InterlockedCompareExchange(&g_game_fg, 0, 0) > 0) {
+            (void)data_note_invalid((mv == nullptr) ? mgpu::fg::data::kMvMissing
+                                                    : mgpu::fg::data::kDepthMissing);
+        }
+        return;
+    }
     if (g_dev == nullptr) {
         Microsoft::WRL::ComPtr<ID3D12Device> dv;
         if (SUCCEEDED(mv->GetDevice(IID_PPV_ARGS(&dv))) && dv) {
@@ -177,7 +275,14 @@ void MGPU_FG_CALL on_record(const MgpuFgFrame* f, void* /*user*/) {
     if (g_dev == nullptr) { ++g_dbg_e_dev; return; }
     const D3D12_RESOURCE_DESC md = mv->GetDesc();
     const D3D12_RESOURCE_DESC dd = dp->GetDesc();
-    if (md.Width != dd.Width || md.Height != dd.Height) { ++g_dbg_e_size; return; }
+    if (md.Width != dd.Width || md.Height != dd.Height) {
+        ++g_dbg_e_size;
+        g_pending.valid = false;
+        if (InterlockedCompareExchange(&g_game_fg, 0, 0) > 0) {
+            (void)data_note_invalid(mgpu::fg::data::kDimMismatch);
+        }
+        return;
+    }
     // canonical 码流的几何前提：源必须是 **32 bit/像素**（MV=R16G16_FLOAT，depth=R32/D32）。
     // 宽 depth（R32G8X24 / D32S8）要渲染卡上先做一次转换 pass —— 那属于"测完再开"的
     // 降级方案（13 §13.8），这里**直接声明不支持**，绝不把解不出来的码流发出去。
@@ -195,9 +300,24 @@ void MGPU_FG_CALL on_record(const MgpuFgFrame* f, void* /*user*/) {
             }
         };
         if (!px32(md.Format) || !px32(dd.Format)) {
+            // ★ 2026-12-27：打清楚到底是 MV 还是 depth 的格式不被 canonical codec 接受
+            //   （RT/Path Tracing/Ray Reconstruction 下 CP2077 会换格式；见 doc 95）。
+            char fb[192];
+            std::snprintf(fb, sizeof(fb),
+                          "record: unsupported source format mv=%ux%u fmt=%u depth=%ux%u fmt=%u (need 32bpp)",
+                          static_cast<unsigned>(md.Width), static_cast<unsigned>(md.Height),
+                          static_cast<unsigned>(md.Format),
+                          static_cast<unsigned>(dd.Width), static_cast<unsigned>(dd.Height),
+                          static_cast<unsigned>(dd.Format));
+            dbg(fb);
             declare_unsupported(xm::kXmUnsupportedCodecFmt);
             g_pending.valid = false;
             return;
+        }
+        // 之前因格式不支持置过 unsupported；格式恢复后清除，避免 control block 长期残留。
+        if (g_c != nullptr && g_c->unsupported != 0u) {
+            g_c->unsupported = 0u;
+            g_c->unsupported_reason = 0u;
         }
     }
     static int rn = 0;
@@ -254,37 +374,76 @@ void MGPU_FG_CALL on_record(const MgpuFgFrame* f, void* /*user*/) {
         if (us.width != 0u && us.height != 0u) { pw = us.width; ph = us.height; }
     }
     const bool render_changed = (rw != g_slw || rh != g_slh || md.Format != g_hmvf);
-    const bool patch_changed  = (pw != g_patch_w || ph != g_patch_h);
-    if (st == 2 && (render_changed || patch_changed)) {
-        // ★ 先判"变小"：那不是渲染尺寸变了，而是**另一个 NGX 特征**的记录上来了。
-        //   实测 CP2077 用 DLAA（渲染=输出=3840x2160）时会交替收到 2560x1440 的 MV
-        //   （=4K 的 DLSS-Quality 比例，来自 DLSS Ray Reconstruction/降噪那条链路）。
-        //   那种记录对 FG 无用（我们的 colour 是 4K），**绝不能用它重建槽** ——
-        //   否则每帧都触发 1GB 重排（历史：一局 175 次 + 与 publish 竞态导致崩溃）。
-        if (render_changed && rw <= g_slw && rh <= g_slh && md.Format == g_hmvf) {
-            static uint32_t small_n = 0;
-            ++small_n;
-            if (small_n <= 5 || (small_n % 500u) == 0u) {
-                char b[192];
-                std::snprintf(b, sizeof(b),
-                              "record: ignore %ux%u (slots at %ux%u) - other NGX feature, n=%u",
-                              rw, rh, g_slw, g_slh, small_n);
-                dbg(b);
+    // ★ 2026-12-20：只有 UI patch 流真的分配了槽（patch 参与传输/布局）时，patch 尺寸
+    //   变化才需要重排；当前 plan 的 ui slots=0（patch 未启用）⇒ patch 尺寸抖动
+    //   （DLSS 档位下 bb/hudless 尺寸交替）不应触发 re-layout。即使启用，几何也已按
+    //   f->output_w/h 归一（见 patch_dims_from_frame），不会再随渲染档位抖动。
+    const bool ui_patch_used = mgpu::fg::xm::tx::plan_ready() &&
+        mgpu::fg::xm::tx::spec(mgpu::fg::xm::kStreamUi).slots != 0u &&
+        !mgpu::fg::xm::stream_off(mgpu::fg::xm::tx::spec(mgpu::fg::xm::kStreamUi));
+    // ★ 2026-12-26（切换窗口「叠加帧」顺序修正）：输出(swapchain/面板)尺寸变化 ⇒ **立即**重排 ring。
+    //   原来 output 尺寸变化只有在 ui_patch_used=true 时才计入 patch_changed；stream 颜色 + UI off
+    //   （MGPU_OWN_UI_MODE=1 的常见组合）时缩小会被误判为「仅渲染档位缩小」→ 走 15 帧候选窗口；
+    //   窗口内 colour hook 会把新尺寸 colour 塞进旧代 ring（消费端 sink 还是旧尺寸 → 2K 叠 4K）。
+    //   输出尺寸变了就是游戏 swapchain 真换了尺寸，没有歧义 → 不等候选窗口。
+    const bool out_changed = (pw != g_patch_w || ph != g_patch_h);
+    const bool patch_changed  = ui_patch_used && out_changed;
+    // ★ 2026-12-19（动态尺寸）：缩小到新渲染分辨率（DLSS 质量/平衡档：2560x1440 /
+    //   2227x1253）也要重排槽。但 CP2077 在 DLAA 下可能偶尔插播其它 NGX 特征的小尺寸
+    //   记录（其它 NGX feature），所以"仅变小"需要连续 N 帧同尺寸才认定是真实档位切换；
+    //   同尺寸的正常记录会清零候选计数。输出/patch 尺寸变化或变大则立即重排。
+    static uint32_t s_cand_w = 0u, s_cand_h = 0u, s_cand_n = 0u;
+    if (st == 2 && (render_changed || patch_changed || out_changed)) {
+        const bool fmt_same = (md.Format == g_hmvf);
+        const bool shrink_only = render_changed && fmt_same &&
+                                 rw <= g_slw && rh <= g_slh && !patch_changed && !out_changed;
+        if (shrink_only) {
+            if (rw == s_cand_w && rh == s_cand_h) {
+                if (s_cand_n < 1000u) { ++s_cand_n; }
+            } else {
+                s_cand_w = rw; s_cand_h = rh; s_cand_n = 1u;
             }
-            // ★ 不要清 g_pending：同一游戏帧里我们可能已经收到过 4K 那份记录，
-            //   这一份只是同帧的另一个特征；清了就等于把这一帧整帧丢掉（消费者饿死）。
-            return;
+            constexpr uint32_t kSmallNeed = 15u;
+            if (s_cand_n < kSmallNeed) {
+                static uint32_t small_log = 0u;
+                ++small_log;
+                if (small_log <= 5u || (small_log % 500u) == 0u) {
+                    char b[192];
+                    std::snprintf(b, sizeof(b),
+                                  "record: size candidate %ux%u (slots at %ux%u) n=%u/%u",
+                                  rw, rh, g_slw, g_slh, s_cand_n, kSmallNeed);
+                    dbg(b);
+                }
+                // 不能清 g_pending：同一帧可能已收到 4K 那份记录；但也不能发布本帧
+                //（尺寸与槽不符）。持续处于其它模式时清掉过期状态（历史崩溃防护）。
+                const uint64_t now_ms = static_cast<uint64_t>(GetTickCount64());
+                if (g_last_pub_ms == 0ull || now_ms > g_last_pub_ms + 100ull) {
+                    g_pending.valid = false;
+                    g_pending.bb = nullptr;
+                    g_pending.dh = nullptr;
+                    g_rec_slot_valid = false;
+                    g_patch_on_title = false;
+                    g_patch_pending = false;
+                    g_cmd_open_pending = false;
+                }
+                return;
+            }
         }
-        // 只有**更大**的尺寸才是真的换了输出分辨率 -> 重建
+        s_cand_w = s_cand_h = 0u; s_cand_n = 0u;
         static uint32_t relayout_n = 0;
-        char b[224];
+        char b[256];
         std::snprintf(b, sizeof(b),
-                      "record: render size GROW %ux%u -> %ux%u (fmt %u->%u);"
+                      "record: size CHANGE %ux%u -> %ux%u (fmt %u->%u) patch %ux%u->%ux%u;"
                       " re-layout slots #%u (consumer reopens via anchor)",
                       g_slw, g_slh, rw, rh, (unsigned)g_hmvf, (unsigned)md.Format,
-                      ++relayout_n);
+                      g_patch_w, g_patch_h, pw, ph, ++relayout_n);
         dbg(b);
         g_pending.valid = false;
+        g_pending.bb = nullptr;
+        g_pending.dh = nullptr;
+        g_rec_slot_valid = false;
+        g_patch_on_title = false;
+        g_patch_pending = false;
         g_cmd_open_pending = false;
         // 异步按新尺寸重建槽/映射；期间停发记录（consumer 会回 1X）。
         if (InterlockedCompareExchange(&g_init_pending, 1, 0) == 0) {
@@ -293,6 +452,8 @@ void MGPU_FG_CALL on_record(const MgpuFgFrame* f, void* /*user*/) {
         }
         return;
     }
+    // 正常同尺寸记录：清零缩小候选（防其它 NGX 特征插播累积）。
+    s_cand_w = s_cand_h = 0u; s_cand_n = 0u;
     if (st == 0) {
         if (InterlockedCompareExchange(&g_init_pending, 1, 0) == 0) {
             InterlockedExchange(&g_slots_state, 1);
@@ -320,10 +481,15 @@ void MGPU_FG_CALL on_record(const MgpuFgFrame* f, void* /*user*/) {
         }
         return;
     }
+    // ★ 2026-12-23（76）：epoch 门控 —— worker 未 READY / 非 active epoch / 游戏 1X 时只建布局、
+    //   不录制拷贝（避免旧 epoch/未握手时写槽、发帧）。
+    if (!xm_p::producer_publish_allowed()) {
+        g_pending.valid = false;
+        return;
+    }
     g_pending.valid = true; g_pending.mv = mv; g_pending.dp = dp;
     g_pending.w = static_cast<uint32_t>(md.Width); g_pending.h = static_cast<uint32_t>(md.Height);
     g_pending.mvf = md.Format; g_pending.df = dd.Format;
-    g_mvs = to_state(f->stream[MGPU_FG_STREAM_MV].state);
     g_dps = to_state(f->stream[MGPU_FG_STREAM_DEPTH].state);
     // 诊断（13 §13.8）：patch 需要 P=backbuffer + H=hudless 同尺寸。这两条一次性日志
     // 直接回答"是没给 HUDLESS，还是尺寸对不上"（否则只能靠猜）。
@@ -363,10 +529,50 @@ void MGPU_FG_CALL on_record(const MgpuFgFrame* f, void* /*user*/) {
     g_pending.pw = pw; g_pending.ph = ph;
     g_pending.bb = static_cast<ID3D12Resource*>(f->stream[MGPU_FG_STREAM_BACKBUFFER].resource);
     g_pending.dh = static_cast<ID3D12Resource*>(f->stream[MGPU_FG_STREAM_HUDLESS].resource);
+    // ★ 2026-12-28：记录游戏给的 UI（UIColorAndAlpha）—— 后续给 XeFG uiMode=2 用；这里先计数/日志
+    g_pending.ui = static_cast<ID3D12Resource*>(f->stream[MGPU_FG_STREAM_UI_COLOR].resource);
+    if (g_pending.ui != nullptr) {
+        const D3D12_RESOURCE_DESC ud = g_pending.ui->GetDesc();
+        g_pending.uif = ud.Format;
+        g_pending.uis = to_state(f->stream[MGPU_FG_STREAM_UI_COLOR].state);
+        g_pending.uiw = static_cast<uint32_t>(ud.Width);
+        g_pending.uih = static_cast<uint32_t>(ud.Height);
+        static uint64_t s_ui_n = 0ull, s_ui_last = 0ull;
+        ++s_ui_n;
+        const uint64_t now_ms = static_cast<uint64_t>(GetTickCount64());
+        if (now_ms - s_ui_last >= 1000ull) {
+            s_ui_last = now_ms;
+            static bool told = false;
+            if (!told) {
+                told = true;
+                char b[192];
+                std::snprintf(b, sizeof(b), "ui: game UI stream present (%ux%u fmt=%u) n=%llu/s",
+                              g_pending.uiw, g_pending.uih, static_cast<unsigned>(g_pending.uif),
+                              static_cast<unsigned long long>(s_ui_n));
+                dbg(b);
+            }
+        }
+    }
     if (g_pending.bb != nullptr) {
         const D3D12_RESOURCE_DESC bd = g_pending.bb->GetDesc();
         g_pending.bbf = bd.Format;
         g_pending.bbs = to_state(f->stream[MGPU_FG_STREAM_BACKBUFFER].state);
+        // ★ 2026-12-20：P(backbuffer) 必须与 patch 几何（输出尺寸）一致才能做逐像素差；
+        //    DLSS 上采样档位下游戏偶尔把 bb 资源换成渲染尺寸（2560x1440/2227x1253）⇒
+        //    本帧不做 patch（不影响 MV/DP 传输/FG 主路径）。
+        if (static_cast<uint32_t>(bd.Width) != pw || static_cast<uint32_t>(bd.Height) != ph) {
+            static uint32_t s_bbmm = 0u;
+            if (s_bbmm < 3u) {
+                ++s_bbmm;
+                char b[192];
+                std::snprintf(b, sizeof(b),
+                              "patch: backbuffer %ux%u != P %ux%u -> patch off this frame%s",
+                              static_cast<unsigned>(bd.Width), static_cast<unsigned>(bd.Height),
+                              pw, ph, (s_bbmm == 3u) ? " (further suppressed)" : "");
+                dbg(b);
+            }
+            g_pending.bb = nullptr;
+        }
     }
     if (g_pending.dh != nullptr) {
         const D3D12_RESOURCE_DESC hd = g_pending.dh->GetDesc();
@@ -386,37 +592,24 @@ void MGPU_FG_CALL on_record(const MgpuFgFrame* f, void* /*user*/) {
             }
             g_pending.dh = nullptr;
         } else {
-            // ★ 缓存的是"我们 AddRef 住的"指针：游戏销毁/重建纹理时旧对象仍活着（不会悬空），
-            //   但我们会用 desc 校验它还是不是同一块几何（见下面的兜底分支）。
-            if (g_last_hudless != g_pending.dh) {
-                if (g_last_hudless != nullptr) { g_last_hudless->Release(); }
-                g_pending.dh->AddRef();
-                g_last_hudless = g_pending.dh;
+            // 2026-12-25 (Wuchang Win+Tab root cause + UI scheme retired):
+            //   On Wuchang HUDlessColor IS the swapchain backbuffer (and the SL lane publishes
+            //   HUDless as colour -> bb == dh). The old code AddRef'd it into g_last_hudless
+            //   and held that reference across frames => DXGI ResizeBuffers (Win+Tab / mode
+            //   change) always returned DXGI_ERROR_INVALID_CALL, then Present DEVICE_REMOVED.
+            //   UI composition (H' = P/H support-domain patch) is not worth its cost in the
+            //   dual-GPU pipeline: default MGPU_UI_OFF=1 (ui slots = 0) and retired here.
+            //   Never cache / AddRef HUDless; drop any previous cached reference.
+            if (g_last_hudless != nullptr) {
+                g_last_hudless->Release();
+                g_last_hudless = nullptr;
             }
-            g_last_hudless_ms = GetTickCount64();
-            g_last_hudless_state = g_pending.dhs;   // 上次**记录声明**的状态（我们自己会还原它）
+            g_last_hudless_ms = 0ull;
         }
     } else if (g_last_hudless != nullptr) {
-        // 另一条车道（NGX）的记录没带 HUDless：沿用最近一次（稳定快照）
-        //   ① 只接受 ≤50 ms（≈2 帧）的快照：H 与 P 不同帧时 |P−H| 会把运动边缘整片标成
-        //      support ⇒ 那些像素被换成上采样的旧 H ⇒ 拖影（这是 H 车道唯一会"整帧变软"
-        //      的入口，必须收紧）。
-        //   ② 几何必须与 P 一致，否则 H 与 P 不是同一张画面。
-        const ULONGLONG age = GetTickCount64() - g_last_hudless_ms;
-        const D3D12_RESOURCE_DESC ld = g_last_hudless->GetDesc();
-        if (age <= 50ull && static_cast<uint32_t>(ld.Width) == pw &&
-            static_cast<uint32_t>(ld.Height) == ph) {
-            g_pending.dh   = g_last_hudless;
-            g_pending.dhf  = ld.Format;                 // ★ 真实格式（不再写死 R10）
-            g_pending.dhs  = g_last_hudless_state;      // ★ 不猜状态
-            ++g_h_stale_uses;
-            ++g_m.h_stale_use;
-            g_h_stale_age_ms = static_cast<uint32_t>(age);
-        } else {
-            ++g_h_stale_drops;
-            ++g_m.h_stale_drop;
-            g_pending.dh = nullptr;   // 旧 H 不可信 -> 本帧不出 H（消费端保留 present）
-        }
+        // no cross-frame reuse of an old H any more (UI scheme retired); release old ref
+        g_last_hudless->Release();
+        g_last_hudless = nullptr;
     }
 
     // ---- A（13 §13.8）：patch 记录在**游戏自己的 open list** 上 ----
@@ -440,11 +633,13 @@ void MGPU_FG_CALL on_record(const MgpuFgFrame* f, void* /*user*/) {
     }();
     if (!g_rec_slot_valid && (g_psess_engage || title_patch_ok) &&
         g_transport == kTransportCodec &&
-        g_ui_patch && g_bisect != 1 && (f->flags & MGPU_FG_FRAME_CMD_OPEN) != 0 &&
+        g_bisect != 1 && (f->flags & MGPU_FG_FRAME_CMD_OPEN) != 0 &&
         f->cmd_list != nullptr && g_c != nullptr &&
         g_c->streams[xm::kStreamUi].slots != 0u &&
         g_pending.pw != 0u && g_pending.ph != 0u &&
-        g_pending.bb != nullptr && g_pending.dh != nullptr) {
+        ((([]{ const char* e = std::getenv("MGPU_UI8"); return e != nullptr && e[0] == '1'; })() &&
+          g_pending.ui != nullptr) ||
+         (g_pending.bb != nullptr && g_pending.dh != nullptr))) {
         uint32_t slot = 0;
         const uint64_t t_ui0 = qpc_us_now();
         const bool ui_ok = xm::pick_slot(*g_c, g_seq, slot) &&
@@ -484,6 +679,16 @@ void MGPU_FG_CALL on_record(const MgpuFgFrame* f, void* /*user*/) {
     g_meta.render_h = f->render_h ? f->render_h : rh;
     g_meta.output_w = f->output_w ? f->output_w : pw;
     g_meta.output_h = f->output_h ? f->output_h : ph;
+    // v5 插值 rect：HUDless 流逻辑尺寸（SL tag.extent；dlssg_provider 已把 stream[HUDLESS]
+    // 的宽高改成 extent 尺寸）。无 HUDless 资源 → 0，消费端按全屏处理。
+    {
+        const uint32_t hw = f->stream[MGPU_FG_STREAM_HUDLESS].width;
+        const uint32_t hh = f->stream[MGPU_FG_STREAM_HUDLESS].height;
+        if (f->stream[MGPU_FG_STREAM_HUDLESS].resource != nullptr && hw >= 8u && hh >= 8u) {
+            g_meta.interp_w = hw;
+            g_meta.interp_h = hh;
+        }
+    }
     g_meta.frame_key = f->seq; g_meta.qpc_ms = f->frame_qpc_ms;
     // ★ 2026-12-19：逐流帧号（与 pres_key 同为发布序号域）；必须在 memset 之后写
     g_meta.rec_key_mv = g_seq;
@@ -499,12 +704,25 @@ void MGPU_FG_CALL on_record(const MgpuFgFrame* f, void* /*user*/) {
     g_meta.mv_scale_x = f->mv_scale_x ? f->mv_scale_x : 1.0f;
     g_meta.mv_scale_y = f->mv_scale_y ? f->mv_scale_y : 1.0f;
     {
-        static int told_mvs = 0;
-        if (told_mvs < 2) { ++told_mvs;
-            char mb[160];
-            std::snprintf(mb, sizeof(mb), "record: mv_scale f->=(%.3f,%.3f) g_meta=(%.3f,%.3f)",
+        // ★ 2026-12-20：mv_scale / render_w / output_w 变化时打印（DLSS 档位切换后两条 lane
+        //   可能给出不同的 output/mv_scale —— 用于核对 upscaling 档下归一化是否正确）。
+        static float s_msx = -1.0f, s_msy = -1.0f;
+        static uint32_t s_rw = 0u, s_rh = 0u, s_ow = 0u, s_oh = 0u;
+        static uint64_t s_last_ms = 0ull;
+        const uint64_t nowm = GetTickCount64();
+        const bool changed = (g_meta.mv_scale_x != s_msx || g_meta.mv_scale_y != s_msy ||
+                              f->render_w != s_rw || f->render_h != s_rh ||
+                              f->output_w != s_ow || f->output_h != s_oh);
+        if (changed && nowm - s_last_ms >= 500ull) {
+            s_last_ms = nowm;
+            s_msx = g_meta.mv_scale_x; s_msy = g_meta.mv_scale_y;
+            s_rw = f->render_w; s_rh = f->render_h; s_ow = f->output_w; s_oh = f->output_h;
+            char mb[224];
+            std::snprintf(mb, sizeof(mb),
+                          "record: meta f->mv=(%.3f,%.3f) render=%ux%u output=%ux%u mv=%ux%u",
                           static_cast<double>(f->mv_scale_x), static_cast<double>(f->mv_scale_y),
-                          static_cast<double>(g_meta.mv_scale_x), static_cast<double>(g_meta.mv_scale_y));
+                          f->render_w, f->render_h, f->output_w, f->output_h,
+                          rw, rh);
             dbg(mb);
         }
     }
@@ -529,7 +747,7 @@ void MGPU_FG_CALL on_record(const MgpuFgFrame* f, void* /*user*/) {
     if (f->flags & MGPU_FG_FRAME_DEPTH_INVERTED) { fl |= xm::kFrameDepthInverted; }
     if (f->flags & MGPU_FG_FRAME_MV_ACTIVE)      { fl |= xm::kFrameMvActive; }
     if (f->flags & MGPU_FG_FRAME_MV_JITTERED)    { fl |= xm::kFrameMvJittered; }
-    if (f->flags & MGPU_FG_FRAME_HI_RES_MV)      { fl |= xm::kFrameHiResMv; }
+    if (f->flags & (MGPU_FG_FRAME_HI_RES_MV | MGPU_FG_FRAME_MV_DILATED)) { fl |= xm::kFrameHiResMv; }
     if (f->flags & MGPU_FG_FRAME_HAS_CAMERA)     { fl |= xm::kFrameHasCamera; }
     if (f->flags & MGPU_FG_FRAME_HAS_MATRIX)     { fl |= xm::kFrameHasMatrix; }
     if (f->flags & MGPU_FG_FRAME_RESET_HISTORY)  { fl |= xm::kFrameResetHistory; }
@@ -550,6 +768,33 @@ void MGPU_FG_CALL on_record(const MgpuFgFrame* f, void* /*user*/) {
     }
     g_ft.frame_id  = static_cast<uint32_t>(g_seq & 0xFFFull);
     g_meta.frame_id = g_ft.frame_id;      // 与 marker 同源；发布时不再改
+    // ★ 2026-12-20（切档后“供给源”诊断）：_pad_v4 记录本记录来自哪条 lane
+    //   （f->generation: 1=SL tag lane / 2=NGX Evaluate lane）；同一游戏帧（同一 g_seq）
+    //   若来自两条 lane 的两次 record，说明两条 lane 的 MV/DP/颜色缓冲都可能在写 g_pending，
+    //   最终发布的是最后那一笔 —— 用日志核对谁赢了。
+    g_meta._pad_v4 = static_cast<uint32_t>(f->generation);
+    {
+        static uint64_t s_prev_gseq = 0ull;
+        static uint32_t s_prev_lane = 0u;
+        static const void* s_prev_mv = nullptr;
+        static uint32_t s_n = 0u, s_logged = 0u;
+        const uint32_t lane = static_cast<uint32_t>(f->generation);
+        if (g_seq == s_prev_gseq) {
+            ++s_n;
+            if (s_logged < 8u || (s_n % 500u) == 0u) {
+                ++s_logged;
+                char b2[224];
+                std::snprintf(b2, sizeof(b2),
+                    "record: same-frame 2nd record g_seq=%llu lane=%u (prev_lane=%u)"
+                    " prev_mv=%p new_mv=%p output=%ux%u mv=%ux%u n=%u\n",
+                    static_cast<unsigned long long>(g_seq), lane, s_prev_lane,
+                    const_cast<void*>(s_prev_mv), static_cast<void*>(mv),
+                    f->output_w, f->output_h, rw, rh, s_n);
+                dbg(b2);
+            }
+        }
+        s_prev_gseq = g_seq; s_prev_lane = lane; s_prev_mv = static_cast<const void*>(mv);
+    }
 
     // P2-8：相机（SL 代理写进跨 DLL 块）；没有相机就不动记录。
     if (open_camera() && g_cam != nullptr && g_cam->valid != 0u) {
@@ -557,9 +802,135 @@ void MGPU_FG_CALL on_record(const MgpuFgFrame* f, void* /*user*/) {
         static int cn = 0;
         if (cn < 3) { ++cn; dbg("camera: filled from sl block"); }
     }
+    // ★ v6：Streamline 原始输入快照（未加工 sl::Constants + tag 元数据）随帧元数据下发，
+    //   消费端 dump 成 frame.bin.sl_raw 供复现台离线对照（seqlock 读，撕裂则重试）。
+    {
+        g_meta.sl_raw = mgpu::fg::SlRawSnapshot{};
+        if (open_slraw() && g_slraw != nullptr) {
+            mgpu::fg::SlRawSnapshot tmp{};
+            for (int k = 0; k < 4; ++k) {
+                const uint32_t s1 = g_slraw->seq;
+                MemoryBarrier();
+                std::memcpy(&tmp, g_slraw, sizeof(tmp));
+                MemoryBarrier();
+                const uint32_t s2 = g_slraw->seq;
+                if (s1 == s2 && (s1 & 1u) == 0u) { break; }
+            }
+            if (tmp.magic == mgpu::fg::kSlRawMagic && tmp.version == mgpu::fg::kSlRawVersion &&
+                tmp.valid != 0u) {
+                g_meta.sl_raw = tmp;
+                static int srn = 0;
+                if (srn < 2) {
+                    ++srn;
+                    char b[192];
+                    std::snprintf(b, sizeof(b),
+                                  "slraw: valid=0x%X engine=%d tags=0x%X seq=%u structVer=%u",
+                                  tmp.valid, tmp.engine, tmp.tag_mask, tmp.seq,
+                                  tmp.sl_struct_version);
+                    dbg(b);
+                }
+            }
+        }
+    }
+
+    // ★ 2026-12-27（docs/rewrite/89 §2 / 90：FG 数据有效性）：
+    //   producer 逐帧权威判定（colour/MV/DP 新鲜 + 尺寸/格式 + camera/consts + enc）。
+    //   任一不满足 → 本帧不发 full record（g_pending.valid=false），由 present hook 发
+    //   kFrameColourOnly | kFrameDataInvalid + reason 的 1X 真帧保活；game FG 仍 ON 时
+    //   不触发 EvStreamPause/teardown。总开关（回退）：MGPU_FG_DATA_VALIDATE=0。
+    {
+        mgpu::fg::data::ProducerFrameFacts vf{};
+        vf.seq = f->seq;
+        vf.last_seq = g_data_last_tag_seq;
+        vf.frame_qpc_ms = f->frame_qpc_ms;
+        vf.last_frame_qpc_ms = g_data_last_tag_qpc_ms;
+        vf.gseq = g_seq;
+        vf.last_gseq = g_data_last_gseq;
+        vf.has_last_valid = g_data_have_last_valid;
+        vf.mv_present = (mv != nullptr && rw != 0u && rh != 0u);
+        vf.dp_present = (dp != nullptr && dd.Width != 0u && dd.Height != 0u);
+        vf.mv_suspect = (f->flags & MGPU_FG_FRAME_MV_SUSPECT) != 0u;
+        vf.mv_w = rw; vf.mv_h = rh;
+        vf.dp_w = static_cast<uint32_t>(dd.Width);
+        vf.dp_h = static_cast<uint32_t>(dd.Height);
+        vf.decl_mv_w = f->stream[MGPU_FG_STREAM_MV].width;
+        vf.decl_mv_h = f->stream[MGPU_FG_STREAM_MV].height;
+        // SL tag.extent 可与资源 desc 合法不同（proxy 把 render_w 设为 tag.extent）：
+        // 只有当 render 声明 == 实际 MV 尺寸时才强制 stream[MV] 声明尺寸一致。
+        vf.enforce_decl_dims =
+            (f->render_w == 0u || f->render_w == rw) &&
+            (f->render_h == 0u || f->render_h == rh);
+        // 相机来源：标题 flags 或 SL 块填充的相机基向量（Wuchang 的 HAS_CAMERA flag
+        //   不置位，但 g_cam/sl 块实际给了有效相机 → 不应标成 camera_fallback）。
+        const bool cam_basis = (g_meta.camera_right[0] != 0.0f || g_meta.camera_right[1] != 0.0f ||
+                                g_meta.camera_right[2] != 0.0f || g_meta.camera_up[0] != 0.0f ||
+                                g_meta.camera_up[1] != 0.0f || g_meta.camera_up[2] != 0.0f ||
+                                g_meta.camera_fwd[0] != 0.0f || g_meta.camera_fwd[1] != 0.0f ||
+                                g_meta.camera_fwd[2] != 0.0f);
+        // ★ 2026-12-27：fill_camera_frame() 只把 view_to_clip/投影矩阵写进 g_meta（并置
+        //   g_meta.flags 的 HAS_CAMERA/HAS_MATRIX），**不填 camera_right/up/fwd 三轴**。
+        //   原判据只看输入 f->flags ⇒ 全帧误标 kFrameCameraFallback；但若把 g_meta 的
+        //   HAS_CAMERA 也当三轴有效，则三轴为 0 会被判 camera_invalid（DataHold1X 全程 1X）。
+        //   正确做法：三轴相机仍只认输入 flags/cam_basis；g_meta 只贡献“矩阵有效”。
+        const uint32_t meta_cam_flags = g_meta.flags & xm::kFrameHasMatrix;
+        // ★ 2026-12-27（PBZ 复现台踩到）：harness/标题可能只置 HAS_CAMERA flag 但三轴为 0
+        //   （相机信息走矩阵）→ 若按 flag 判定，cam_ok 的三轴非退化检查会失败 ⇒ 全程
+        //   camera_invalid ⇒ DataHold1X（复现台无法验插值）。改为三轴实际存在（cam_basis）
+        //   才算 has_camera；只有 flag 没三轴时交给 has_matrix（有矩阵仍有效），否则 fallback。
+        vf.has_camera = cam_basis;
+        vf.has_matrix = ((f->flags & MGPU_FG_FRAME_HAS_MATRIX) != 0u) ||
+                        (meta_cam_flags != 0u);
+        bool cam_ok = true;
+        if (vf.has_camera) {
+            const float rx = g_meta.camera_right[0], ry = g_meta.camera_right[1], rz = g_meta.camera_right[2];
+            const float ux = g_meta.camera_up[0],    uy = g_meta.camera_up[1],    uz = g_meta.camera_up[2];
+            const float fx = g_meta.camera_fwd[0],   fy = g_meta.camera_fwd[1],   fz = g_meta.camera_fwd[2];
+            const float px = g_meta.camera_pos[0],   py = g_meta.camera_pos[1],   pz = g_meta.camera_pos[2];
+            cam_ok = std::isfinite(rx) && std::isfinite(ry) && std::isfinite(rz) &&
+                     std::isfinite(ux) && std::isfinite(uy) && std::isfinite(uz) &&
+                     std::isfinite(fx) && std::isfinite(fy) && std::isfinite(fz) &&
+                     std::isfinite(px) && std::isfinite(py) && std::isfinite(pz);
+            const float r2 = rx * rx + ry * ry + rz * rz;
+            const float u2 = ux * ux + uy * uy + uz * uz;
+            const float f2 = fx * fx + fy * fy + fz * fz;
+            if (!(r2 > 1e-12f) || !(u2 > 1e-12f) || !(f2 > 1e-12f)) { cam_ok = false; }
+        }
+        if (vf.has_matrix) {
+            for (unsigned mi = 0u; mi < 16u && cam_ok; ++mi) {
+                if (!std::isfinite(g_meta.view_to_clip[mi])) { cam_ok = false; }
+            }
+        }
+        vf.camera_finite = cam_ok;
+        // colour 新鲜度由 api_present 的 stream 硬门单独校验（本帧颜色槽未写入会整帧丢弃）。
+        vf.colour_fresh = true;
+        vf.enc_ok = true;   // 编码失败由 api_present/submit_streams 侧记 kEncFail
+        static const bool s_data_validate = [] {
+            const char* e = std::getenv("MGPU_FG_DATA_VALIDATE");
+            return !(e != nullptr && e[0] == '0');
+        }();
+        const auto verdict = mgpu::fg::data::producer_evaluate(vf);
+        if (s_data_validate && !verdict.valid) {
+            (void)xm_p::data_note_invalid(verdict.reason);
+            g_pending.valid = false;
+            return;
+        }
+        if (verdict.camera_fallback) {
+            g_meta.flags |= xm::kFrameCameraFallback;
+        }
+        // 更新「上一次有效帧」追踪（同一发布帧的第二条 lane 不重复计 valid）。
+        if (!g_data_have_last_valid || g_seq != g_data_last_gseq) {
+            xm_p::data_note_valid();
+        }
+        g_data_last_tag_seq = f->seq;
+        g_data_last_tag_qpc_ms = f->frame_qpc_ms;
+        g_data_last_gseq = g_seq;
+        g_data_have_last_valid = true;
+    }
 
     // P2-2：marker 盖章（MGPU_MARKER=1；只在 Evaluate 的 open list、格式支持时）。
-    if (g_marker_on && g_dev != nullptr) {
+    // ★ 2026-12-23：stream 颜色协议颜色与 MV/DP 同槽同 fence，配对不用 marker 盖章；
+    //   提前跳过整个块，避免每帧做 marker_ready/打印等无效检查（MGPU_MARKER=1 也无收益）。
+    if (g_marker_on && g_dev != nullptr && mgpu::fg::xm::tx::colour_tx_allow_marker()) {
         if (!mgpu::fg::marker_ready()) { (void)mgpu::fg::marker_init(g_dev); }
         auto* bb = static_cast<ID3D12Resource*>(f->stream[MGPU_FG_STREAM_BACKBUFFER].resource);
         const uint32_t bb_fmt = f->stream[MGPU_FG_STREAM_BACKBUFFER].format;

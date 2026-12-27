@@ -18,10 +18,9 @@ namespace {
 
 ID3D12Device* g_dev = nullptr;
 
-// ★ 2026-12-16：stream 索引扩到 3（0=MV 1=Depth 2=Colour 流）：
-//   fr 专用 staging 仍只有 mv/dp（[0..1]）；raw staging 需要 colour 第三格。
-Microsoft::WRL::ComPtr<ID3D12Resource> g_fr[2];
-uint64_t g_fr_bytes[2] = { 0ull, 0ull };
+// ★ 2026-12-24：fr 专用 staging = 2 stream × 2 环（idx = stream*2 + ring）。
+Microsoft::WRL::ComPtr<ID3D12Resource> g_fr[4];
+uint64_t g_fr_bytes[4] = { 0ull, 0ull, 0ull, 0ull };
 
 // ★ 2026-12-14（raw via buffer）：raw 流的私有 staging（纹理 -> buffer -> DMA -> 共享槽）
 //   ★ 2026-12-16：g_raw[2] = 颜色流（kStreamColour）
@@ -60,18 +59,20 @@ void bind_device(ID3D12Device* dev) { g_dev = dev; }
 void set_dma_copy(bool on) { g_dma_copy = on; }
 bool dma_copy() { return g_dma_copy; }
 
-bool ensure_fr(int stream, uint64_t bytes) {
-    if (stream < 0 || stream > 1) { return false; }
-    if (g_fr[stream] != nullptr && g_fr_bytes[stream] >= bytes) { return true; }
+bool ensure_fr(int stream, uint64_t bytes, int ring) {
+    if (stream < 0 || stream > 1 || ring < 0 || ring > 1) { return false; }
+    const int idx = stream * 2 + ring;
+    if (g_fr[idx] != nullptr && g_fr_bytes[idx] >= bytes) { return true; }
     ID3D12Resource* raw = nullptr;
     if (!create_buf(bytes, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, &raw)) { return false; }
-    g_fr[stream].Attach(raw);
-    g_fr_bytes[stream] = (bytes + 65535ull) & ~65535ull;
+    g_fr[idx].Attach(raw);
+    g_fr_bytes[idx] = (bytes + 65535ull) & ~65535ull;
     return true;
 }
 
-ID3D12Resource* fr(int stream) {
-    return (stream >= 0 && stream <= 1) ? g_fr[stream].Get() : nullptr;
+ID3D12Resource* fr(int stream, int ring) {
+    if (stream < 0 || stream > 1 || ring < 0 || ring > 1) { return nullptr; }
+    return g_fr[stream * 2 + ring].Get();
 }
 
 bool add_copy(int stream, uint32_t slot, ID3D12Resource* dst, uint64_t bytes,
@@ -79,16 +80,16 @@ bool add_copy(int stream, uint32_t slot, ID3D12Resource* dst, uint64_t bytes,
     if (g_pc_n >= 8u || dst == nullptr) { return false; }
     PendingCopy& pc = g_pc[g_pc_n++];
     pc.stream = stream; pc.slot = slot; pc.dst = dst; pc.bytes = bytes; pc.src = src;
-    pc.packed = 0u; pc.hdr_bytes = 0ull; pc.hdr_rb = nullptr;
+    pc.packed = 0u; pc.hdr_bytes = 0ull; pc.hdr_rb = nullptr; pc.max_bytes = 0ull;
     return true;
 }
 
 bool add_packed_copy(int stream, uint32_t slot, ID3D12Resource* dst, ID3D12Resource* src,
-                     uint64_t hdr_bytes, ID3D12Resource* hdr_rb) {
+                     uint64_t hdr_bytes, ID3D12Resource* hdr_rb, uint64_t max_bytes) {
     if (g_pc_n >= 8u || dst == nullptr || hdr_rb == nullptr) { return false; }
     PendingCopy& pc = g_pc[g_pc_n++];
     pc.stream = stream; pc.slot = slot; pc.dst = dst; pc.bytes = 0ull; pc.src = src;
-    pc.packed = 1u; pc.hdr_bytes = hdr_bytes; pc.hdr_rb = hdr_rb;
+    pc.packed = 1u; pc.hdr_bytes = hdr_bytes; pc.hdr_rb = hdr_rb; pc.max_bytes = max_bytes;
     return true;
 }
 
@@ -112,8 +113,7 @@ ID3D12Resource* ensure_raw(int stream, uint64_t bytes) {
 }
 
 void release_all() {
-    g_fr[0].Reset(); g_fr[1].Reset();
-    g_fr_bytes[0] = 0ull; g_fr_bytes[1] = 0ull;
+    for (int i = 0; i < 4; ++i) { g_fr[i].Reset(); g_fr_bytes[i] = 0ull; }
     for (int i = 0; i < 5; ++i) { g_raw[i].Reset(); g_raw_bytes[i] = 0ull; }
     g_pc_n = 0u;
 }

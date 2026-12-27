@@ -12,6 +12,8 @@
 #include "mgpu/shim/dlssg_sink.h"
 #include "mgpu/runtime/fg_api.h"
 #include "mgpu/runtime/producer_loader.h"
+#include "mgpu/runtime/fg_governor.h"   // ★ 2026-12-24（P2）：Shutdown 清 FgLink
+#include "mgpu/shim/shim_ini_win.h"   // env 缺失时回退 exe 同目录 mgpu_shim.ini
 
 #ifndef MGPU_LEGACY_MVRING
 #define MGPU_LEGACY_MVRING 0
@@ -20,10 +22,14 @@
 #ifdef _WIN32
 #include <d3d12.h>
 #include <cmath>
+#include <atomic>
 
 // sl_proxy_win.cpp（同 DLL）：当前 SL 常数（jitter / mvecScale）
 extern "C" void mgpu_sl_constants_get(float*, float*, float*, float*);
 extern "C" uint32_t mgpu_sl_flags_get();
+// sl_proxy_win.cpp（同 DLL）：NGX/upscaler 车道用——宽深度转 R32_FLOAT + 裁到共同尺寸
+extern "C" void* mgpu_shim_unify_tex(void* cmd, void* res, unsigned res_state,
+                                     unsigned sw, unsigned sh, unsigned tw, unsigned th, int is_depth);
 #include <nvsdk_ngx_defs.h>
 #include <nvsdk_ngx_defs_dlssg.h>
 #include <nvsdk_ngx_params.h>
@@ -55,9 +61,7 @@ void seed_caps(NgxParameter& p) {
     p.Set(NVSDK_NGX_Parameter_FrameInterpolation_Available, 1u);
     // DLSS-G 倍率上限：默认 1 = 2x（1 张插值帧）；`MGPU_FG_MULTIFRAME` 可改（0 = 试 1:1）。
     {
-        const char* e = std::getenv("MGPU_FG_MULTIFRAME");
-        const unsigned v = (e != nullptr && e[0] != '\0')
-                               ? static_cast<unsigned>(std::atoi(e)) : 1u;
+        const unsigned v = static_cast<unsigned>(mgpu::shimini::cfg_int("MGPU_FG_MULTIFRAME", 1));
         p.Set(NVSDK_NGX_DLSSG_Parameter_MultiFrameCountMax, v);
     }
     p.Set(NVSDK_NGX_Parameter_FrameGeneration_FeatureInitResult, ok);
@@ -161,10 +165,7 @@ void fill_fg_outputs(ID3D12GraphicsCommandList* cl, const NVSDK_NGX_Parameter* p
     // WriteOutputInterp 默认 **0**（= lock_frame 的默认）：那条 keep-alive 拷贝
     //   是给“真 DLSS-G 插件以为有人产出”用的；双卡/tag lane 下只是白烧 33MB/帧。
     //   `MGPU_WRITE_OUTPUT_INTERP=1` 可恢复。
-    static const bool write_interp = [] {
-        const char* e = std::getenv("MGPU_WRITE_OUTPUT_INTERP");
-        return e != nullptr && e[0] == '1';
-    }();
+    static const bool write_interp = mgpu::shimini::cfg_int("MGPU_WRITE_OUTPUT_INTERP", 0) == 1;
     if (interp != nullptr && write_interp) {
         copy_common(cl, src, interp);
         static bool told2 = false;
@@ -181,16 +182,17 @@ void mgpu_publish_eval(const mgpu::fg::DlssgEvalInput& in) {
         static const void* l_mv = nullptr;
         static const void* l_dp = nullptr;
         static const void* l_cb = nullptr;
+        static const void* l_ui = nullptr;   // ★ 2026-12-28：带 UI 的补发不算重复
         static int l_jx = 0, l_jy = 0;
         static unsigned long long l_ms = 0ull;
         const int jx = static_cast<int>(in.jitter_x * 1000.0f);
         const int jy = static_cast<int>(in.jitter_y * 1000.0f);
         const unsigned long long now = GetTickCount64();
-        if (in.motion == l_mv && in.depth == l_dp && in.color == l_cb &&
+        if (in.motion == l_mv && in.depth == l_dp && in.color == l_cb && in.ui == l_ui &&
             jx == l_jx && jy == l_jy && (now - l_ms) <= 4ull) {
             return;                        // 同一源帧的第二次 Evaluate -> 丢弃
         }
-        l_mv = in.motion; l_dp = in.depth; l_cb = in.color;
+        l_mv = in.motion; l_dp = in.depth; l_cb = in.color; l_ui = in.ui;
         l_jx = jx; l_jy = jy; l_ms = now;
     }
     MgpuFgFrame f{};
@@ -208,15 +210,45 @@ void mgpu_publish_eval(const mgpu::fg::DlssgEvalInput& in) {
     // HUDless：与 BACKBUFFER(含 UI) 一起喂给生产端的 ui_synth pass
     //   （shaders/ui_synth.hlsl: P vs Hs 取差 -> patch，alpha=1 标记支撑域）。
     fill_stream(f.stream[MGPU_FG_STREAM_HUDLESS], in.hudless, in.command_list, in.width, in.height);
+    // ★ 2026-12-28：UI（颜色+alpha）→ 独立流（MGPU_FG_STREAM_UI_COLOR）
+    fill_stream(f.stream[MGPU_FG_STREAM_UI_COLOR], in.ui, in.command_list, in.width, in.height);
+    if (in.ui != nullptr && in.ui_w >= 8u && in.ui_h >= 8u) {
+        f.stream[MGPU_FG_STREAM_UI_COLOR].width  = in.ui_w;
+        f.stream[MGPU_FG_STREAM_UI_COLOR].height = in.ui_h;
+    }
+    // SL tag 的逻辑 extent（OptiScaler Streamline_Inputs.cpp:418-421）：资源 desc 可能更大/带对齐，
+    // 插值 rect 与流几何要用 extent。fill_stream 用 desc 覆盖过宽高，这里改回逻辑尺寸。
+    if (in.hudless != nullptr && in.hudless_w >= 8u && in.hudless_h >= 8u) {
+        f.stream[MGPU_FG_STREAM_HUDLESS].width  = in.hudless_w;
+        f.stream[MGPU_FG_STREAM_HUDLESS].height = in.hudless_h;
+    }
     for (int i = 0; i < MGPU_FG_STREAM_COUNT; ++i) {
         if (f.stream[i].resource != nullptr) { f.stream_cmd[i] = in.command_list; }
     }
 
-    f.render_w = in.width;
-    f.render_h = in.height;
-    f.output_w = in.width;
-    f.output_h = in.height;
+    // ★ 2026-12-19（动态尺寸）：render = MV/Depth 实际尺寸（渲染分辨率），
+    //   output = 颜色/后缓冲实际尺寸（面板/输出分辨率）。DLSS 质量档下二者不同：
+    //   consumer 用 render_w 把 mv_scale 归一化到输出像素。
+    {
+        auto res_dims = [](void* p, uint32_t& rw, uint32_t& rh) {
+            rw = rh = 0u;
+            auto* r = static_cast<ID3D12Resource*>(p);
+            if (r == nullptr) { return; }
+            const D3D12_RESOURCE_DESC d = r->GetDesc();
+            rw = static_cast<uint32_t>(d.Width);
+            rh = static_cast<uint32_t>(d.Height);
+        };
+        uint32_t mw = 0u, mh = 0u, cw = 0u, ch = 0u, ow = 0u, oh = 0u;
+        res_dims(in.motion, mw, mh);
+        res_dims(in.color, cw, ch);
+        res_dims(in.output, ow, oh);
+        f.render_w = (mw != 0u && mh != 0u) ? mw : in.width;
+        f.render_h = (mw != 0u && mh != 0u) ? mh : in.height;
+        f.output_w = (cw != 0u && ch != 0u) ? cw : ((ow != 0u && oh != 0u) ? ow : in.width);
+        f.output_h = (cw != 0u && ch != 0u) ? ch : ((ow != 0u && oh != 0u) ? oh : in.height);
+    }
     f.declared_frames = 1;
+    f.generation = in.lane;   // 2026-12-20 diag: 来源 lane（record 里写入 g_meta._pad_v4）
     f.flags = MGPU_FG_FRAME_MV_ACTIVE | MGPU_FG_FRAME_CMD_OPEN | mgpu_sl_flags_get();
     f.jitter_x = in.jitter_x;
     f.jitter_y = in.jitter_y;
@@ -232,10 +264,68 @@ void mgpu_publish_eval(const mgpu::fg::DlssgEvalInput& in) {
 //  sl_proxy_win.cpp 采集到一帧完整的 Streamline tag（velocity / depth / HUDless）
 //  之后调用这里；走的是和 NGX 车道**完全相同**的发布通路（缩放/记录/环）。
 // ---------------------------------------------------------------------------
+// ★ 2026-12-20（DLSS-G 输入车道锚定，参照 OptiScaler `FGInput` 单选车道）:
+//   OptiScaler 用配置 FGInput 一次性选定输入车道（对使用 Streamline 的游戏是
+//   FGInput::DLSSG "DLSSG via Streamline"：只采 slSetTag/slSetConstants 的 tag 车道），
+//   其它车道（NGX upscaler / Evaluate 参数）在代码里直接 `!= FGInput::... return;` 关掉，
+//   两条车道绝不同时供同一帧的 FG 输入。
+//   我们这里同样锚定：只要 SL tag 车道在供数（最近 5s 内有 publish），
+//   NGX Evaluate 车道就不再 publish（只保留 fill_fg_outputs 把游戏 FG 输出写成真实帧）。
+//   若 SL 车道停了 >5s（非 Streamline 游戏 / SL 失效），才回退到 NGX 车道。
+static std::atomic<uint64_t> g_sl_pub_n{0};
+static std::atomic<uint64_t> g_sl_last_ms{0};
+
+// 2026-12-20: 消费者在 TransportPlan.fg_lane 里选定 FG 输入车道（0=auto 1=SL 2=NGX 3=upscaler）；
+//   生产端导出 mgpu_producer_fg_lane()，同进程 shim 直接查询。
+static uint32_t query_fg_lane_sel() {
+    using Fn = uint32_t (*)(void);
+    static Fn fn = nullptr;
+    static bool tried = false;
+    if (!tried) {
+        tried = true;
+        HMODULE m = GetModuleHandleA("xess_mfg_producer.dll");
+        if (m == nullptr) { m = GetModuleHandleW(L"xess_mfg_producer.dll"); }
+        if (m != nullptr) {
+            fn = reinterpret_cast<Fn>(reinterpret_cast<void*>(GetProcAddress(m, "mgpu_producer_fg_lane")));
+        }
+    }
+    return (fn != nullptr) ? fn() : 0u;
+}
+// 本 lane 是否允许 publish。
+//   plan=1/2/3 ⇒ 只有对应 lane 允许（其它 lane 关掉，日志一次）；
+//   plan=0(auto) ⇒ 旧行为：SL tag 优先（5s 内 SL 有 publish ⇒ NGX/upscaler 关）。
+static bool fg_lane_allowed(uint32_t lane, const char* name) {
+    const uint32_t sel = query_fg_lane_sel();
+    bool allow = false;
+    if (sel == 1u)      { allow = (lane == 1u); }
+    else if (sel == 2u) { allow = (lane == 2u); }
+    else if (sel == 3u) { allow = (lane == 3u); }
+    else {
+        const uint64_t sln = g_sl_pub_n.load(std::memory_order_relaxed);
+        const uint64_t sll = g_sl_last_ms.load(std::memory_order_relaxed);
+        const uint64_t now = static_cast<uint64_t>(GetTickCount64());
+        const bool sl_anchor = (sln > 0ull) && (now < sll + 5000ull);
+        allow = (lane == 1u) ? true : !sl_anchor;
+    }
+    if (!allow) {
+        static bool told[4] = { false, false, false, false };
+        if (lane < 4u && !told[lane]) {
+            told[lane] = true;
+            char b[160];
+            std::snprintf(b, sizeof(b), "provider: FG input lane %s (%u) suppressed (plan fg_lane=%u)",
+                          name, lane, sel);
+            mgpu::fg::fg_log(b);
+        }
+    }
+    return allow;
+}
+
 extern "C" __declspec(dllexport) void mgpu_sl_fg_publish(
     void* cmd, void* colour, void* hudless, void* depth, void* mvs,
-    unsigned w, unsigned h, float jx, float jy, float msx, float msy) {
+    unsigned w, unsigned h, float jx, float jy, float msx, float msy,
+    unsigned hud_w, unsigned hud_h, void* ui, unsigned ui_w, unsigned ui_h) {
     if (mvs == nullptr || depth == nullptr || w == 0u || h == 0u) { return; }
+    if (!fg_lane_allowed(1u, "SL")) { return; }
     mgpu::fg::DlssgEvalInput in{};
     in.command_list = cmd;
     in.color        = colour;     // 含 UI 的最终帧（ScalingOutputColor）
@@ -248,6 +338,15 @@ extern "C" __declspec(dllexport) void mgpu_sl_fg_publish(
     in.mv_scale_y   = msy;
     in.width        = w;
     in.height       = h;
+    in.hudless_w    = hud_w;      // HUDless 逻辑尺寸（tag.extent）→ 插值 rect
+    in.hudless_h    = hud_h;
+    // ★ 2026-12-28：SL kBufferTypeUIColorAndAlpha（UI 颜色+alpha）→ 让 XeFG 走 uiMode=2（精修 UI）
+    in.ui           = ui;
+    in.ui_w         = ui_w;
+    in.ui_h         = ui_h;
+    in.lane         = 1u;   // SL tag lane
+    g_sl_pub_n.fetch_add(1ull, std::memory_order_relaxed);
+    g_sl_last_ms.store(static_cast<uint64_t>(GetTickCount64()), std::memory_order_relaxed);
     mgpu_publish_eval(in);
 }
 
@@ -325,17 +424,17 @@ void build_input(ID3D12GraphicsCommandList* cmd, const NVSDK_NGX_Parameter* para
         in.width  = static_cast<uint32_t>(d.Width);
         in.height = static_cast<uint32_t>(d.Height);
     }
-    // ★ 源头过滤（28_VRR_HOST §28.11.6）：SR lane 的 MV/Depth 只有在
-    //   "渲染尺寸 == 输出尺寸"时才可用。
-    //   质量档（render < output）时它的 MV 是**渲染分辨率**的，与我们最终要呈现的
-    //   colour（output 尺寸）不匹配：送下去只会让 producer 反复重建 16 槽 ≈1GB 的映射
-    //   （历史：一局 175 次重建 + 与 publish 竞态导致游戏退出）。
-    //   DLAA（render == output）不受影响，照常通过。
+    // ★ 2026-12-19（动态尺寸）：不再丢弃 render<output 的 SR-lane MV/Depth。
+    //   DLSS 质量/平衡档下 MV/Depth 是**渲染分辨率**（如 2560x1440 / 2227x1253），
+    //   颜色/输出仍是 4K；producer 现在按实际尺寸动态重排槽，consumer 用
+    //   frame_meta.render_w 把 mv_scale 归一到输出像素（mvecScale × W/render_w）。
+    //   `MGPU_DROP_SR_LANE_MV=1` 可回退旧的丢弃行为（A/B）。
     if (mv_from_sr && in.motion != nullptr && in.output != nullptr) {
+        static const bool drop_old = mgpu::shimini::cfg_int("MGPU_DROP_SR_LANE_MV", 0) == 1;
         const D3D12_RESOURCE_DESC od = static_cast<ID3D12Resource*>(in.output)->GetDesc();
         const uint32_t ow = static_cast<uint32_t>(od.Width);
         const uint32_t oh = static_cast<uint32_t>(od.Height);
-        if (ow != 0u && (in.width != ow || in.height != oh)) {
+        if (drop_old && ow != 0u && (in.width != ow || in.height != oh)) {
             static uint32_t n = 0;
             ++n;
             if (n <= 5u || (n % 500u) == 0u) {
@@ -352,9 +451,34 @@ void build_input(ID3D12GraphicsCommandList* cmd, const NVSDK_NGX_Parameter* para
     }
 }
 
+// NGX / upscaler lanes: unify MV/depth to a common size and convert wide depth -> R32_FLOAT
+// (reuses the SL lane helpers in sl_proxy_win.cpp). Without this the producer rejects the
+// frame (unsupported depth format / size mismatch).
+static void unify_eval_inputs(mgpu::fg::DlssgEvalInput& in) {
+    if (in.command_list == nullptr || in.motion == nullptr || in.depth == nullptr) { return; }
+    auto* mvr = static_cast<ID3D12Resource*>(in.motion);
+    auto* dpr = static_cast<ID3D12Resource*>(in.depth);
+    const D3D12_RESOURCE_DESC md = mvr->GetDesc();
+    const D3D12_RESOURCE_DESC dd = dpr->GetDesc();
+    const unsigned mw = static_cast<unsigned>(md.Width), mh = static_cast<unsigned>(md.Height);
+    const unsigned dw = static_cast<unsigned>(dd.Width), dh = static_cast<unsigned>(dd.Height);
+    const unsigned tw = (mw < dw) ? mw : dw;
+    const unsigned th = (mh < dh) ? mh : dh;
+    if (tw == 0u || th == 0u) { in.motion = nullptr; in.depth = nullptr; return; }
+    void* dp = mgpu_shim_unify_tex(in.command_list, in.depth, 0xFFFFFFFFu, dw, dh, tw, th, 1);
+    if (dp == nullptr) { in.motion = nullptr; in.depth = nullptr; return; }
+    void* mv = mgpu_shim_unify_tex(in.command_list, in.motion, 0xFFFFFFFFu, mw, mh, tw, th, 0);
+    if (mv == nullptr) { in.motion = nullptr; in.depth = nullptr; return; }
+    in.depth = dp;
+    in.motion = mv;
+    in.width = tw;
+    in.height = th;
+}
+
 void mgpu_do_eval(ID3D12GraphicsCommandList* cmd, const NVSDK_NGX_Parameter* params) {
     mgpu::fg::DlssgEvalInput in{};
     build_input(cmd, params, in);
+    in.lane = 2u;   // NGX Evaluate lane
     // FG lane：先把游戏的 FG 输出写成真实帧（否则它呈现没人写过的资源 -> 黑屏/彩点）。
     fill_fg_outputs(cmd, params, in);
 #if MGPU_LEGACY_MVRING
@@ -364,7 +488,11 @@ void mgpu_do_eval(ID3D12GraphicsCommandList* cmd, const NVSDK_NGX_Parameter* par
     if (mgpu::fg::g_sink) mgpu::fg::g_sink->on_dlssg_eval(in);
 #else
     if (in.width != 0u && in.height != 0u) {
-        mgpu_publish_eval(in);
+        // ★ 2026-12-20：按消费者 plan 的 fg_lane 选车道（auto=SL 优先 + 5s 回退）
+        if (fg_lane_allowed(2u, "NGX")) {
+            unify_eval_inputs(in);
+            if (in.motion != nullptr && in.depth != nullptr) { mgpu_publish_eval(in); }
+        }
     } else {
         static bool told = false;
         if (!told) { told = true; mgpu::fg::fg_log("provider: eval without dimensions, record skipped"); }
@@ -389,12 +517,14 @@ NVSDK_NGX_D3D12_Init(unsigned long long, const wchar_t*, ID3D12Device* device,
 
 __declspec(dllexport) NVSDK_NGX_Result NVSDK_CONV NVSDK_NGX_D3D12_Shutdown(void) {
     mgpu::fg::g_device = nullptr;
+    mgpu::fg::fg_governor_shutdown();   // ★ 2026-12-24（P2）：正常关闭清 FgLink，supervisor 立即退出
     return NVSDK_NGX_Result_Success;
 }
 
 __declspec(dllexport) NVSDK_NGX_Result NVSDK_CONV
 NVSDK_NGX_D3D12_Shutdown1(ID3D12Device*) {
     mgpu::fg::g_device = nullptr;
+    mgpu::fg::fg_governor_shutdown();   // ★ 2026-12-24（P2）
     return NVSDK_NGX_Result_Success;
 }
 
@@ -509,9 +639,16 @@ extern "C" __declspec(dllexport) void mgpu_fg_publish_upscaler_eval(void* cmd, c
     if (in.width == 0u || in.height == 0u || in.motion == nullptr) { return; }
     // 首次拿到设备/记录时加载 producer（FG 关闭时 Init 可能不经过我们）。
     mgpu::fg::producer_loader().ensure_loaded();
-    mgpu_publish_eval(in);
-    static int n = 0;
-    if (n < 3) { ++n; mgpu::fg::fg_log("provider: upscaler-lane record published"); }
+    in.lane = 3u;   // upscaler lane（DLSS-SR Evaluate / NGX 参数）
+    // ★ 2026-12-20：按消费者 plan 的 fg_lane 选车道（auto=SL 优先 + 5s 回退）
+    if (fg_lane_allowed(3u, "upscaler")) {
+        unify_eval_inputs(in);
+        if (in.motion != nullptr && in.depth != nullptr) {
+            mgpu_publish_eval(in);
+            static int n = 0;
+            if (n < 3) { ++n; mgpu::fg::fg_log("provider: upscaler-lane record published"); }
+        }
+    }
 }
 
 }  // extern "C"

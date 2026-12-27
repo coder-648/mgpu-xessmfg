@@ -44,6 +44,13 @@ uint64_t g_copy_slot_val[kCopyRing]{};           // 该环槽上次提交对应�
 HANDLE   g_copy_done_ev  = nullptr;
 ComPtr<ID3D12CommandAllocator>    g_alloc[kCopyRing];
 ComPtr<ID3D12GraphicsCommandList> g_list[kCopyRing];
+ComPtr<ID3D12CommandQueue>        g_dp_q, g_col_q;
+ComPtr<ID3D12CommandAllocator>    g_dp_alloc[kCopyRing], g_col_alloc[kCopyRing];
+ComPtr<ID3D12GraphicsCommandList> g_dp_list[kCopyRing], g_col_list[kCopyRing];
+ComPtr<ID3D12Fence>               g_dp_done, g_col_done;
+uint64_t g_dp_done_val = 0ull, g_col_done_val = 0ull;
+uint64_t g_dp_slot_val[kCopyRing]{}, g_col_slot_val[kCopyRing]{};
+HANDLE g_dp_done_ev = nullptr, g_col_done_ev = nullptr;
 ComPtr<ID3D12Fence>            g_frame_fence;
 UINT64  g_frame_val = 0;
 UINT64  g_fv[N]{};
@@ -51,7 +58,17 @@ uint64_t g_seq = 1;
 HANDLE         g_sync_map = nullptr;
 mgpu::DfSync*  g_sync = nullptr;
 uint64_t       g_seen_session = 0;
+// ★ 2026-12-24：producer 渲染卡成本观测（[split] enc 1Hz 写入）
+volatile LONG g_render_enc_ready = 0;
+uint32_t g_render_enc_sum_us = 0u, g_render_enc_p90_us = 0u, g_render_enc_wall_us = 0u;
+uint32_t g_render_enc_mv_us = 0u, g_render_enc_dp_us = 0u, g_render_enc_col_us = 0u;
+uint32_t g_render_enc_n = 0u;
+uint32_t g_render_enc_qpc_ms = 0u;
 bool           g_pace_on = false;    // MGPU_PACE（按值解析，20.3）
+bool           g_wait_reflex = false; // ★ Step 1：MGPU_LIM_WAIT_PHASE=reflex
+std::atomic<uint64_t> g_reflex_wait_us{0ull};
+uint64_t g_last_wake_us = 0ull;   // reflex 唤醒时刻（P1.1 相位反馈）
+uint64_t g_last_pub_us  = 0ull;   // 最近 publish_frame 写 meta 的 qpc_us // ★ Step 1b：reflex 网格等待（µs，跨线程给 publish_frame）
 bool           g_codec_on = false;    // ★ 默认开（MGPU_CODEC 可关）
 uint64_t       g_frame_begin_us = 0; // frame_begin() 时间戳（P2-5 用）
 uint64_t       g_last_stats_ms = 0;
@@ -85,8 +102,78 @@ bool g_credit_dead = false;            // 看门狗 1：消费端静默（free-r
 bool g_credit_starve = false;          // 看门狗 2：连续超时（free-run 中）
 // ---- P2：布局/相机/三时间戳/cap/marker -------------------------------------
 xm::Layout      g_layout{};
-bool            g_ui_patch = true;     // MGPU_UI_PATCH（默认开）
+bool            g_ui_patch = true;     // MGPU_UI_PATCH（仅诊断；实际是否传 UI 由消费者 plan 决定）
 bool            g_marker_on = false;
+volatile uint64_t g_fg_quiet_until_ms = 0ull;
+volatile LONG   g_game_fg = -1;   // ★ 2026-12-23：游戏 FG 门控（-1 未知 / 0 off / 1 on）
+volatile uint64_t g_last_full_pub_ms = 0ull;   // ★ 2026-12-23：最近一次完整 FG 发布时刻
+// ★ 2026-12-27（FG 数据有效性，89 §2 / 90）：producer 帧有效性判定状态 + 计数
+volatile uint32_t g_data_invalid_reason = 0u;
+volatile uint64_t g_data_invalid_seq = 0ull;
+volatile uint64_t g_data_valid_last_ms = 0ull;
+uint64_t g_data_invalid_frames = 0ull;
+uint64_t g_data_valid_frames = 0ull;
+uint64_t g_data_last_tag_seq = 0ull;
+uint64_t g_data_last_tag_qpc_ms = 0ull;
+uint64_t g_data_last_gseq = 0ull;
+bool     g_data_have_last_valid = false;
+
+void data_validity_reset() {
+    g_data_invalid_reason = 0u;
+    g_data_invalid_seq = 0ull;
+    g_data_valid_last_ms = 0ull;
+    g_data_invalid_frames = 0ull;
+    g_data_valid_frames = 0ull;
+    g_data_last_tag_seq = 0ull;
+    g_data_last_tag_qpc_ms = 0ull;
+    g_data_last_gseq = 0ull;
+    g_data_have_last_valid = false;
+}
+
+uint32_t data_note_invalid(uint32_t reason) {
+    if (reason == 0u) { reason = 1u; }
+    ++g_data_invalid_frames;
+    g_data_invalid_reason = reason;
+    g_data_invalid_seq = g_seq;
+    static uint64_t s_last_reason = 0xFFFFFFFFu;
+    static uint64_t s_win_inv = 0ull, s_win_ms = 0ull;
+    const uint64_t now = static_cast<uint64_t>(GetTickCount64());
+    ++s_win_inv;
+    if (reason != s_last_reason) {
+        s_last_reason = reason;
+        std::printf("[fg-data] P: data invalid reason=%u seq=%llu -> colour-only fallback (FG stays on)\n",
+                    static_cast<unsigned>(reason),
+                    static_cast<unsigned long long>(g_seq));
+        std::fflush(stdout);
+    }
+    if (s_win_ms == 0ull) { s_win_ms = now; }
+    if (now - s_win_ms >= 1000ull) {
+        const uint64_t lastv = g_data_valid_last_ms;
+        const uint64_t age = (lastv != 0ull && now >= lastv) ? (now - lastv) : 0ull;
+        std::printf("[fg-data] P: invalid_1s=%llu invalid_total=%llu valid_total=%llu"
+                    " last_valid_age_ms=%llu reason=%u\n",
+                    static_cast<unsigned long long>(s_win_inv),
+                    static_cast<unsigned long long>(g_data_invalid_frames),
+                    static_cast<unsigned long long>(g_data_valid_frames),
+                    static_cast<unsigned long long>(age), static_cast<unsigned>(reason));
+        std::fflush(stdout);
+        s_win_inv = 0ull; s_win_ms = now;
+    }
+    return reason;
+}
+
+void data_note_valid() {
+    ++g_data_valid_frames;
+    g_data_valid_last_ms = static_cast<uint64_t>(GetTickCount64());
+}
+// ★ 2026-12-23（76 epoch 握手）
+uint32_t g_epoch = 0u;
+uint32_t g_worker_epoch_req = 0u;
+uint32_t g_producer_ready_epoch = 0u;
+bool     g_layout_reset_pending = false;   // ★ 2026-12-24 P1-6：epoch/session 变更待拆旧布局（等 init 空闲）
+uint64_t g_layout_reset_session = 0ull;    // 拆旧布局后保留的新 session token
+uint64_t g_layout_reset_gpu_ms = 0ull;     // 旧会话最后一次 GPU 发布时刻（teardown 前等待 GPU 静默）
+bool     g_epoch_link_ok = false;
 uint64_t        g_last_pub_ms = 0ull;   // MGPU_MARKER（默认关，P8 标定）
 // ★★ 2026-12-12 诊断计数（每 240 帧汇总一行：一次运行就能定位所有早退/跳过）
 uint64_t        g_dbg_rec = 0;
@@ -102,6 +189,8 @@ uint32_t        g_mv_percent = 100;    // MGPU_MV_PERCENT
 uint32_t        g_depth_percent = 100;// MGPU_DEPTH_PERCENT
 HANDLE          g_cam_map = nullptr;
 mgpu::fg::CameraFrame* g_cam = nullptr;
+HANDLE          g_slraw_map = nullptr;
+mgpu::fg::SlRawSnapshot* g_slraw = nullptr;
 mgpu::fg::WorkSampler  g_work;
 mgpu::fg::FrameTimes   g_ft;
 uint64_t        g_last_cap_ms = 0;
@@ -155,6 +244,8 @@ std::FILE*          g_tel_ev = nullptr;
 uint64_t            g_tel_session = 0;
 uint64_t            g_tel_last_ms = 0;
 Pending g_pending;
+bool g_ui8_pending = false;
+uint32_t g_ui8_slot = 0u;
 // ---- UI 支撑域合成（干净重写）--------------------------------------------
 // P（backbuffer，含 UI）与 H（HUDless）都在渲染卡上：支撑 = |P-H| > 阈值；
 // 只把“支撑区的 HUDless 像素”写进小流（R10，alpha=1 标记支撑）。消费端用 WGC
@@ -177,6 +268,19 @@ D3D12_RESOURCE_STATES  g_slot_state[3][xm::kMaxSlots] = {};
 // 本帧待提交的 bulk copy 与 fr/raw staging 全部由 xm_tx_stage_win.cpp 拥有。
 uint32_t g_ui_w = 0, g_ui_h = 0;
 volatile LONG g_slots_state = 0;  // 0=none 1=running 2=ok -1=fail
+volatile LONG g_tx_inflight = 0;  // ★ 2026-12-23：在飞的 present/record 计数（re-layout 前等 0）
+// ★ 2026-12-23（re-layout UAF 根治）：记录/发布 vs 重建临界区（可重入）。
+static CRITICAL_SECTION g_tx_cs{};
+static INIT_ONCE g_tx_cs_once = INIT_ONCE_STATIC_INIT;
+static BOOL CALLBACK tx_cs_init_cb(PINIT_ONCE, PVOID, PVOID*) {
+    InitializeCriticalSection(&g_tx_cs);
+    return TRUE;
+}
+void tx_lock_init() {
+    InitOnceExecuteOnce(&g_tx_cs_once, &tx_cs_init_cb, nullptr, nullptr);
+}
+void tx_lock() { tx_lock_init(); EnterCriticalSection(&g_tx_cs); }
+void tx_unlock() { LeaveCriticalSection(&g_tx_cs); }
 xm::XmFrameShared g_meta{};
 D3D12_RESOURCE_STATES g_mvs = D3D12_RESOURCE_STATE_COMMON;
 D3D12_RESOURCE_STATES g_dps = D3D12_RESOURCE_STATE_COMMON;

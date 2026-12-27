@@ -26,6 +26,7 @@ static uint64_t g_last_apply_ms = 0ull;
 TransportPlan g_plan{};
 bool         g_ready = false;
 uint64_t     g_plan_req = 0;
+static uint64_t g_teardown_ms = 0;   // 2026-12-25: when the last teardown happened (GetTickCount64)
 
 void init_no_transport() {
     g_plan = TransportPlan{};
@@ -38,7 +39,24 @@ void init_no_transport() {
 void poll(mgpu::DfSync* sync) {
     if (sync == nullptr) { return; }
     const uint64_t req = sync->tp_plan_req;
-    if (req == 0ull || req == g_plan_req) { return; }
+    if (req == 0ull) { return; }
+    if (req == g_plan_req && g_ready) { return; }
+    // 2026-12-25 (Wuchang): after tx::teardown() g_ready=false but g_plan_req is kept on purpose;
+    //   the consumer's next worker often writes the SAME req token -> the old `req == g_plan_req`
+    //   early-return locked the producer in idle forever (plan applied on the wire, never used).
+    //   Re-apply the same req once the consumer heartbeat is alive again.
+    if (!g_ready && req == g_plan_req) {
+        // 2026-12-25 (Wuchang): after a teardown the consumer's next worker re-sends the SAME
+        // req, and its heartbeat may never advance (worker main loop blocks on the first
+        // frame until the producer publishes -> hb is written once at init only).
+        // Gate on that heartbeat being recent-after-teardown failed in practice; instead just
+        // re-apply the same plan, throttled to once per second so an absent consumer does not
+        // cause tight apply/teardown churn.
+        const uint64_t nowr = static_cast<uint64_t>(GetTickCount64());
+        static uint64_t s_last_reapply_ms = 0;
+        if (nowr - s_last_reapply_ms < 1000ull) { return; }
+        s_last_reapply_ms = nowr;
+    }
 
     TransportPlan p{};
     p.magic   = kPlanMagic;
@@ -57,6 +75,8 @@ void poll(mgpu::DfSync* sync) {
     p.pair.protocol    = sync->tp_pair_proto;
     p.pair.flags       = sync->tp_pair_flags;
     p.pair.miss_policy = sync->tp_pair_miss;
+    p.fg_lane          = sync->tp_fg_lane;
+    p.fg_model         = sync->tp_fg_model;
     p.crc = sync->tp_plan_crc;
 
     bool ok = plan_validate(p);
@@ -85,6 +105,7 @@ void poll(mgpu::DfSync* sync) {
                 (b.flags != 0u && a.flags != b.flags)) { same = false; break; }
         }
         if (same && !mgpu_pair_proto::spec_equal(g_plan.pair, p.pair)) { same = false; }
+        if (same && (g_plan.fg_lane != p.fg_lane || g_plan.fg_model != p.fg_model)) { same = false; }
     }
     if (same) {
         g_last_apply_ms = static_cast<uint64_t>(GetTickCount64());
@@ -127,8 +148,19 @@ void poll(mgpu::DfSync* sync) {
 
 uint64_t last_apply_ms() { return g_last_apply_ms; }
 
+// ★ 2026-12-24（P1-6）：epoch/session 变更时先拆旧布局（保留 g_plan_req：新 worker 的 plan_req
+//   因带新 pid 必然不同，下一帧 poll 会应用新 plan 并只 relayout 一次）。
+void reset_session_layout() {
+    if (g_ready) {
+        teardown();
+    } else {
+        on_teardown_request();
+    }
+}
+
 void teardown() {
     if (!g_ready) { return; }
+    g_teardown_ms = static_cast<uint64_t>(GetTickCount64());
     g_ready = false;
     g_plan = TransportPlan{};
     // ★ 不要清零 g_plan_req：保留"已见"的消费者 token。否则消费者不在时，

@@ -47,7 +47,12 @@ inline const uint8_t kLlGate[]        = { 0x83,0xFB,0x03,0x76,0x07 };
 
 // interp = 每真实帧插几帧（2..5 -> 3x..6x）。keep2x=true 保留 fg_keep_2x_model
 // （每个生成帧复用 2x 模型；质量不是真 MFG，但不需要 ModelPort）。
-inline int build_sites(unsigned interp, bool keep2x, Site out[6]) {
+// live_no_reinit=true 改写 fg_live_count（count 1<->N 时**不**重初始化 XeFG，MFG-Unlocker 的
+//   `fg_live_count_no_reinit` 站点）：所有 count 都跑在 capacity=5 的 pipeline 上，2x 由 ported MFG
+//   模型（16）的 t=1/2 帧提供。=false 是 stock 行为（解锁下不推荐）：count 变到/离开 1 时整管线
+//   重初始化（100-350ms，调用线程）+ count=1 改用 XeFG 原生 2x 模型（18）。
+//   依据：MFG-Unlocker source/native/xess/host_unlock.h 的 fg 0x21B86B 注释 + xess_policy.h。
+inline int build_sites(unsigned interp, bool keep2x, Site out[6], bool live_no_reinit = true) {
     const uint8_t n = static_cast<uint8_t>(interp);
     int c = 0;
     Site s{};
@@ -70,19 +75,21 @@ inline int build_sites(unsigned interp, bool keep2x, Site out[6]) {
     add("fg_default_ceiling", true,  0x1A517D, kDefaultCeiling, sizeof(kDefaultCeiling), dc, sizeof(dc));
     add("fg_reported_maximum",true,  0x20973B, kReportedMax, sizeof(kReportedMax), rm, sizeof(rm));
     if (keep2x) { add("fg_keep_2x_model", true, 0x1A5DE4, kKeep2xModel, sizeof(kKeep2xModel), k2m, sizeof(k2m)); }
-    add("fg_live_count",      true,  0x21B86B, kLiveCount, sizeof(kLiveCount), lc, sizeof(lc));
+    if (live_no_reinit) {
+        add("fg_live_count",  true,  0x21B86B, kLiveCount, sizeof(kLiveCount), lc, sizeof(lc));
+    }
     add("ll_generated_gate",  false, 0x00D1C9, kLlGate, sizeof(kLlGate), ll, sizeof(ll));
     return c;
 }
 
 // 全成或全不成：先校验所有站点，再写；任一失败按反向回滚。
 inline bool apply(HMODULE fg, HMODULE ll, unsigned interp, std::string* err,
-                  bool keep2x = true) {
+                  bool keep2x = true, bool live_no_reinit = true) {
     if (interp < 2u || interp > 5u) { if (err) *err = "interp out of range (2..5)"; return false; }
     if (fg == nullptr || ll == nullptr) { if (err) *err = "module handle missing"; return false; }
 
     Site sites[6];
-    const int n = build_sites(interp, keep2x, sites);
+    const int n = build_sites(interp, keep2x, sites, live_no_reinit);
     uint8_t* addr[6]{};
     bool already[6]{};
     for (int i = 0; i < n; ++i) {

@@ -17,7 +17,7 @@ namespace mgpu::fg {
 
 class ProducerLoader {
 public:
-    // 幂等；失败只尝试一次（避免每帧 LoadLibrary）。失败原因写 fakerFG.log。
+    // 幂等；失败后冷却 2s 再重试（避免每帧 LoadLibrary，但允许 game 启动次序导致的瞬时失败恢复）。
     bool ensure_loaded();
 
     // DXGI 工厂收到 `CreateSwapChainFor*` 的 pDevice（D3D12 下就是标题的
@@ -30,6 +30,10 @@ public:
 
     // ★ v7：Present 时在最终后缓冲上盖 marker（须在真实 Present 之前调用；传 IDXGISwapChain*）。
     void present_marker(void* swapchain);
+
+    // ★ 2026-12-22（stream 颜色后置）：真实 Present 返回后通知 producer（可选导出
+    //   MgpuProducerPostPresent；老 DLL 不存在时无操作）。用于在 limiter 等待期间异步完成颜色传输。
+    void post_present(void* swapchain);
 
     // 游戏侧 FG 门控（slDLSSGSetOptions / provider 关闭）→ DfSync.fg_enabled。
     void set_game_fg(int enabled);
@@ -48,10 +52,14 @@ public:
 private:
     void*    dll_ = nullptr;
     void*    api_ = nullptr;
+    void*    post_fn_ = nullptr;    // 可选 MgpuProducerPostPresent
     void*    queue_ = nullptr;      // 标题的 ID3D12CommandQueue（AddRef 持有）
     uint32_t version_ = 0;
     bool     attempted_ = false;
     bool     started_ = false;
+    uint64_t next_attempt_ms_ = 0;  // 失败重试冷却
+    void*    start_mu_ = nullptr;   // ★ 多别名 fakerFG：本进程只允许一份模块 api->start
+    bool     start_owner_ = false;
 };
 
 ProducerLoader& producer_loader();

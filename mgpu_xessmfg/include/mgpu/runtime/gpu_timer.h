@@ -30,6 +30,7 @@ struct GpuTimer {
     Microsoft::WRL::ComPtr<ID3D12QueryHeap>  heap;
     Microsoft::WRL::ComPtr<ID3D12Resource>   rb[kRing];
     void*                                    rb_ptr[kRing] = {};
+    uint64_t keys[kRing] = {};   // ★ 逐帧关联键（frame_key / slot<<32|published）
     uint64_t freq = 0;
     uint32_t frame = 0;
     uint32_t n = 0;
@@ -72,19 +73,23 @@ struct GpuTimer {
         ++n;
     }
 
-    void resolve(ID3D12GraphicsCommandList* cl) {
+    void resolve(ID3D12GraphicsCommandList* cl) { resolve(cl, 0ull); }
+    void resolve(ID3D12GraphicsCommandList* cl, uint64_t key) {
         if (!ready || cl == nullptr || n == 0u) { return; }
+        keys[frame] = key;
         cl->ResolveQueryData(heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP,
                              frame * kMaxTs, n, rb[frame].Get(), 0);
         frame = (frame + 1u) % kRing;
     }
 
     // 读 **两帧前** 的那张：ms[i] = ts[i+1]-ts[i]
-    bool collect(double* out_ms, uint32_t* out_n) {
+    // out_key/out_raw 可空；out_raw 需至少 kMaxTs 个 uint64（返回原始 GPU 时间戳，用于同卡跨队列对账）
+    bool collect_ex(double* out_ms, uint32_t* out_n, uint64_t* out_key, uint64_t* out_raw) {
         if (!ready || out_ms == nullptr || out_n == nullptr) { return false; }
         const uint32_t idx = (frame + kRing - 2u) % kRing;   // 已完成的帧
         const uint64_t* t = static_cast<const uint64_t*>(rb_ptr[idx]);
         if (t == nullptr || t[0] == 0ull) { return false; }
+        if (out_key != nullptr) { *out_key = keys[idx]; }
         uint32_t cnt = 0;
         for (uint32_t i = 0; i + 1u < kMaxTs; ++i) {
             if (t[i + 1u] == 0ull || t[i + 1u] < t[i]) { break; }
@@ -92,8 +97,16 @@ struct GpuTimer {
                           static_cast<double>(freq);
             ++cnt;
         }
+        if (cnt == 0u) { return false; }
+        if (out_raw != nullptr) {
+            for (uint32_t i = 0; i <= cnt && i < kMaxTs; ++i) { out_raw[i] = t[i]; }
+        }
         *out_n = cnt;
-        return cnt > 0u;
+        return true;
+    }
+
+    bool collect(double* out_ms, uint32_t* out_n) {
+        return collect_ex(out_ms, out_n, nullptr, nullptr);
     }
 };
 

@@ -39,6 +39,7 @@
 #include <algorithm>
 #include <atomic>
 #include <memory>
+#include <mutex>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -72,6 +73,7 @@
 #include "mgpu/fg/osd_panel_win.h"         // 可选 OSD（默认关）
 #include "mgpu/transport/wgc_capture.h"    // P1：抓游戏窗口（WGC）
 #include "mgpu/transport/xm_consumer.h"    // P2b：真 MV/Depth（xm 环）
+#include "mgpu/transport/fg_data_validity.h" // ★ 2026-12-27（89 §2 / 90）：FG 数据有效性 / DataHold1X
 #include "mgpu/fg/mv_upscale_win.h"        // P2b：槽(67%) -> 输出尺寸 联合上采样
 #include "mgpu/fg/codec_win.h"              // UI 支撑域码流解码（v3 §27.9）
 #include "mgpu/fg/xefg_constants.h"        // 帧常量（相机/抖动/MV 缩放）——与 v3 同源
@@ -145,6 +147,8 @@ struct PrepSlot {
     //   随槽过河（当帧用 prev_slot 取 previous MV/Depth）。
     uint32_t prev_slot = 0u;
     bool     hud_ok   = false;   // 本帧真的产出了 hud.out → 才 tag HUDLESS_COLOR
+    bool     ui8_ok   = false;   // ★ 2026-12-28：本帧解出了游戏 UI（RGBA8）→ XeFG uiMode=2 用
+    uint32_t ui8_buf  = 0u;      // 本帧 UI 解到 ui8_tex[ui8_buf]
     bool     tag_mv   = false;
     bool     fallback_degraded = false;  // v2 miss 降级：last verified MV/Depth 保底（不强制 self-pair）   // 本帧真的上采样了 MV/Depth → 才 tag MV/DEPTH
     bool     mv_ok    = true;    // 准备侧结论：false = 缺 MV（呈现侧 ack + skip）
@@ -153,10 +157,25 @@ struct PrepSlot {
     double   batch_us = 0.0;     // 真实批间隔（§5.1 帧级 meter 网格的输入）
     double   trend_us = 0.0;     // 批间隔的低频趋势
     bool     starve1x = false;   // 本批是"MV 环饿死后的颜色直通"（菜单/加载）
+    // ★ 2026-12-23：本批是 stream 的 colour-only publication（菜单/FG off）。
+    //   必须随槽过河：worker 在 depth=2 下会提前 acquire 下一帧并改写 h.frame_colour_only，
+    //   呈现侧若读全局值就会把 FG 批/菜单批搞混（1X 与插帧来回切 = 画面回跳）。
+    bool     colour_only = false;
     // ---- v4（2026-12-10）：记录/提交搬到 worker 后，槽里要带这两个 ----
     bool     submitted = false;   // ours: record 已在 worker 完成
     uint32_t own_real  = 0u;      // ours: 本批用哪张 scratch 真帧（0/1）  // 已由 worker 记录并提交（presenter 只做 Present+ack）
+    // ★ 2026-12-22（方案 A）：`MGPU_OWN_ASYNC=1` 时本批占用的异步批环槽号（-1 = legacy 路径）。
+    //   worker 已在该槽完成 A+B 并提交（submitted=true）；presenter 用 present_slot 呈现它。
+    int      own_slot  = -1;
+    // ★ 2026-12-22（方案 A）：worker 在本批 acquire 槽失败/A 拷贝失败 → 呈现侧 ack+skip（不呈现脏槽）
+    bool     own_drop  = false;
+    // ★ 2026-12-22（消费端 XeLL 分时 markers）：本批的 frame_id（worker prepare 开始分配；0=未启用）
+    uint32_t xell_id   = 0u;
     uint32_t bb_idx    = 0u;     // 本批要呈现的后缓冲索引（worker 记录时决定）
+    // ★ 2026-12-20（切档彻底重置）：本批准备时的 layout epoch（生产端 re-layout 时 ++）。
+    //   呈现侧发现 epoch 过期 ⇒ 这槽是旧档位几何准备的（旧环/旧尺寸/旧常量）→ 直接丢弃，
+    //   绝不用旧档位数据去配新颜色跑 Execute。
+    uint32_t epoch     = 0u;
 };
 
 
@@ -188,6 +207,10 @@ struct HostCtx {
     PresentMode mode = PresentMode::Vsync;
     HWND        win = nullptr;
     HWND        osd = nullptr;
+    // ★ 2026-12-23（启动无白屏）：覆盖窗先建但不 show；直到第一帧真内容送到 Present 前才
+    //   host_show_overlay()。启动期间游戏自己的画面保持可见（不再有 1~2s 白屏/空白）。
+    bool        win_shown = false;
+    bool        overlay_noactivate = false;
     uint32_t    W = 0, H = 0;
     std::atomic<uint64_t> frame{0};
 
@@ -224,10 +247,23 @@ struct HostCtx {
     ComPtr<ID3D12CommandAllocator>    prep_alloc[4];
     ComPtr<ID3D12GraphicsCommandList> prep_list[4];
     uint32_t                          prep_idx = 0;
+    // ★ 2026-12-22（stream 并行拆分 Phase 2）：颜色 decode 独立 COMPUTE 队列/列表/fence；
+    //   q_prep（MV/DP decode）在 Signal prep_fence 前 GPU-side Wait col_fence，呈现侧仍只等 prep_fence。
+    ComPtr<ID3D12CommandQueue>        q_col;
+    ComPtr<ID3D12Fence>               col_fence;
+    uint64_t                          col_val = 0;
+    uint64_t                          col_slot_val[4]{};
+    ComPtr<ID3D12CommandAllocator>    col_alloc[4];
+    ComPtr<ID3D12GraphicsCommandList> col_list[4];
+    uint32_t                          col_idx = 0;
+    // ★ 2026-12-25（消费卡·颜色预取）：预取解码占用的 col_list 槽（-1=无）。
+    //   下一批 ci 若等于它且 source 报命中 → 本批不再解码，prep 只等该槽的 col_fence。
+    int                               col_pf_ci = -1;
     // ---- R2（docs/rewrite/35 §3.3/§3.4）：准备 → 呈现的**深度 1 交接** ----
     //   准备侧 fill、呈现侧 take/release。R2 仍是**单线程**（fill 后立刻 take），
     //   所以这里的互斥从来没有竞争；R3 才把 fill 侧搬到 worker，代码一行不用改。
     mgpu::runtime::Depth1Handoff<PrepSlot> pf_q{};
+    uint64_t pf_dropped = 0ull;   // latest-wins 丢弃的旧批数（诊断）
     // ★ 2026-12-19 P1：节点队列棘轮延迟（PF_THREAD=1 时按 take 等待/欠载调 pf_q 深度）
     bool     pf_ratchet_on = false;
     uint32_t pf_depth_base = 1u;
@@ -269,6 +305,47 @@ struct HostCtx {
         return (pf_pub.load(std::memory_order_relaxed) & 0x10000u) != 0u;
     }
     bool                     mv_on = false;
+    // ★ 2026-12-26（85 §18）：热备分段 init —— host_init_inputs 拆成 pre（fake MV/DP + up/up2/hud，
+    //   producer 无关，可在 parked 阶段预建）与 ring（ring 等待/配对/pools）。
+    bool                     inputs_pre_done = false;
+    bool                     inputs_up_done = false;
+    bool                     inputs_up2_done = false;
+    bool                     inputs_hud_done = false;
+    std::recursive_mutex     ring_mu;   // ★ 动态尺寸：ring.poll_reinit(shutdown/init) 与展示侧 stage_record_own 互斥
+    // ★ 2026-12-20（DLSS 档位切换伪影）：ring 重排版后旧 ring 的 local 纹理被销毁，
+    //   own_presenter 缓存的 prevMvRes/prevDepthRes 会悬空/尺寸不符；置位后由呈现线程
+    //   在下一批 Execute 前作废（并 self-pair 重置 XeFG 历史）。
+    std::atomic<bool>        own_prev_invalid{false};
+    // ★ 2026-12-20（尺寸变化 → 完整重置）：颜色/MV/Depth 尺寸变化时不仅重开 ring/资源，
+    //   还要**重建 OwnPresenter（XeFG 上下文/模型）** 重置其内部 history/模型状态；
+    //   由 host_maybe_reinit_ring 置位，主线程 stage_record_own 在 ring_mu 内执行重建。
+    std::atomic<bool>        own_recreate{false};
+    // ★ 2026-12-25（85 §9 / P2）：事件总线 EvResetLayout 的**进程内**重置握手：
+    //   bus_on_reset_layout（泵线程）写 bus_reset_gen 并等 bus_reset_done==gen；
+    //   主线程在 stage_present 里做 history reset 后写 done（不 exit 42、不换 worker）。
+    std::atomic<uint32_t>    bus_reset_gen{0u};
+    std::atomic<uint32_t>    bus_reset_done{0u};
+    // ★ 2026-12-26（86 §4-1）：in-proc canvas 重建 —— 目标 canvas 尺寸随 gen 一起发布
+    //   （bus_reset_gen 用 release、读端 acquire），bus_reset_ok=本次复位/重建是否成功。
+    std::atomic<uint32_t>    bus_reset_w{0u};
+    std::atomic<uint32_t>    bus_reset_h{0u};
+    std::atomic<bool>        bus_reset_ok{false};
+    std::atomic<uint32_t>    bus_canvas_rebuilds{0u};   // in-proc canvas 重建成功次数（诊断/判据）
+    // ★ 2026-12-26（86 §4-1）：canvas 重建的 worker 暂停握手 ——
+    //   呈现侧置 rebuild_pause；pf worker 在 worker_loop 顶部看到后写 rebuild_parked 并原地等，
+    //   直到呈现侧重建完（链/sink/up/hud/presenter）并清 pause 才继续 capture/prepare。
+    std::atomic<bool>        rebuild_pause{false};
+    std::atomic<bool>        rebuild_parked{false};
+    // ★ 2026-12-25（85 §10）：颜色帧尺寸 != canvas 时被跳过的批次数（数据化判据：应为 0 或极小）
+    std::atomic<uint32_t>    colour_size_mismatch_batches{0u};
+    // ★ 2026-12-20（切档彻底重置）：layout epoch —— 生产端 re-layout（MV/DP 尺寸变化）时 ++；
+    //   新准备的 PrepSlot 打上当前 epoch，呈现侧丢弃陈旧 epoch 的槽；
+    //   k_reset_req：让 stage_pacing 复位探针/floor（新档位重新评估 k）。
+    std::atomic<uint32_t>    layout_epoch{1u};
+    std::atomic<bool>        k_reset_req{false};
+    uint64_t                 layout_drop_n{0ull};
+    uint32_t                 colour_w = 0u;   // 上一次颜色源尺寸（WGC 源窗口；0=未知）
+    uint32_t                 colour_h = 0u;
     mgpu::fg::XmConsumer     ring;
     mgpu::fg::MvDepthUpscale up;
     uint32_t                 ssw = 0, ssh = 0;   // stream（槽）尺寸
@@ -279,9 +356,12 @@ struct HostCtx {
     uint64_t                 reinit_ms = 0;      // poll_reinit 节拍（生产者重排版检测）
     // ---- HUDless/UI 支撑域（v3 §27.8：UI 不参与插值）----
     mgpu::fg::HudlessReconstruct hud;
+    // ★ 2026-12-28（UI 原图 RGBA8 → XeFG uiMode=2）：解码目标（W×H, R8G8B8A8_UNORM, UAV）
+    //   ★ 4 格环：worker 预取 depth=2 → 单缓冲会被下一批的 decode 覆盖（copy 还没跑）⇒ UI 错帧/边缘伪影。
+    Microsoft::WRL::ComPtr<ID3D12Resource> ui8_tex[4];
     mgpu::fg::HudlessLut         lut;
     // GPU 分段计时：prep（convert/decode/up2/patch）与 present（copy+tag/execute）
-    mgpu::host::GpuTimer         gt_prep, gt_pres;
+    mgpu::host::GpuTimer         gt_prep, gt_pres, gt_col;
     double                       gt_last_log_ms = 0.0;   // patch 的 3D LUT 颜色映射（失败即退回原始 patch）
     bool                     tag_hudless = false;
     // ---- prefetch（v3 §27.10/§27.14）：上一帧 Present 的空窗里把**下一槽**拷进 pool ----
@@ -298,6 +378,53 @@ struct HostCtx {
     ComPtr<ID3D12CommandAllocator>    pf_alloc;
     ComPtr<ID3D12GraphicsCommandList> pf_list;
     uint64_t                 pf_fence_val = 0ull;
+    // ★ 2026-12-25（消费卡加固·MV/DP 预取多槽 keyed）：
+    //   单 `pf_valid/pf_up2` 只能挂 1 帧预取 —— 空窗里若接连有 2 帧就绪，第 2 帧只能等下一轮 →
+    //   miss（MV/DP 解码落回 prep 关键路径，真机 k=3 观测到 `dec_up2 0.4–4ms` 的偶发抖动）。
+    //   现在按 (slot, frame_key) 记最多 8 条「已解码进该槽 local」的预取项（命中任一即可），
+    //   并用 2 张 pf 命令表交替提交（上一张还在 GPU 上也能继续预取下一张）。
+    struct MvPfEnt { bool valid = false; uint32_t slot = 0u; uint64_t seq = 0ull; };
+    MvPfEnt                  pf_set[8]{};
+    uint32_t                 pf_set_i = 0u;
+    uint64_t                 pf_hi = 0ull;      // 预取前沿（只向前：不重复预取更旧帧）
+    ComPtr<ID3D12CommandAllocator>    pf_alloc2;
+    ComPtr<ID3D12GraphicsCommandList> pf_list2;
+    uint64_t                 pf_fence_val2 = 0ull;
+    void pf_set_clear() {
+        for (auto& e : pf_set) { e.valid = false; e.slot = 0u; e.seq = 0ull; }
+        pf_set_i = 0u; pf_hi = 0ull;
+        pf_valid = false; pf_up2 = false;
+    }
+    bool pf_set_has(uint32_t slot, uint64_t seq) const {
+        for (const auto& e : pf_set) {
+            if (e.valid && e.slot == slot && e.seq == seq) { return true; }
+        }
+        return false;
+    }
+    bool pf_set_take(uint32_t slot, uint64_t seq) {
+        for (auto& e : pf_set) {
+            if (e.valid && e.slot == slot && e.seq == seq) { e.valid = false; return true; }
+        }
+        return false;
+    }
+    void pf_set_add(uint32_t slot, uint64_t seq) {
+        for (auto& e : pf_set) { if (e.valid && e.slot == slot) { e.valid = false; } }
+        MvPfEnt& e = pf_set[pf_set_i & 7u];
+        pf_set_i = (pf_set_i + 1u) & 7u;
+        e.valid = true; e.slot = slot; e.seq = seq;
+    }
+    void pf_set_prune(uint64_t cur_seq) {
+        for (auto& e : pf_set) { if (e.valid && e.seq < cur_seq) { e.valid = false; } }
+    }
+    // ★ 2026-12-23 诊断埋点：预取命中/失败原因计数（1Hz 打印，用于定位 dec+up2 不降的原因）
+    uint64_t                 pf_call = 0ull;
+    uint64_t                 pf_made = 0ull;
+    uint64_t                 pf_hit = 0ull;
+    uint64_t                 pf_miss = 0ull;
+    uint64_t                 pf_inval = 0ull;
+    uint64_t                 pf_nonew = 0ull;
+    uint64_t                 pf_fwait = 0ull;
+    uint64_t                 pf_busy = 0ull;
     uint32_t                 flip = 0;
     // 三态决策用的**输入间隔**：来自生产者时钟（frame_qpc_us 差分），不随遥测窗口重置
     mgpu::runtime::InputIntervalRing iv_in;
@@ -322,6 +449,25 @@ struct HostCtx {
     std::unique_ptr<mgpu::host::IColourSource> colour_source;
     // ★ 2026-12-19：stream packet 本帧只有颜色（菜单/FG off）：跳过 MV/DP/UI 解码与 XeFG tag。
     bool                     frame_colour_only = false;
+    bool                     prev_colour_only = false;   // 上一批是否 colour-only（菜单↔FG 转换边沿）
+    // ★ 2026-12-27（FG 数据有效性，89 §2 / 90）：DataHold1X 状态机（session/worker/k 不动）
+    mgpu::fg::data::ConsumerDataHold       data_hold;
+    mgpu::fg::data::ConsumerDataHoldConfig data_hold_cfg;
+    bool                     data_hold_cfg_init = false;
+    bool                     data_hold1x = false;
+    uint64_t                 data_hold_log_ms = 0ull;
+    // presenter/worker 侧异步信号：Execute 失败 / 输出退化（单调计数，pipeline 消费差值）
+    std::atomic<uint32_t>    data_exec_fail_seq{0};
+    uint32_t                 data_exec_fail_seen = 0u;
+    uint64_t                 data_degen_seen = 0ull;
+    // ★ 2026-12-23（菜单 quiet 窗口不冻结 / 同 WGC repeat-last-frame）：
+    //   publication 真停发（开菜单 300ms / 关菜单 600ms）时用上一帧颜色重复呈现（1X real-only），
+    //   保持 own presenter 的 Present/节拍不为 0；否则主线程会卡在 pf_q.take() 上（"卡一下"）。
+    bool                     colour_repeat = false;
+    uint64_t                 last_repeat_ms = 0ull;
+    uint64_t                 last_acq_ms = 0ull;         // 上次 acquire 成功的本地 tick（repeat 判据）
+    uint64_t                 last_real_pub_ms = 0ull;    // 上次拿到非 colour-only publication 的本地 tick
+    bool                     fg_off_seen = false;        // 诊断：已进入 FG off 退出流程
     // 带夹紧（opt-in）：默认关，对齐 v3 的 k_decide + frame_render_ms 封顶行为
     bool                     k_band_clamp = false;
     bool                     focus_game = false;
@@ -338,6 +484,8 @@ struct HostCtx {
     //   ⇒ 插值用错位 MV ⇒ 重影/错位/迟滞（真机确认，三次复现）。
     // ★ 2026-12-16：延迟诊断（ms）— cap: marker 时间→WGC 拿到颜色；pres: marker 时间→真帧 Present 返回
     uint64_t lat_cap_sum_ms = 0ull; uint32_t lat_cap_n = 0u; uint32_t lat_cap_max = 0u;
+    // ★ 延迟深挖：marker(PresentStart) → WGC 帧到达 capture lane（arrival），与 lat_cap（worker 取走）分开
+    uint64_t lat_arr_sum_ms = 0ull; uint32_t lat_arr_n = 0u; uint32_t lat_arr_max = 0u;
     uint64_t lat_pres_sum_ms = 0ull; uint32_t lat_pres_n = 0u; uint32_t lat_pres_max = 0u;
     // ★ 2026-12-19 验证实验：最近 1Hz 窗口真实输出帧率（仅 out_meas≈120 的稳定段采样）
     std::atomic<float> out_meas_last{0.0f};
@@ -416,6 +564,7 @@ struct HostCtx {
     // ★ 47：1X **不改 interp**（改 count = 重建 XeFG 资源 ⇒ 开菜单冻 4–6 s / 卡死）。
     //   `fg1x_k` 记住进入 1X 时库的 count 对应的 k，退出时只在 k 真的变了才恢复 interp。
     int      fg1x_k  = 1;
+    uint64_t fg1x_t0_ms = 0;           // ★ 82：进入 1X 的时刻（GetTickCount64；测 starve/1X 时长）
     uint32_t n_1x_enter = 0;           // 进入 1X 次数（诊断：菜单开关频率）
     uint32_t n_1x_interp_restore = 0;  // 退出 1X 时**真的**改了 interp 的次数（应≈0）
     bool     fg_prelimit = false; // ★ 预限帧门：先把输入限到目标(FG仍关/1X)，settle 后再开 FG
@@ -675,6 +824,48 @@ void host_apply_profile(const HostRunDesc& desc);
 
 // main() 的全部内容：参数 → host_init_* → 策略 → 循环骨架 → 收尾。
 int host_run(const HostRunDesc& desc);
+// ★ 2026-12-23（FG 态开关 consumer 架构）：带 supervisor 的入口。
+//   game 源（MGPU_HOST_SOURCE=game）默认由父进程守护：子进程在"游戏脱离 FG 态"时
+//   以 exit code 43 退出；父进程等 DfSync.fg_enabled 回到 1 后重新拉起一个全新子进程
+//   （42 = 切档重排同前）。MGPU_FG_SUPERVISE=0 关闭（退回直接 host_run）。
+int host_supervise_run(const HostRunDesc& desc);
+// 读取 DfSync 的 FG 门控：1=on / 0=off / -1=未知（无 producer / 老 producer）
+int  host_fg_gate_state();
+bool host_env_game_source();
+// ★ 2026-12-23（76 顶层结构）：FgLink/epoch 握手（ConsumerSupervisor ↔ ConsumerWorker ↔ Producer）
+//   worker 的 epoch 来自 env MGPU_FG_WORKER_EPOCH（0 = 非 worker/旧路径不过滤）。
+uint32_t host_worker_epoch();
+void     host_fg_link_hello();                   // worker HELLO：写 worker_epoch/state/pid
+void     host_fg_link_ready(uint32_t epoch);     // worker READY：写 worker_ready_epoch
+void     host_fg_link_exiting();                 // worker 退出前写状态
+// ★ 2026-12-25（docs/rewrite/84 §20）：事件总线（MGPU_FG_BUS=1）worker 侧接口。
+bool     host_bus_worker_on();                   // 本进程是否是 bus worker（MGPU_FG_BUS_WLINK 存在）
+bool     host_bus_paused();                      // 收到 EvStreamPause（1X 保活，不退出）
+void     host_bus_pump();                        // 泵 FgWorker（主循环 / stage_pacing 入口调）
+// ★ 2026-12-26（85 §15 / P3 增强）：W 真上屏信号 / 是否已 Active（standby 未 Active 前不碰 ring/呈现）。
+void     host_bus_notify_presented();
+bool     host_bus_active();
+bool     host_fg_link_active();                  // FgLink 有效（新架构生效）
+bool     host_fg_link_governor_alive();          // FgGovernor（游戏/harness 进程）仍在
+bool     host_fg_link_fg_on();                   // game_fg==1 && governor 活着（不含 user_enabled；调用方自行与 user_enabled 合取）
+bool     host_fg_link_epoch_stable(uint32_t e);  // ★ 2026-12-24：双读校验 req==game_epoch==e && fg_on && user_enabled
+bool     host_fg_link_reap_dead_governor();      // ★ 2026-12-24（P2）：游戏崩溃残留清理（仅 supervisor/console）
+bool     host_supervisor_lock_acquire();         // ★ 2026-12-24（P1-7）：ConsumerSupervisor 单实例锁
+void     host_sync_fg_from_link(HostCtx& h);     // ★ 2026-12-24（P0-3）：DfSync.fg_* 以 FgLink 为权威同步
+void     host_request_exit(int code);            // ★ 2026-12-24（P1-11）：worker 优雅退出请求（替代 TerminateProcess）
+bool     host_exit_requested();
+int      host_exit_code();
+uint32_t host_fg_link_game_pid();                // FgGovernor/游戏进程 pid（0=无 FgLink/未登记）
+uint32_t host_fg_link_game_epoch();
+uint32_t host_fg_link_req_epoch();
+uint32_t host_fg_link_active_epoch();
+void     host_fg_link_set_active_epoch(uint32_t e, uint32_t worker_pid, uint32_t sup_state);
+void     host_fg_link_set_sup_state(uint32_t st, uint32_t worker_pid);
+void     host_fg_link_clear_worker();            // worker 退出：清 worker_epoch/ready/pid
+bool     host_fg_link_user_enabled();
+void     host_fg_link_set_user_enabled(bool on);
+// 覆盖窗延迟显示（到第一帧内容就绪时才 show；见 HostCtx.win_shown）
+void host_show_overlay(HostCtx& h);
 
 // ---- 跨文件函数声明（由定义行原样生成，别手改）----
 double now_ms();
@@ -688,11 +879,15 @@ HWND create_osd_window();
 int parse_rates(int (&rates)[12]);
 double dwm_comp_period_ms();
 void host_session_tick(HostCtx& h);
+// ★ 2026-12-19：检测生产者重排版（MV/DP 动态尺寸）并在需要时重开 ring 映射/更新 ssw/ssh。
+void host_maybe_reinit_ring(HostCtx& h);
 // ★★ 2026-12-14：把消费者的 TransportPlan 发给生产者（幂等；握手/初始化等待循环都会调）。
 void host_publish_plan(HostCtx& h);
 bool submit_and_wait(HostCtx& h);
 HWND find_game_window(const wchar_t* exe);
-bool tag_backbuffer_rect(mgpu::fg::XessFgBackend& fg, uint32_t pid, uint32_t w, uint32_t h);
+HWND find_game_window_for_pid(uint32_t pid);     // ★ 2026-12-24：按 FgGovernor 的 game_pid 绑定窗口
+bool tag_backbuffer_rect(mgpu::fg::XessFgBackend& fg, uint32_t pid,
+                         uint32_t base_x, uint32_t base_y, uint32_t w, uint32_t h);
 bool drain_game(HostCtx& h, uint32_t max_frames = 4u);
 // ↓ 这两个是多行签名的定义（头文件里的声明由脚本按"单行定义"生成，故手工补上）
 bool tag_res(mgpu::fg::XessFgBackend& fg, ID3D12CommandList* list, uint32_t pid,
@@ -725,19 +920,56 @@ StageResult stage_record_submit(LoopState& lc, PrepSlot& sl);   // v4: worker �
 // ★ S2（2026-12-11）：自持呈现模式的"记录"—— 只做 colour sink→scratch + 内部 Execute，
 //   **完全不碰链的后缓冲**，因此可以安全地跑在 worker 里（presenter 只剩 copy+Present）。
 // `do_exec` = false：只做 A 段（sink→realTex 拷贝，worker）；true：只做 B 段（XeFG Execute，**presenter**）
+// ★ 2026-12-22（lat2 延迟实验）：`MGPU_OWN_EXEC_WORKER=1` 时 B 段（Execute）也搬到 worker
+//   （在 A 段之后立刻提交），这样批 N 的 4 帧在展示时 GPU 已经在跑批 N+1 的 Execute；
+//   配合 `MGPU_OWN_MAXLAT=1/2` 才能把 own presenter 的 Present→flip 队列深度（~3 帧 ≈ 30ms）降下来。
+//   pf 深度在开启时被强制为 1（outs 只有 2 个 parity，Execute(N+2) 会与 present(N) 的 outs 同 parity 冲突）。
+inline bool own_exec_worker_on() {
+    static const bool v = [] {
+        const char* e = std::getenv("MGPU_OWN_EXEC_WORKER");
+        return (e != nullptr) && (e[0] == '1');
+    }();
+    return v;
+}
+// ★★ 2026-12-22（方案 A，docs/rewrite/71 §3）：消费端异步 prep/exec 批环（默认关，A/B）。
+//   `MGPU_OWN_ASYNC=1` 且在 OwnPresenter 创建时成功建环（own_presenter_async_on）才生效。
+inline bool own_async_on() {
+    static const bool v = [] {
+        const char* e = std::getenv("MGPU_OWN_ASYNC");
+        return (e != nullptr) && (e[0] == '1');
+    }();
+    return v;
+}
+// 统一谓词：异步批环是否真的生效（env + 环已建 + COPY 队列可用）。pipeline/present 必须一致。
+inline bool own_async_ready(const HostCtx& h) {
+    return own_async_on() && h.own_mode && h.own_presenter != nullptr &&
+           h.own_copy_q && h.q_copy != nullptr && h.copy_fence != nullptr;
+}
 StageResult stage_record_own(LoopState& lc, PrepSlot& sl, bool do_exec = true);
+// ★ 2026-12-22（方案 A）：异步批环路径 —— worker 在"颜色+MV/DP 就绪"后立刻：
+//   acquire 槽 → A（COPY 队列 sink/hud→槽位）→ B（槽位 DIRECT list 上 Execute）→ submit(Signal fence)。
+//   结果写入 sl.own_slot / sl.own_real / sl.submitted，presenter 只做 present_slot。
+StageResult stage_record_own_async(LoopState& lc, PrepSlot& sl);
 void stage_window(LoopState& lc);
 void worker_loop(LoopState& lc);
+void fence_probe_loop(LoopState& lc);
 int host_init_params(HostInitParams& p);
 int host_init_window(HostCtx& h, HostInitParams& p, HostSetup& s);
 int host_init_device(HostCtx& h, HostInitParams& p, HostSetup& s);
 int host_init_chain(HostCtx& h, HostInitParams& p, HostSetup& s);
 int host_init_targets(HostCtx& h, HostInitParams& p, HostSetup& s);
 int host_init_inputs(HostCtx& h, HostInitParams& p, HostSetup& s);
+int host_init_inputs_pre(HostCtx& h, HostInitParams& p, HostSetup& s);   // ★ 85 §18：producer 无关部分（可预建）
+int host_init_inputs_ring(HostCtx& h, HostInitParams& p, HostSetup& s);  // ★ 85 §18：ring 等待/配对/pools（attach）
 int host_init_session(HostCtx& h, HostInitParams& p, HostSetup& s);
 int host_init_overlay(HostCtx& h, HostInitParams& p, HostSetup& s);
 int host_init_capture(HostCtx& h, HostInitParams& p, HostSetup& s);
 void host_shutdown(HostCtx& h, HostInitParams& p);
+// ★ 2026-12-26（86 §4-1）：事件总线 EvResetLayout 的 **in-proc canvas 重建**（主线程，持 ring_mu、
+//   pf worker 已暂停）：销毁 XeFG context → ResizeBuffers(自己的链) → 重建 canvas 相关资源
+//   （colour sink / up / up2 / hud / lut / ui_local / of_fb）→ 重建 OwnPresenter(新 W×H,k≥4)。
+//   返回 false = 失败（调用方回落 exit 42 同 sid 重拉）。
+bool host_bus_canvas_rebuild(HostCtx& h, uint32_t nw, uint32_t nh);
 
 }  // namespace mgpu::host
 #endif  // _WIN32

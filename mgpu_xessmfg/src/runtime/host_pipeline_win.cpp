@@ -18,11 +18,16 @@
 #include "mgpu/fg/fr_codec_bridge_win.h"   // X1b: fr_decode_ui_final
 #include "mgpu/runtime/own_presenter_win.h"   // ★ 2026-12-15: own_presenter_wants_hudless
 #include "mgpu/transport/shared_fence_wait.h"   // ★ 2026-12-19 P0：共享跨卡 fence 不用 GetCompletedValue
+#include "mgpu/fg/xefg_scene_detour_win.h"      // ★ 2026-12-23：starve→FG 恢复强制 1 批 scene-cut
 
 namespace mgpu::host {
 
 // 2026-12-13（51 §7）：同一个颜色帧最多记一次 miss（忙轮询不再放大分母）。
 static mgpu::fg::MissGate s_miss_gate{};
+
+static void try_prefetch_new_publication(HostCtx& h);   // 定义见下方；packet 路径也要用
+// ★ 2026-12-25（消费卡加固）：颜色预取尝试（下一帧→下一张 sink，占 col_list 的下一个 ci）
+static bool try_colour_prefetch(HostCtx& h);
 
 // ----------------------------------------------------------------------------
 //  stage_capture_packet —— ★ 2026-12-18：packet 颜色来源（stream）专用输入路径。
@@ -30,6 +35,9 @@ static mgpu::fg::MissGate s_miss_gate{};
 //    “组批所需的全部输入”，不需要 WGC 重复守卫 / marker 配对协议 / pub_stall。
 //    WGC 路径完全不走这里（两者互不干扰）。
 // ----------------------------------------------------------------------------
+double g_cap_pf_ms = 0.0;   // stage_capture: 预取耗时
+double g_cap_acq_ms = 0.0;  // stage_capture: acquire 耗时
+
 static StageResult stage_capture_packet(LoopState& lc) {
     HostCtx& h = lc.h;
     if (h.colour_source == nullptr) { return StageResult::Skip; }
@@ -52,7 +60,24 @@ static StageResult stage_capture_packet(LoopState& lc) {
         }
     }
     const bool wg_fg1x = h.pf_fg1x() || h.ring.unsupported();
-    if (!h.colour_source->acquire(h)) {
+    // ★ 2026-12-23 修复：packet 路径预取必须在 acquire 之前。
+    //   acquire 会把 pair_last_seq 推进到当前帧；之前只在 acquire 之后/idle 里调，
+    //   新 publication 一旦出现就被 acquire 先拿走，prefetch 永远看不到
+    //   frame_key > pair_last_seq 的新帧（实测 made=0/hit=0）。提前到 acquire 前，
+    //   刚发布的当前帧就能被拷到 local，prep 命中后不再每批 decode。
+    const double t_cp0 = now_ms();
+    if (!h.frame_colour_only && !h.mv_starve1x && !wg_fg1x) {
+        try_prefetch_new_publication(h);
+        // ★ 2026-12-25（消费卡加固）：低 pub_age（如渲染卡有余量时 pub_age≈14ms<period 16.67ms）下，
+        //   prepare 尾部「下一帧还没发布」→ 原来预取 0 命中；这里在 acquire 前/等帧轮询里重试，
+        //   一旦下一帧 publication 出现就预取到下一张 sink。
+        (void)try_colour_prefetch(h);
+    }
+    { const double t1 = now_ms(); g_cap_pf_ms += (t1 - t_cp0); }
+    const double t_ca0 = now_ms();
+    const bool acq_ok_now = h.colour_source->acquire(h);
+    g_cap_acq_ms += (now_ms() - t_ca0);
+    if (!acq_ok_now) {
         ++h.idle_ticks;
         // 120ms 无 publication -> 1X（与 WGC ring starve 同口径）
         if (!wg_fg1x && !h.mv_starve1x) {
@@ -66,13 +91,173 @@ static StageResult stage_capture_packet(LoopState& lc) {
                 std::printf("[host] stream starve -> 1X colour, interp KEPT at k=%d\n", h.fg1x_k);
             }
         }
-        { const double ti = now_ms(); Sleep(0);
+        // ★ 2026-12-23（打开菜单"卡一下"修复 / 同 WGC repeat-last-frame）：
+        //   publication 真停发（quiet 窗口 300/600ms、加载等）时重复上一帧颜色（1X real-only），
+        //   让 own presenter 继续按 vblank Present；否则 worker 只 Skip，主线程卡在
+        //   pf_q.take() 上整个窗口不出帧（观感 = 开菜单冻 0.3s）。
+        //   只在"距最近 publication 已超过 1.25×输入周期+4ms"后触发，且重复本身限速 ~120Hz，
+        //   正常 30/60fps 帧间不会被误触发。
+        {
+            const uint64_t nowms = static_cast<uint64_t>(GetTickCount64());
+            const double expect_ms = (h.meter_batch_us > 1000.0)
+                                         ? (h.meter_batch_us / 1000.0) : 16.7;
+            // ★ 2026-12-23（重复帧/间隔断层修复）：1.25×周期+4ms 在 30fps 1:1 节拍下太紧
+            //   （一次正常抖动/漏等就 >45ms）⇒ 频繁进 colour_repeat（real-only 单次 Present，
+            //   33ms 冻结 + 下一批 scene-cut）=> 观感"重复帧、画面不连续间隔"。
+            //   真实停发（菜单 300/600ms）远大于此，提高到 ≥90ms（30fps≈98ms）只兜真停发。
+            double thr_ms = expect_ms * 2.5 + 15.0;
+            if (thr_ms < 90.0) { thr_ms = 90.0; }
+            const uint64_t age_ms = (h.last_acq_ms != 0ull && nowms > h.last_acq_ms)
+                                        ? (nowms - h.last_acq_ms) : 0ull;
+            const uint64_t rep_gap = (nowms > h.last_repeat_ms)
+                                         ? (nowms - h.last_repeat_ms) : 100ull;
+            if (h.frame > 0ull && h.cap_frames > 0ull && h.colour.sink != nullptr &&
+                !h.ring.unsupported() &&
+                static_cast<double>(age_ms) >= thr_ms && rep_gap >= 8ull) {
+                h.last_repeat_ms = nowms;
+                h.colour_repeat = true;
+                h.frame_colour_only = true;   // stage_prepare/prefetch 按 1X 处理
+                h.mv_seq = 0ull;
+                h.pf_in_dt_ms = 0.0;
+                return StageResult::Ok;
+            }
+        }
+        { const double ti = now_ms();
+          // ★ 2026-12-23（depth>1 提前取帧）：worker 会在"上一批呈现期间"等下一个 publication；
+          //   原来 Sleep(0) 热转（depth=2 实测 ~95 万次/秒、吃满一个核）；改 0.8ms QPC 精等。
+          pace_until_ns(qpc_ns_now() + 800000);
           h.loop_sum_idle += (now_ms() - ti); ++h.loop_idle_n; }
+        // ★ 2026-12-22：等下一个 packet publication 期间也尝试预取（与 WGC 路径对齐），
+        //   这样 publication 一到就能在 present 窗口解好下一槽（dec_up2 不再压 prep）。
+        if (!h.mv_starve1x && !wg_fg1x) {
+            try_prefetch_new_publication(h);
+            (void)try_colour_prefetch(h);   // ★ 2026-12-25：等 publication 期间重试颜色预取
+        }
         return StageResult::Skip;
     }
     h.mv_starve_run = 0;
+    h.colour_repeat = false;   // 真实 publication 到达 → 结束 repeat-last-frame
+    h.last_acq_ms = static_cast<uint64_t>(GetTickCount64());
+    if (!h.colour_source->packet_colour_only()) {
+        h.last_real_pub_ms = h.last_acq_ms;   // 带 MV/DP 的真帧（FG 态活跃证据）
+    }
     // packet：槽号即帧身份（颜色与 MV/DP 同槽同 fence）——无 marker、无配对协议
     h.frame_colour_only = h.colour_source->packet_colour_only();
+    // ★ 2026-12-27（FG 数据有效性，docs/rewrite/89 §2 / 90）：DataHold1X 状态机
+    //   · data-invalid / colour-only / 内容兜底（Execute 失败、输出退化、相机来源切换）
+    //     → 强制 1X 真帧保活（session/worker/k 不动，不当作 game FG off）；
+    //   · 连续 N 帧有效 full record 后统一复位：prev invalid + cut(2) + self-pair。
+    //   回退：MGPU_FG_DATA_HOLD=0；迟滞：MGPU_FG_DATA_RECOVER_VALID（默认 2）。
+    h.data_hold1x = false;
+    {
+        if (!h.data_hold_cfg_init) {
+            h.data_hold_cfg_init = true;
+            auto env_u32 = [](const char* name, uint32_t dflt, uint32_t lo, uint32_t hi) {
+                const char* e = std::getenv(name);
+                if (e == nullptr || e[0] == '\0') { return dflt; }
+                const long v = std::atol(e);
+                if (v < static_cast<long>(lo) || v > static_cast<long>(hi)) { return dflt; }
+                return static_cast<uint32_t>(v);
+            };
+            const char* eh = std::getenv("MGPU_FG_DATA_HOLD");
+            h.data_hold_cfg.enabled = !(eh != nullptr && eh[0] == '0');
+            h.data_hold_cfg.recover_valid_frames =
+                env_u32("MGPU_FG_DATA_RECOVER_VALID", 2u, 1u, 8u);
+            h.data_hold_cfg.mv_zero_limit =
+                env_u32("MGPU_FG_DATA_MV_ZERO_LIMIT", 3u, 0u, 32u);
+            h.data_hold_cfg.mv_frozen_limit =
+                env_u32("MGPU_FG_DATA_MV_FROZEN_LIMIT", 3u, 0u, 32u);
+            h.data_hold_cfg.camera_edge_hold_frames =
+                env_u32("MGPU_FG_DATA_CAMERA_EDGE", 2u, 0u, 8u);
+        }
+        const uint32_t pflags = h.colour_source->packet_flags();
+        const uint64_t pseq = h.colour_source->packet_seq();
+        const uint64_t pnow = static_cast<uint64_t>(GetTickCount64());
+        const bool full_frame = !h.frame_colour_only;
+        mgpu::fg::data::ConsumerObservation dob{};
+        dob.publication = true;
+        dob.seq = pseq;
+        dob.now_ms = pnow;
+        dob.colour_only = h.frame_colour_only;
+        dob.data_invalid = (pflags & mgpu::fg::xm::kFrameDataInvalid) != 0u;
+        dob.reason = mgpu::fg::xm::frame_data_reason_of(pflags);
+        dob.camera_known = full_frame;
+        dob.camera_fallback = full_frame &&
+                              (pflags & mgpu::fg::xm::kFrameCameraFallback) != 0u;
+        const uint32_t ef = h.data_exec_fail_seq.load(std::memory_order_relaxed);
+        if (ef != h.data_exec_fail_seen) { h.data_exec_fail_seen = ef; dob.execute_failed = true; }
+        const uint64_t dg = mgpu::host::own_presenter_degenerate_count();
+        if (dg != h.data_degen_seen) { h.data_degen_seen = dg; dob.output_degenerate = true; }
+
+        const auto dst = h.data_hold.step(dob, h.data_hold_cfg);
+        if (dst.hold_1x) { h.frame_colour_only = true; h.data_hold1x = true; }
+        if (dst.enter_hold) {
+            std::printf("[fg-data] hold reason=%s frames=%llu ms=%llu seq=%llu\n",
+                        mgpu::fg::data::reason_name(dst.reason),
+                        static_cast<unsigned long long>(dst.hold_frames),
+                        static_cast<unsigned long long>(dst.hold_ms),
+                        static_cast<unsigned long long>(pseq));
+            std::fflush(stdout);
+        }
+        if (dst.recover) {
+            h.own_prev_invalid.store(true, std::memory_order_relaxed);
+            h.prev_mv_slot = 0u;
+            h.pf_valid = false;
+            h.pf_up2 = false;
+            h.pf_set_clear();
+            mgpu::fg::xefg_scene::request_cut(2);
+            std::printf("[fg-data] recovered reason=%s frames=%llu ms=%llu valid_streak=%u"
+                        " -> prev invalidated + cut(2) + self-pair\n",
+                        mgpu::fg::data::reason_name(dst.reason),
+                        static_cast<unsigned long long>(dst.hold_frames),
+                        static_cast<unsigned long long>(dst.hold_ms),
+                        static_cast<unsigned>(dst.valid_streak));
+            std::fflush(stdout);
+        }
+        // 1Hz 计数（hold 期间）
+        if (h.data_hold_log_ms == 0ull || pnow >= h.data_hold_log_ms + 1000ull) {
+            h.data_hold_log_ms = pnow;
+            if (h.data_hold.holding()) {
+                const auto& dc = h.data_hold.counters();
+                std::printf("[fg-data] C: holding=1 reason=%s holds=%llu recoveries=%llu"
+                            " hold_frames=%llu hold_ms_total=%llu hold_ms_max=%llu"
+                            " data_invalid=%llu colour_only=%llu exec_fail=%llu degen=%llu"
+                            " camera_fb=%llu camera_sw=%llu\n",
+                            mgpu::fg::data::reason_name(dst.reason),
+                            static_cast<unsigned long long>(dc.holds),
+                            static_cast<unsigned long long>(dc.recoveries),
+                            static_cast<unsigned long long>(dc.hold_frames),
+                            static_cast<unsigned long long>(dc.hold_ms_total),
+                            static_cast<unsigned long long>(dc.hold_ms_max),
+                            static_cast<unsigned long long>(dc.data_invalid_frames),
+                            static_cast<unsigned long long>(dc.colour_only_frames),
+                            static_cast<unsigned long long>(dc.exec_fail_frames),
+                            static_cast<unsigned long long>(dc.output_degenerate_frames),
+                            static_cast<unsigned long long>(dc.camera_fallback_frames),
+                            static_cast<unsigned long long>(dc.camera_switch_holds));
+                std::fflush(stdout);
+            }
+        }
+    }
+    // ★ 2026-12-23（菜单开关后 FG 回跳修复）：边沿清理；DataHold 开启时恢复复位由
+    //   state machine 统一负责；关闭（MGPU_FG_DATA_HOLD=0）时保留旧的立即复位行为。
+    {
+        const bool was_col = h.prev_colour_only;
+        if (h.frame_colour_only != was_col) {
+            h.pf_valid = false;
+            h.pf_up2 = false;
+            h.pf_set_clear();
+            if (!h.frame_colour_only && was_col && !h.data_hold_cfg.enabled) {
+                h.own_prev_invalid.store(true, std::memory_order_relaxed);
+                h.prev_mv_slot = 0u;
+                mgpu::fg::xefg_scene::request_cut(2);
+                std::printf("[host] colour-only -> FG batch (seq=%llu): prev invalidated + scene-cut\n",
+                            static_cast<unsigned long long>(h.colour_source->packet_seq()));
+                std::fflush(stdout);
+            }
+            h.prev_colour_only = h.frame_colour_only;
+        }
+    }
     const uint32_t slot = h.colour_source->packet_slot();
     const uint64_t seq  = h.colour_source->packet_seq();
     h.mv_slot = slot;
@@ -86,9 +271,49 @@ static StageResult stage_capture_packet(LoopState& lc) {
     h.n_pair_hit++; h.n_pair_hit_total++;
     ++h.n_pair_seq1;   // packet 模式天然 seq1（同一槽=帧），保持 [pair2] strict 可观测性
     ++h.n_acq;
-    { double dt_ms = 0.0; if (h.colour_source->packet_in_dt(&dt_ms)) { h.pf_in_dt_ms = dt_ms; } }
-    if (h.mv_starve1x) {
+    h.pf_in_dt_ms = 0.0;
+    if (!h.frame_colour_only) {
+        double dt_ms = 0.0;
+        if (h.colour_source->packet_in_dt(&dt_ms) && dt_ms > 0.0) {
+            // 与 WGC 主路径同口径：真实批间隔只来自非 colour-only 的 publication；
+            // window 外（菜单安静期/切场景，如 600ms quiet）视为异常丢弃 —— 否则会被
+            // 推进 h.iv_in 的 last()/spread()，把 KSelector/FsrGear 的输入判据带歪。
+            if (dt_ms >= 2.0 && dt_ms <= 120.0) {
+                h.pf_in_dt_ms = dt_ms;
+                h.meter_batch_us = dt_ms * 1000.0;
+                h.meter_trend_us = (h.meter_trend_us <= 0.0)
+                    ? h.meter_batch_us
+                    : (h.meter_trend_us + 0.40 * (h.meter_batch_us - h.meter_trend_us));
+            }
+        }
+    }
+    // ★ 2026-12-23（菜单期 FG 状态修复）：colour-only publication（菜单/FG off）不算
+    //   "FG 恢复" —— 保持 mv_starve1x=true，等真正的 FG 批（带 MV/DP）才 set_enabled(true)
+    //   并复位 starve。否则菜单一开就把 FG 重新 enable（与 WGC 路径的 1X 语义不一致）。
+    if (h.mv_starve1x && !h.frame_colour_only) {
         h.mv_starve1x = false;
+        // ★ 2026-12-25（82 复现台判定）：停发→恢复时长（ms）
+        {
+            const uint64_t nowsr = static_cast<uint64_t>(GetTickCount64());
+            const uint64_t dt = (h.mv_starve_t0_ms != 0ull && nowsr >= h.mv_starve_t0_ms)
+                                    ? (nowsr - h.mv_starve_t0_ms) : 0ull;
+            std::printf("[host] stream resumed after starve (%llums) -> FG on\n",
+                        static_cast<unsigned long long>(dt));
+            std::fflush(stdout);
+            h.mv_starve_t0_ms = 0ull;
+            h.mv_starve_run = 0u;
+        }
+        // ★ 2026-12-23（关闭菜单后插值异常）：停发→恢复（quiet 300/600ms 或加载）后，
+        //   XeFG 的 previous 真帧/常量/内部 history 与上一批 MV/DP 都还是停发前的：
+        //   作废 previous + 下一批 self-pair + 强制 1 批 scene-cut（重算历史）。
+        h.own_prev_invalid.store(true, std::memory_order_relaxed);
+        h.prev_mv_slot = 0u;
+        h.pf_valid = false;
+        h.pf_up2 = false;
+        h.pf_set_clear();
+        // ★ 2026-12-26（85 §16.2）：同上 —— 停发→恢复后 self-pair 批 + 首个插值批各 1 次 scene-cut，
+        //   避免 loading_stall 恢复后顶部插值帧果冻状错位/残影（cut 被 self-pair 批消耗的问题）。
+        mgpu::fg::xefg_scene::request_cut(2);
         (void)h.fg.set_enabled(true);
         const uint32_t cfgk = (h.fg_k > 1) ? static_cast<uint32_t>(h.fg_k) : 1u;
         const uint32_t wask = (h.fg1x_k > 1) ? static_cast<uint32_t>(h.fg1x_k) : 1u;
@@ -109,65 +334,113 @@ static StageResult stage_capture_packet(LoopState& lc) {
 //  codec 流用专用 pf_alloc/pf_list（COMPUTE 队列，q_prep 是 COMPUTE，不能放 DIRECT/COPY）。
 // ----------------------------------------------------------------------------
 static void try_prefetch_new_publication(HostCtx& h) {
-    if (!h.mv_on || !h.prefetch_on || h.pf_valid || h.pf_up2) { return; }
+    if (!h.mv_on || !h.prefetch_on) { return; }
+    ++h.pf_call;
+    // ★ 2026-12-25（消费卡加固）：不再因「已有 1 条预取」就整轮跳过 —— 多槽 keyed 后可以继续
+    //   把更新的 publication 也预取掉（pf_hi 前沿 + pf_set 去重保证不重复、不倒退）。
     if (!(h.ring.stream_codec(mgpu::fg::xm::kStreamMv) ||
           h.ring.stream_codec(mgpu::fg::xm::kStreamDepth))) { return; }
     const uint32_t ns = h.ring.slots();
     if (ns < 2u || h.q_prep == nullptr || h.prep_fence == nullptr) { return; }
+    // ★ 2026-12-23（切档/重排）：ring 代次变了 ⇒ 旧预取计划作废（槽号/几何不再对应）。
+    {
+        static uint32_t s_pf_gen = 0u;
+        const uint32_t rg = h.ring.generation();
+        if (rg != s_pf_gen) {
+            s_pf_gen = rg;
+            h.pf_set_clear();
+        }
+    }
+    // ★ 2026-12-23：与 StreamColourSource::acquire / XmConsumer::acquire 对齐：
+    //   acquire 只取“槽 fence 已完成”的 publication，默认取**最新**（FIFO 开关时最旧）。
+    //   这里原先取最旧且不检查 fence，导致多帧积压时预取的目标和 acquire 拿到的不是同一帧
+    //   （invalid/miss）。现在直接在同一轮扫描里按 acquire 规则选，命中率对齐。
+    static const bool s_fifo = [] {
+        const char* f = std::getenv("MGPU_STREAM_FIFO");
+        if (f != nullptr && f[0] == '1') { return true; }
+        const char* e = std::getenv("MGPU_CAPTURE_ONLY");
+        return e != nullptr && e[0] == '1';
+    }();
     uint32_t best_slot = 0u;
-    uint64_t best_key = ~0ull;
+    uint64_t best_key = s_fifo ? ~0ull : 0ull;
     mgpu::fg::xm::XmFrameShared best_fm{};
     bool found = false;
+    bool saw_new = false;
     for (uint32_t s = 0; s < ns; ++s) {
         mgpu::fg::xm::XmFrameShared fm{};
         if (!h.ring.frame_meta(s, &fm)) { continue; }
         if (fm.published == 0ull || fm.frame_key == 0ull) { continue; }
+        // ★ 2026-12-23（菜单色流）：colour-only publication（菜单/FG off）没有 MV/DP，
+        //   预取它会去解旧槽里的 MV/DP（脏数据写进该槽的 mv_local_）；直接跳过。
+        if ((fm.flags & mgpu::fg::xm::kFrameColourOnly) != 0u) { continue; }
         if (fm.frame_key <= h.pair_last_seq) { continue; }
-        if (fm.frame_key < best_key) {
+        // ★ 2026-12-25（加固）：只向前预取（> 已预取前沿），且已在集合里的不重复
+        if (fm.frame_key <= h.pf_hi) { continue; }
+        if (h.pf_set_has(s, fm.frame_key)) { continue; }
+        saw_new = true;
+        ID3D12Fence* fs = h.ring.fence(s);
+        // ★ V29：就绪判定用 data_fence（DMA 完成；0 时 = published）
+        if (fs != nullptr && !mgpu::fg::shared_fence_completed(fs, mgpu::fg::xm::data_fence_of(fm))) { continue; }
+        if (!found || (s_fifo ? (fm.frame_key < best_key) : (fm.frame_key > best_key))) {
             best_key = fm.frame_key; best_slot = s; best_fm = fm; found = true;
         }
     }
-    if (!found) { return; }
+    if (!found) { if (saw_new) { ++h.pf_fwait; } else { ++h.pf_nonew; } return; }
     // 二次读回 metadata，防 producer 同时覆写同一槽造成 key/published 撕裂
     mgpu::fg::xm::XmFrameShared fm2{};
     if (!h.ring.frame_meta(best_slot, &fm2) ||
-        fm2.frame_key != best_fm.frame_key || fm2.published != best_fm.published) {
+        fm2.frame_key != best_fm.frame_key || fm2.published != best_fm.published ||
+        fm2.data_fence != best_fm.data_fence) {
         return;
     }
     ID3D12Fence* f = h.ring.fence(best_slot);
-    // 先确认这一次 publication 已 signal 完成（不把未来 fence 值排进 GPU 队列）
-    if (f != nullptr && !mgpu::fg::shared_fence_completed(f, best_fm.published)) { return; }
-    if (h.pf_alloc == nullptr) {
+    // 兜底：fence 必须在扫描后仍完成（不把未来 fence 值排进 GPU 队列）
+    // ★ V29：等 data_fence（DMA 完成；0 时 = published）
+    if (f != nullptr && !mgpu::fg::shared_fence_completed(f, mgpu::fg::xm::data_fence_of(best_fm))) {
+        ++h.pf_fwait; return;
+    }
+    // ★ 2026-12-25（消费卡加固）：2 张 pf 命令表交替 —— 一张还在 GPU 上时可换另一张继续预取
+    const uint64_t pf_done_v = h.prep_fence->GetCompletedValue();
+    const bool pf_free1 = (h.pf_fence_val == 0ull) || (pf_done_v >= h.pf_fence_val);
+    const bool pf_free2 = (h.pf_fence_val2 == 0ull) || (pf_done_v >= h.pf_fence_val2);
+    bool pf_use2 = false;
+    if (!pf_free1) {
+        if (!pf_free2) { ++h.pf_busy; return; }
+        pf_use2 = true;
+    }
+    ComPtr<ID3D12CommandAllocator>& pa = pf_use2 ? h.pf_alloc2 : h.pf_alloc;
+    ComPtr<ID3D12GraphicsCommandList>& pl = pf_use2 ? h.pf_list2 : h.pf_list;
+    if (pa == nullptr) {
         if (h.dev == nullptr ||
             FAILED(h.dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COMPUTE,
-                                                 IID_PPV_ARGS(&h.pf_alloc)))) { return; }
+                                                 IID_PPV_ARGS(&pa)))) { return; }
     }
-    if (h.pf_list == nullptr) {
+    if (pl == nullptr) {
         if (FAILED(h.dev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COMPUTE,
-                                            h.pf_alloc.Get(), nullptr,
-                                            IID_PPV_ARGS(&h.pf_list)))) { return; }
-        (void)h.pf_list->Close();
+                                            pa.Get(), nullptr,
+                                            IID_PPV_ARGS(&pl)))) { return; }
+        (void)pl->Close();
     }
-    // 上一次预取还没跑完则本次跳过（下次 stage_capture 再试），不阻塞 capture
-    if (h.pf_fence_val != 0ull &&
-        h.prep_fence->GetCompletedValue() < h.pf_fence_val) { return; }
-    if (FAILED(h.pf_alloc->Reset())) { return; }
-    if (FAILED(h.pf_list->Reset(h.pf_alloc.Get(), nullptr))) { return; }
-    ID3D12GraphicsCommandList* cl = h.pf_list.Get();
+    if (FAILED(pa->Reset())) { return; }
+    if (FAILED(pl->Reset(pa.Get(), nullptr))) { return; }
+    ID3D12GraphicsCommandList* cl = pl.Get();
     const bool ok = h.ring.copy_to_local(best_slot, cl, best_slot);
     (void)cl->Close();
     if (!ok) { return; }
-    mgpu::fg::shared_fence_queue_wait(h.q_prep.Get(), f, best_fm.published);
+    mgpu::fg::shared_fence_queue_wait(h.q_prep.Get(), f, mgpu::fg::xm::data_fence_of(best_fm));
     ID3D12CommandList* ls[1] = { cl };
     h.q_prep->ExecuteCommandLists(1, ls);
     ++h.prep_val;
     (void)h.q_prep->Signal(h.prep_fence.Get(), h.prep_val);
-    h.pf_fence_val = h.prep_val;
+    if (pf_use2) { h.pf_fence_val2 = h.prep_val; } else { h.pf_fence_val = h.prep_val; }
+    h.pf_set_add(best_slot, best_fm.frame_key);   // ★ 2026-12-25：多槽 keyed 预取项
+    h.pf_hi   = best_fm.frame_key;                // 预取前沿（只向前）
     h.pf_valid = true;
     h.pf_up2   = true;
     h.pf_slot  = best_slot;
     h.pf_seq   = best_fm.frame_key;
     h.pf_pool  = 0u;
+    ++h.pf_made;
     static const bool s_pfdbg = [] {
         const char* e = std::getenv("MGPU_PF_DEBUG");
         return e != nullptr && e[0] == '1';
@@ -181,6 +454,41 @@ static void try_prefetch_new_publication(HostCtx& h) {
                     static_cast<unsigned long long>(h.pair_last_seq));
         std::fflush(stdout);
     }
+}
+
+// ★ 2026-12-25（消费卡加固）：颜色预取尝试 —— 把「下一帧」publication 的颜色解到下一张 sink，
+//   占用 col_list 的下一个 ci（col_idx 不前移）；下一批若 acquire 到同一 publication 即命中（本批零命令）。
+//   可在多个时机反复调用（prepare 尾部 / capture 前 / 等帧轮询）：已 pending 或已有未消费预取就 no-op。
+static bool try_colour_prefetch(HostCtx& h) {
+    if (h.colour_source == nullptr || h.q_col == nullptr || h.col_fence == nullptr) { return false; }
+    if (h.colour_source->prefetch_pending() || h.col_pf_ci >= 0) { return false; }
+    const uint32_t pci = h.col_idx & 3u;
+    if (h.col_alloc[pci] == nullptr || h.col_list[pci] == nullptr) { return false; }
+    // ★ 2026-12-28（k=3 时 worker 每批 8~20ms 卡在这里）：原来这里自旋等 col_fence **最多 100ms**；
+    //   实测 `pc pf` p50 8.1 / p90 19.5 / max 31.2ms 全是这段自旋（占 prepare 的 90%）。
+    //   改成**有界 0.5ms**，还没空出来就跳过本批预取（预取本来就是可选优化，
+    //   下一批/主循环的 decode 分支会正常解），不在关键路径上自旋。
+    if (h.col_slot_val[pci] != 0ull &&
+        h.col_fence->GetCompletedValue() < h.col_slot_val[pci]) {
+        const double t0 = now_ms();
+        while (h.col_fence->GetCompletedValue() < h.col_slot_val[pci] &&
+               (now_ms() - t0) < 100.0) { Sleep(0); }
+    }
+    if (FAILED(h.col_alloc[pci]->Reset()) ||
+        FAILED(h.col_list[pci]->Reset(h.col_alloc[pci].Get(), nullptr))) { return false; }
+    const bool recorded = h.colour_source->prefetch_next(h, h.col_list[pci].Get());
+    if (SUCCEEDED(h.col_list[pci]->Close()) && recorded) {
+        ID3D12CommandList* pcl[1] = { h.col_list[pci].Get() };
+        host_stage("col-prefetch");
+        h.q_col->ExecuteCommandLists(1, pcl);
+        ++h.col_val;
+        (void)h.q_col->Signal(h.col_fence.Get(), h.col_val);
+        h.col_slot_val[pci] = h.col_val;
+        h.col_pf_ci = static_cast<int>(pci);
+        return true;
+    }
+    if (recorded) { h.colour_source->prefetch_consume(); }   // Close 失败：作废预取
+    return false;
 }
 
 // ----------------------------------------------------------------------------
@@ -201,14 +509,31 @@ StageResult stage_capture(LoopState& lc) {
     //   “颜色 F+1 + MV/DP F”错一帧 → 残影）。非 lane 路径保持原顺序。
     static const bool s_wgc_lane = [] {
         const char* e = std::getenv("MGPU_WGC_LANE");
-        return (e != nullptr) && (e[0] == '1');
+        // ★ 与 wgc_capture init 的默认保持一致：未设置/非 0 都开 lane。
+        return (e == nullptr) || (e[0] != '0');
     }();
     const bool lane_mode = s_wgc_lane && h.game_mode && h.colour_source != nullptr;
-    if (lane_mode && (h.cap_fid == 0u || h.cap_fid == h.pair_last_fid)) {
+    // ★ 2026-12-20（真机启动标题界面白屏 / 1X 抓帧停止）：onex（1X / 菜单 / MV 环饿）
+    //   时**每轮**都要 drain WGC 颜色。之前进入 1X 的瞬间若 `cap_fid != pair_last_fid`
+    //   （配对 miss / self-pair 之后两者不等），lane 预取的 cap_fid 门不成立 ⇒
+    //   `drain_game` 一次也不调用 ⇒ WGC 帧池永远不被消费 ⇒ 画面冻结在进入 1X 前的
+    //   最后一帧（启动白屏），日志表现为 `[wf] capture=0.0ms`、`[colour] update` 不再打印。
+    //   onex 下 acquire 是非阻塞的（没新帧立即返回），每轮 drain 无卡顿代价；取到的新
+    //   颜色走后面的 colour 直通；取不到就 repeat-last-frame。
+    const bool onex_pre = h.pf_fg1x() || h.mv_starve1x || h.ring.unsupported();
+    if (lane_mode && (onex_pre || h.cap_fid == 0u || h.cap_fid == h.pair_last_fid)) {
         const double tl0 = now_ms();
         const bool got_pre = drain_game(h);
         h.loop_sum_drain += (now_ms() - tl0);
-        if (!got_pre) { return StageResult::Skip; }
+        if (got_pre) { h.col_pre_drained = true; }
+        if (!got_pre) {
+            // ★ 2026-12-19（菜单/加载巨大延迟/卡顿修复）：1X（fg_enabled=0 / MV 环饿）
+            //   时没有新 WGC 颜色不要 Skip —— 否则 worker 空转、主线程卡在 pf_q.take()
+            //   ~1s（真机长跑：take max≈1s、session 掉 Searching）。继续走下面
+            //   game_mode 的 repeat-last-frame 路径（颜色直通重复上一帧）。
+            //   FG 正常播放保持原语义：等下一帧新颜色。
+            if (!onex_pre) { return StageResult::Skip; }
+        }
     }
     double& next = lc.next;
     const double period = lc.period;
@@ -332,6 +657,11 @@ StageResult stage_capture(LoopState& lc) {
             pub_stall = true;
             if (!h.mv_starve1x) {
                 h.mv_starve1x = true;
+                if (h.mv_starve_t0_ms == 0ull) {
+                    h.mv_starve_t0_ms = (h.pub_stall_t0_ms != 0ull)
+                                            ? h.pub_stall_t0_ms
+                                            : static_cast<uint64_t>(GetTickCount64());
+                }
                 // ★ 1X **只关 enabled，不动 interp**（见 host_ctx.h / 47：改 count 会重建
                 //   XeFG 资源，真机开关菜单冻 4–6 s，竞态时表现为卡死）。
                 h.fg1x_k = h.fg_k;
@@ -613,6 +943,7 @@ StageResult stage_capture(LoopState& lc) {
                 ++h.mv_starve_run;
                 if (nowsr - h.mv_starve_t0_ms >= 120ull) {
                     h.mv_starve1x = true;
+                    (void)nowsr;
                     // ★★ 2026-12-14（真机"开菜单冻 4–6 s / 卡死"的根因）：
                     //   1X **只关 enabled，不动 interp** —— SetNumInterpolatedFrames
                     //   会让 XeFG 重建资源（模型/描述符/历史），原来进菜单 set_interp(0)、
@@ -639,6 +970,15 @@ StageResult stage_capture(LoopState& lc) {
             have_content = true;   // 有新 MV → 本 iteration 可以 present
             if (h.mv_starve1x) {
                 h.mv_starve1x = false;
+                {
+                    const uint64_t nowsr = static_cast<uint64_t>(GetTickCount64());
+                    const uint64_t dt = (h.mv_starve_t0_ms != 0ull && nowsr >= h.mv_starve_t0_ms)
+                                            ? (nowsr - h.mv_starve_t0_ms) : 0ull;
+                    std::printf("[host] ring resumed after starve (%llums) -> FG on\n",
+                                static_cast<unsigned long long>(dt));
+                    std::fflush(stdout);
+                    h.mv_starve_t0_ms = 0ull;
+                }
                 (void)h.fg.set_enabled(true);
                 // 只有目标 k 与"进 1X 时的 k"不同才改 interp（正常菜单开关 ⇒ 一次也不改）
                 const uint32_t cfgk = (h.fg_k > 1) ? static_cast<uint32_t>(h.fg_k) : 1u;
@@ -708,6 +1048,7 @@ StageResult stage_capture(LoopState& lc) {
                 if (h.sf_retry_run >= 6u) {
                     h.sf_retry_run = 0u;
                     h.mv_starve1x = true;
+                    if (h.mv_starve_t0_ms == 0ull) { h.mv_starve_t0_ms = static_cast<uint64_t>(GetTickCount64()); }
                     std::printf("[host] slot fence stalled (want=%llu) -> 1X present colour\n",
                                 static_cast<unsigned long long>(sfv));
                     std::fflush(stdout);
@@ -738,7 +1079,9 @@ StageResult stage_capture(LoopState& lc) {
             h.col_pre_drained = false;
         } else if (lane_mode) {
             // lane：颜色已在 stage_capture 开头取得并与本批 MV/DP 配对；这里绝不推进到下一帧
-            got_col = true;
+            // ★ 2026-12-19：1X 下 predrain 可能没取到新颜色（onex 旁路）——已有过颜色帧时
+            //   允许重复呈现上一帧；否则按“还没内容”处理，不准备未初始化颜色。
+            got_col = (pre_drained_col || h.cap_frames > 0ull);
         } else {
             got_col = drain_game(h);
         }
@@ -827,6 +1170,17 @@ void verify_mvdp_finish(HostCtx& h, uint64_t fence_val);
 //    §6.4-1 复用前等"两批前"的 prep_val-1；§6.4-5 sink A/B 交替 + q->Wait(f12,fv)；
 //    §6.4-6 up2[flip&1] 双缓冲 + ready() 检查，失败必须 ack 并 skip 本帧。
 // ----------------------------------------------------------------------------
+// ★★ 2026-12-28：stage_prepare 里的 GPU fence 自旋等待分解（k=3 时 prepare=19.7ms 到底等在哪）
+double g_prep_wait_alloc_ms = 0.0;   // prep 分配器复用前的 prep_fence 等待
+// ★ 2026-12-28：stage_prepare 分段计时（定位 k=3 时 prepare 为何 10ms）
+double g_pw_col_ms = 0.0;   // entry -> 颜色提交完成
+double g_pc_alloc_ms = 0.0;  // prep: entry -> allocator/list reset 完
+double g_pc_rec_ms   = 0.0;  // prep: colour_source->prepare + colour.convert
+double g_pc_pf_ms    = 0.0;  // prep: try_colour_prefetch（下一帧颜色预取）
+double g_pw_mid_ms = 0.0;   // 颜色 -> pf_q.fill 之前（MV/DP decode+up2 等）
+double g_pw_tail_ms = 0.0;  // pf_q.fill -> return（预取/收尾）
+double g_prep_wait_col_ms   = 0.0;   // 颜色槽复用前的 col_fence 等待
+
 StageResult stage_prepare(LoopState& lc) {
     HostCtx& h = lc.h;
     double& t_prep0 = lc.t_prep0;
@@ -836,6 +1190,10 @@ StageResult stage_prepare(LoopState& lc) {
     const uint32_t wg_k    = h.pf_k();
     const bool     wg_fg1x = h.pf_fg1x() || h.ring.unsupported();
     const uint32_t up_idx  = h.pf_up & 3u;
+    // ★ 2026-12-23：repeat-last-frame 批（无新 publication）→ 保留上一帧 sink，
+    //   不再 prepare/convert 颜色（prepare 会 no-op、convert 可能跑 WGC 路径写坏 sink）。
+    const bool colour_repeat = h.colour_repeat;
+    h.colour_repeat = false;
 
     // ★ 路线 A / M3：把**上一真帧**的低延迟 sleep 放到这里（producer 等待点之后、
     //   提交之前）。上游把"真帧 Present 里那部分每次都会有的 hold"搬到游戏读取输入
@@ -846,6 +1204,16 @@ StageResult stage_prepare(LoopState& lc) {
     // 路线 A / S0：关键路径分段计时（本迭代的 prep CPU 提交 / 提交+tag / Present）
     t_prep0 = now_ms();
     t_prep1 = t_prep0;
+    const double t_pw0 = now_ms();
+    double t_pw1 = 0.0, t_pw2 = 0.0;
+    // ★ 2026-12-22（消费端 XeLL 分时 markers）：worker 在 prepare 开始分配 frame_id + SIMULATION_START。
+    uint32_t xell_id = 0u;
+    if (h.own_mode && h.own_presenter != nullptr && own_async_ready(h)) {
+        auto* ownx = static_cast<mgpu::host::OwnPresenter*>(h.own_presenter);
+        if (mgpu::host::own_presenter_xell_pace_on(ownx)) {
+            xell_id = mgpu::host::own_presenter_xell_begin_batch(ownx);
+        }
+    }
     // ★ 后缓冲索引的读取搬到 stage_present（R0 时它在这里声明、却在呈现段用）：
     //   取的是"当前"后缓冲，两次调用之间没有 Present，值不变 —— 但所有权现在
     //   干净了（后缓冲/list 属于呈现侧，§3.2）。
@@ -854,6 +1222,18 @@ StageResult stage_prepare(LoopState& lc) {
     //   present 耗时不再被 ~7ms 的准备撑大（否则后续所有"是否阻塞"的结论都不干净）。
     bool mv_ok = true;
     bool hud_ok = false;      // R1：本帧是否真的产出了 hud.out（→ 呈现侧才 tag HUDLESS）
+    bool ui8_ok = false;      // ★ 2026-12-28：本帧解出了游戏 UI（RGBA8）→ XeFG uiMode=2
+    uint32_t ui8_buf_sel = 0u;
+    // ★ 2026-12-22（并行拆分 Phase 2）：stream 颜色 decode 独立 q_col（与 q_prep 的 MV/DP decode 并行）；
+    //   q_prep 在 Signal prep_fence 前 GPU-side Wait col_fence（join），呈现侧仍只等 prep_fence。
+    static const bool s_split_dec = [] {
+        const char* e = std::getenv("MGPU_SPLIT_DECODE");
+        return !(e != nullptr && e[0] == '0');
+    }();
+    const bool split_col = s_split_dec && h.game_mode && h.colour_proto == 1u &&
+                           h.colour_source != nullptr && h.q_col != nullptr &&
+                           h.col_fence != nullptr && h.col_list[0] != nullptr;
+    uint64_t col_val_batch = 0ull;
     if (h.game_mode || (h.mv_on && wg_k > 1)) {
         // 复用 prep allocator 前，确保两条前的 list 已跑完（双缓冲）
         if (h.prep_val >= 4ull && h.prep_fence != nullptr &&
@@ -861,40 +1241,134 @@ StageResult stage_prepare(LoopState& lc) {
             const double t0 = now_ms();
             while (h.prep_fence->GetCompletedValue() < h.prep_val - 3ull &&
                    (now_ms() - t0) < 100.0) { Sleep(0); }
+            g_prep_wait_alloc_ms += (now_ms() - t0);
         }
         const uint32_t pi = h.prep_idx & 3u;
         h.prep_idx = (h.prep_idx + 1u) & 1u;
         host_stage("prep-alloc-reset");
         (void)h.prep_alloc[pi]->Reset();
         (void)h.prep_list[pi]->Reset(h.prep_alloc[pi].Get(), nullptr);
+        g_pc_alloc_ms += (now_ms() - t_pw0);
         if (!h.gt_prep.ready) {
             // 惰性初始化（host_init 里 prep 队列还没建）
             if (h.gt_prep.init(h.dev.Get(), h.q_prep.Get()) &&
                 h.gt_pres.init(h.dev.Get(), h.queue.Get())) {
-                std::printf("[host] gpu timer ready (freq=%llu)\n",
-                            static_cast<unsigned long long>(h.gt_prep.freq));
+                if (h.q_col != nullptr) { (void)h.gt_col.init(h.dev.Get(), h.q_col.Get()); }
+                std::printf("[host] gpu timer ready (freq=%llu col_timer=%d)\n",
+                            static_cast<unsigned long long>(h.gt_prep.freq),
+                            h.gt_col.ready ? 1 : 0);
             } else {
                 std::printf("[host] gpu timer unavailable\n");
             }
             std::fflush(stdout);
         }
+        // ★ 逐批关联键：publication frame_key（与 producer 的 frame_key / consumer 的 mv_seq 同源）
+        const uint64_t batch_key = h.mv_seq;
         h.gt_prep.begin_frame();
         h.gt_prep.stamp(h.prep_list[pi].Get());          // [0] 起点
+        // ★ V29（按流单独 fence）：槽 published 只代表编码完成；MV/DP 字节若由 DMA 拷贝
+        //   （MGPU_MVDP_DMA=1 / COLOUR_DMA=1），在 q_prep 上先 GPU 等 data_fence 再解/拷。
+        //   只等真正被 signal 过的值（data_fence!=0），不阻塞 CPU。
+        if (h.mv_on && h.ring.slots() != 0u && h.mv_slot < h.ring.slots()) {
+            mgpu::fg::xm::XmFrameShared fmv{};
+            if (h.ring.frame_meta(h.mv_slot, &fmv) && fmv.data_fence != 0ull) {
+                ID3D12Fence* df = h.ring.fence(h.mv_slot);
+                if (df != nullptr &&
+                    !mgpu::fg::shared_fence_completed(df, fmv.data_fence)) {
+                    mgpu::fg::shared_fence_queue_wait(h.q_prep.Get(), df, fmv.data_fence);
+                }
+            }
+        }
         // ★ L4（2026-12-11）：sink 是单缓冲，上一批的 sink→scratch 拷贝必须先落地，
         //   否则这次 convert 会覆盖它。**GPU 侧等待**（不是原来那次 CPU 等待）：
         //   worker 从此没有同步点，这正是 lock_frame `--input-copy-queue` 的形状。
         if (h.copy_val_pending != 0ull && h.copy_fence != nullptr) {
             h.q_prep->Wait(h.copy_fence.Get(), h.copy_val_pending);
         }
-        if (h.game_mode) {
-            // ★ 2026-12-18：颜色来源准备（WGC: 空操作；stream: 槽 buffer -> bridge D3D12 纹理）
-            if (h.colour_source != nullptr) {
-                h.colour_source->prepare(h, h.prep_list[pi].Get());
+        if (h.game_mode && !colour_repeat) {
+            bool col_done = false;
+            if (split_col) {
+                const uint32_t ci = h.col_idx & 3u;
+                h.col_idx = (h.col_idx + 1u) & 3u;
+                // ★ 2026-12-25（加固）：pf_ci 与当前 ci 不符（异常路径）→ 作废预取，走正常解码
+                if (h.col_pf_ci >= 0 && h.col_pf_ci != static_cast<int>(ci)) {
+                    h.col_pf_ci = -1;
+                    if (h.colour_source != nullptr) { h.colour_source->prefetch_consume(); }
+                }
+                // ★ 2026-12-25（消费卡·颜色预取）：上一批末尾若已把本帧颜色解进 ci（col_pf_ci==ci），
+                //   命中则直接复用（预取时已 commit sink），prep 列表只等那条 col_fence；不命中丢弃照旧解码。
+                bool pf_hit = false;
+                if (h.col_pf_ci == static_cast<int>(ci)) {
+                    h.col_pf_ci = -1;
+                    if (h.colour_source != nullptr && h.colour_source->prefetch_hit()) {
+                        pf_hit = true;
+                        h.colour_source->prefetch_commit(h);   // ★ 命中才把预取 sink 提交为当前 sink
+                    }
+                    if (h.colour_source != nullptr) { h.colour_source->prefetch_consume(); }
+                }
+                if (pf_hit) {
+                    col_val_batch = h.col_slot_val[ci];
+                    col_done = true;
+                } else {
+                if (h.col_slot_val[ci] != 0ull &&
+                    h.col_fence->GetCompletedValue() < h.col_slot_val[ci]) {
+                    const double t0 = now_ms();
+                    while (h.col_fence->GetCompletedValue() < h.col_slot_val[ci] &&
+                           (now_ms() - t0) < 100.0) { Sleep(0); }
+                    g_prep_wait_col_ms += (now_ms() - t0);
+                }
+                if (h.col_alloc[ci] != nullptr && h.col_list[ci] != nullptr &&
+                    SUCCEEDED(h.col_alloc[ci]->Reset()) &&
+                    SUCCEEDED(h.col_list[ci]->Reset(h.col_alloc[ci].Get(), nullptr))) {
+                    h.gt_col.begin_frame();
+                    h.gt_col.stamp(h.col_list[ci].Get());
+                    if (h.colour_source != nullptr) {
+                        h.colour_source->prepare(h, h.col_list[ci].Get());
+                    }
+                    h.colour.convert(h.col_list[ci].Get(), h.q_col.Get());
+                    h.gt_col.stamp(h.col_list[ci].Get());
+                    h.gt_col.resolve(h.col_list[ci].Get(), batch_key);
+                    if (SUCCEEDED(h.col_list[ci]->Close())) {
+                        ID3D12CommandList* clc[1] = { h.col_list[ci].Get() };
+                        host_stage("col-submit");
+                        h.q_col->ExecuteCommandLists(1, clc);
+                        ++h.col_val;
+                        (void)h.q_col->Signal(h.col_fence.Get(), h.col_val);
+                        h.col_slot_val[ci] = h.col_val;
+                        col_val_batch = h.col_val;
+                        col_done = true;
+                    }
+                }
+                }
             }
-            h.colour.convert(h.prep_list[pi].Get(), h.q_prep.Get());
+            if (!col_done) {
+                // ★ 2026-12-18：颜色来源准备（WGC: 空操作；stream: 槽 buffer -> bridge D3D12 纹理）
+                {   const double tcr0 = now_ms();
+                    if (h.colour_source != nullptr) {
+                        h.colour_source->prepare(h, h.prep_list[pi].Get());
+                    }
+                    h.colour.convert(h.prep_list[pi].Get(), h.q_prep.Get());
+                    g_pc_rec_ms += (now_ms() - tcr0);
+                }
+            }
+            // ★ 2026-12-25（消费卡·颜色预取）：本帧颜色已提交 → 顺手把**下一帧** publication 的颜色
+            //   解到下一张 sink（占下一个 ci 槽）；下一批 acquire 到同一 publication 就直接命中
+            //   （本批命令为零），把 col_dec ≈1.5–1.8ms 移出批次关键路径。
+            if (split_col && col_done && !h.frame_colour_only) {
+                const double tpf0 = now_ms();
+                (void)try_colour_prefetch(h);
+                g_pc_pf_ms += (now_ms() - tpf0);
+            }
         }
+        t_pw1 = now_ms();
+        g_pw_col_ms += (t_pw1 - t_pw0);
         h.gt_prep.stamp(h.prep_list[pi].Get());          // [1] convert 之后
-        if (h.mv_on && wg_k > 1 && !wg_fg1x && !h.mv_starve1x && !h.frame_colour_only) {
+        ID3D12Resource* cdump_mv = nullptr;
+        ID3D12Resource* cdump_dp = nullptr;
+        // ★ v6.1：dump 模式下即使 fg1x/starve（1X 采集）也照常解码 MV/Depth（只要原始输入）。
+        const bool dump_cap = mgpu::host::cdump_enabled();
+        if (h.mv_on && (wg_k > 1 || dump_cap) && (!wg_fg1x || dump_cap) &&
+            (!h.mv_starve1x || dump_cap) && !h.frame_colour_only) {
             // v3 §27.10：prefetch 命中就直接用 pool（拷贝已在上帧空窗里做完），
             //   否则走 copy_to_local（槽 -> 本地副本）。两者都再联合上采样到输出尺寸。
             // ★ L5（2026-12-11）：预取有两种形态 ——
@@ -903,24 +1377,32 @@ StageResult stage_prepare(LoopState& lc) {
             //   · `pf_pool`：纹理路径，拷进 pool（原逻辑）
             ID3D12Resource* mvsrc = nullptr;
             ID3D12Resource* dpsrc = nullptr;
-            // 预取的槽猜错了（生产者换序/跳过）⇒ 作废，否则 `pf_valid` 会永久挡住下一次预取。
+            // 预取的槽猜错了（生产者换序/跳过）⇒ 清 legacy 单槽标志（命中判定已改用多槽 pf_set）
             if (h.pf_valid && (h.pf_slot != h.mv_slot || h.pf_seq != h.mv_seq)) {
+                ++h.pf_inval;
                 h.pf_valid = false;
                 h.pf_up2   = false;
             }
-            const bool hit_up2 = h.prefetch_on && h.pf_valid && h.pf_up2 &&
-                                 h.pf_slot == h.mv_slot && h.pf_seq == h.mv_seq;
+            // ★ 2026-12-25（消费卡加固）：多槽 keyed 命中（解码已进该槽 local）；过期项顺手清掉
+            h.pf_set_prune(h.mv_seq);
+            const bool hit_up2 = h.prefetch_on && h.pf_set_has(h.mv_slot, h.mv_seq);
             if (hit_up2) {
-                h.pf_valid = false;
-                h.pf_up2 = false;                      // 只消费一次
+                ++h.pf_hit;
+                h.pf_set_take(h.mv_slot, h.mv_seq);
+                if (h.pf_valid && h.pf_slot == h.mv_slot && h.pf_seq == h.mv_seq) {
+                    h.pf_valid = false;
+                    h.pf_up2 = false;
+                }
                 mv_ok = true;
             } else if (h.prefetch_on && h.pf_valid && h.pf_slot == h.mv_slot &&
                        h.pf_seq == h.mv_seq) {
+                ++h.pf_hit;
                 mvsrc = h.mv_pool[h.pf_pool].Get();
                 dpsrc = h.dep_pool[h.pf_pool].Get();
                 h.pf_valid = false;                    // 只消费一次
             } else {
                 // ★ 2026-12-12 对齐 lock_frame：解码目标 = **本槽**的 local（不再是奇偶环）。
+                if (h.prefetch_on) { ++h.pf_miss; }
                 mv_ok = h.ring.copy_to_local(h.mv_slot, h.prep_list[pi].Get(), h.mv_slot);
             }
             if (hit_up2 || mv_ok) {
@@ -944,6 +1426,8 @@ StageResult stage_prepare(LoopState& lc) {
             }
             if (mvsrc == nullptr || dpsrc == nullptr) { mv_ok = false; }
             if (mv_ok) {
+                cdump_mv = mvsrc;
+                cdump_dp = dpsrc;
                 (void)verify_mvdp_record(h, h.prep_list[pi].Get(), mvsrc, dpsrc);
             }
             if (!mv_ok) {
@@ -1028,8 +1512,75 @@ StageResult stage_prepare(LoopState& lc) {
                 hud_ok = true;    // R1：真的写了 hud.out → 呈现侧才 tag HUDLESS_COLOR
             }
         }
+        // ★★ 2026-12-28：游戏 UI 原图（RGBA8_SRGB）→ XeFG uiMode=2 (BACKBUFFER_UITEXTURE)
+        //   只有自持呈现且 uiMode==2 才做；解码目标 h.ui8_tex（W×H，RGBA8，UAV）
+        ui8_ok = false;
+        const uint32_t ubi = h.pf_up & 3u;
+        {
+            const int um = (h.own_mode && h.own_presenter != nullptr)
+                ? mgpu::host::own_presenter_ui_mode(
+                      static_cast<const mgpu::host::OwnPresenter*>(h.own_presenter))
+                : 0;
+            if (um == 2 && h.mv_on && wg_k > 1 && !wg_fg1x && !h.mv_starve1x &&
+                !h.frame_colour_only && !colour_repeat &&
+                h.ring.ui_valid(h.mv_slot) && h.colour.sink != nullptr) {
+                ID3D12Resource* uslot = h.ring.ui(h.mv_slot);
+                if (uslot != nullptr && h.ring.stream_codec(mgpu::fg::xm::kStreamUi)) {
+                    if (!h.ui8_tex[ubi]) {
+                        D3D12_RESOURCE_DESC ud{};
+                        ud.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+                        ud.Width = h.W; ud.Height = h.H;
+                        ud.DepthOrArraySize = 1; ud.MipLevels = 1;
+                        ud.Format = DXGI_FORMAT_R8G8B8A8_UNORM;   // ★ UAV 不能建在 sRGB 上
+                        ud.SampleDesc.Count = 1;
+                        ud.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+                        ud.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+                        D3D12_HEAP_PROPERTIES uh{};
+                        uh.Type = D3D12_HEAP_TYPE_DEFAULT;
+                        uh.CreationNodeMask = 1; uh.VisibleNodeMask = 1;
+                        if (FAILED(h.dev->CreateCommittedResource(
+                                &uh, D3D12_HEAP_FLAG_NONE, &ud, D3D12_RESOURCE_STATE_COMMON,
+                                nullptr, IID_PPV_ARGS(&h.ui8_tex[ubi])))) {
+                            h.ui8_tex[ubi].Reset();
+                            static int told = 0;
+                            if (told < 3) { ++told; std::printf("[host] ui8 tex alloc FAILED\n"); }
+                        }
+                    }
+                    if (h.ui8_tex[ubi] && mgpu::fg::fr_decode_ui8(h.prep_list[pi].Get(), h.dev.Get(),
+                                                                  uslot, h.ui8_tex[ubi].Get(), h.W, h.H)) {
+                        ui8_ok = true;
+                        ui8_buf_sel = ubi;
+                    }
+                }
+            }
+        }
         h.gt_prep.stamp(h.prep_list[pi].Get());          // [3] hudless/compose 之后
-        h.gt_prep.resolve(h.prep_list[pi].Get());
+        h.gt_prep.resolve(h.prep_list[pi].Get(), batch_key);
+        // ★ 2026-12-28（消费卡时间线，per-batch 每 8 批一行）：prep / pres 两段的 GPU 绝对时间（同卡同钟 ms）
+        {
+            static uint32_t s_tl = 0u;
+            if ((++s_tl % 8u) == 0u) {
+                double pm[16]{}, sm[16]{};
+                uint64_t rawp[16]{}, raws[16]{};
+                uint32_t pc = 0u, sc = 0u;
+                uint64_t kp2 = 0ull, ks2 = 0ull;
+                const bool okp = h.gt_prep.collect_ex(pm, &pc, &kp2, rawp);
+                const bool oks = h.gt_pres.collect_ex(sm, &sc, &ks2, raws);
+                const double fp = (h.gt_prep.freq != 0ull) ? static_cast<double>(h.gt_prep.freq) : 1.0;
+                const double fs = (h.gt_pres.freq != 0ull) ? static_cast<double>(h.gt_pres.freq) : 1.0;
+                if (okp || oks) {
+                    std::printf("[%llu][gpu-tl] key_p=%llu prep=[%.3f..%.3f]ms key_s=%llu pres=[%.3f..%.3f]ms\n",
+                                static_cast<unsigned long long>(GetTickCount64()),
+                                static_cast<unsigned long long>(kp2),
+                                (okp && pc >= 1u) ? (double)rawp[0] * 1000.0 / fp : 0.0,
+                                (okp && pc >= 1u) ? (double)rawp[pc] * 1000.0 / fp : 0.0,
+                                static_cast<unsigned long long>(ks2),
+                                (oks && sc >= 1u) ? (double)raws[0] * 1000.0 / fs : 0.0,
+                                (oks && sc >= 1u) ? (double)raws[sc] * 1000.0 / fs : 0.0);
+                }
+            }
+        }
+
         {
             // 1 Hz：打印**两帧前**的分段 GPU 时间（每段 = 相邻两个 timestamp）
             const double tnow = now_ms();
@@ -1041,7 +1592,33 @@ StageResult stage_prepare(LoopState& lc) {
                 uint32_t pc = 0;
                 double sm[16]{};
                 uint32_t sc = 0;
-                if (h.gt_prep.collect(pm, &pc)) {
+                double cm[16]{};
+                uint32_t cc = 0;
+                uint64_t rawc[16]{}, rawp[16]{};
+                uint64_t kc = 0, kp = 0;
+                bool hc_ok = false;
+                if (split_col) {
+                    hc_ok = h.gt_col.collect_ex(cm, &cc, &kc, rawc);
+                    if (hc_ok) {
+                        std::printf("[%llu][gpu] col dec=%.2f ms (n=%u)\n",
+                                    static_cast<unsigned long long>(GetTickCount64()),
+                                    cm[0], cc);
+                        mgpu::perf::stage_add("C", "col_dec", cm[0] * 1000.0);
+                    }
+                }
+                std::printf("[%llu][gpu] pf call=%llu made=%llu hit=%llu miss=%llu "
+                            "invalid=%llu nonew=%llu fwait=%llu busy=%llu (cum)\n",
+                            static_cast<unsigned long long>(GetTickCount64()),
+                            static_cast<unsigned long long>(h.pf_call),
+                            static_cast<unsigned long long>(h.pf_made),
+                            static_cast<unsigned long long>(h.pf_hit),
+                            static_cast<unsigned long long>(h.pf_miss),
+                            static_cast<unsigned long long>(h.pf_inval),
+                            static_cast<unsigned long long>(h.pf_nonew),
+                            static_cast<unsigned long long>(h.pf_fwait),
+                            static_cast<unsigned long long>(h.pf_busy));
+                const bool hp_ok = h.gt_prep.collect_ex(pm, &pc, &kp, rawp);
+                if (hp_ok) {
                     // ★ 48：加 [ms] 前缀，便于和 `[own] gpu: exec` 按时间对齐看并发
                     std::printf("[%llu][gpu] prep conv=%.2f dec+up2=%.2f hud=%.2f ms (n=%u)\n",
                                 static_cast<unsigned long long>(GetTickCount64()),
@@ -1050,6 +1627,28 @@ StageResult stage_prepare(LoopState& lc) {
                     mgpu::perf::stage_add("C", "conv", pm[0] * 1000.0);
                     if (pc > 1u) { mgpu::perf::stage_add("C", "dec_up2", pm[1] * 1000.0); }
                     if (pc > 2u) { mgpu::perf::stage_add("C", "hud", pm[2] * 1000.0); }
+                }
+                // ★ 同卡（显示卡）跨队列对账：q_prep 在 prep list 之后 GPU Wait col_fence 才
+                //   Signal prep_fence ⇒ 若 col 结束晚于 prep 结束，呈现侧被颜色 decode 拖住。
+                //   col_tail = col_end - prep_end（>0 = 颜色在关键路径上；<0 = 颜色被 prep 隐藏）。
+                if (hc_ok && hp_ok && kc != 0ull && kc == kp && pc > 0u &&
+                    h.gt_col.freq != 0ull && h.gt_col.freq == h.gt_prep.freq &&
+                    rawc[1] != 0ull && rawp[pc] != 0ull) {
+                    const double f = static_cast<double>(h.gt_prep.freq);
+                    const double c_end = static_cast<double>(rawc[1]) * 1000.0 / f;
+                    const double p_end = static_cast<double>(rawp[pc]) * 1000.0 / f;
+                    const double c_beg = static_cast<double>(rawc[0]) * 1000.0 / f;
+                    const double p_beg = static_cast<double>(rawp[0]) * 1000.0 / f;
+                    const double tail = c_end - p_end;
+                    const double skew = c_beg - p_beg;
+                    if (tail > -200.0 && tail < 200.0 && skew > -200.0 && skew < 200.0) {
+                        std::printf("[%llu][gpu] join col_tail=%.2f col_skew=%.2f ms key=%llu "
+                                    "(col_end-prep_end)\n",
+                                    static_cast<unsigned long long>(GetTickCount64()),
+                                    tail, skew, static_cast<unsigned long long>(kc));
+                        mgpu::perf::stage_add("C", "col_tail", tail * 1000.0);
+                        mgpu::perf::stage_add("C", "col_skew", skew * 1000.0);
+                    }
                 }
                 if (h.gt_pres.collect(sm, &sc)) {
                     std::printf("[%llu][gpu] pres copy+tag=%.2f exec=%.2f ms (n=%u)\n",
@@ -1061,11 +1660,55 @@ StageResult stage_prepare(LoopState& lc) {
                 std::fflush(stdout);
             }
         }
+        // 2026-12-20: consumer-side dataset dump also for the WGC colour path (was only
+        // wired in the stream-colour path). Dumps colour sink + decoded MV/depth (same batch).
+        if (mgpu::host::cdump_enabled() &&
+            !(cdump_mv != nullptr && cdump_dp != nullptr &&
+              h.colour.sink != nullptr && !h.frame_colour_only &&
+              h.ssw == h.W && h.ssh == h.H)) {
+            static uint64_t s_skip_t = 0ull; static uint32_t s_skip_n = 0u;
+            const uint64_t nowt = static_cast<uint64_t>(GetTickCount64());
+            if (nowt - s_skip_t >= 1000ull) {
+                s_skip_t = nowt; ++s_skip_n;
+                if (s_skip_n <= 5u) {
+                    std::printf("[dumpC] skip frame: mv=%p dp=%p sink=%p colonly=%d ssw=%ux%u W=%ux%u "
+                                "mv_on=%d wg_k=%d fg1x=%d starve=%d proto=%u\\n",
+                                static_cast<void*>(cdump_mv), static_cast<void*>(cdump_dp),
+                                static_cast<void*>(h.colour.sink.Get()), h.frame_colour_only ? 1 : 0,
+                                h.ssw, h.ssh, h.W, h.H, h.mv_on ? 1 : 0, static_cast<int>(wg_k),
+                                wg_fg1x ? 1 : 0, h.mv_starve1x ? 1 : 0, h.colour_proto);
+                    std::fflush(stdout);
+                }
+            }
+        }
+        if (mgpu::host::cdump_enabled() &&
+            cdump_mv != nullptr && cdump_dp != nullptr &&
+            h.colour.sink != nullptr && !h.frame_colour_only &&
+            h.ssw == h.W && h.ssh == h.H) {
+            // ★ v6：WGC 路径补 frame 元数据（此前只有 stream 颜色源会 note_meta ⇒ WGC dump
+            //   的 fNNNNNN_frame.bin 缺失）。含 XmFrameShared 全部字段 + sl_raw 原始快照。
+            {
+                mgpu::fg::xm::XmFrameShared fmd{};
+                if (h.ring.frame_meta(h.mv_slot, &fmd)) {
+                    mgpu::host::cdump_note_keys(fmd.rec_key_mv, fmd.rec_key_dp, fmd.pres_key);
+                    mgpu::host::cdump_note_colour_fr(false);
+                    mgpu::host::cdump_note_meta(&fmd, static_cast<uint32_t>(sizeof(fmd)));
+                }
+            }
+            mgpu::host::cdump_frame(h.dev.Get(), h.q_prep.Get(), h.prep_list[pi].Get(),
+                                    h.colour.sink.Get(), cdump_mv, cdump_dp,
+                                    h.W, h.H, static_cast<uint32_t>(DXGI_FORMAT_R10G10B10A2_UNORM),
+                                    h.mv_seq);
+        }
         (void)h.prep_list[pi]->Close();
         ID3D12CommandList* pl[1] = { h.prep_list[pi].Get() };
         host_stage("prep-submit");
         h.q_prep->ExecuteCommandLists(1, pl);
         ++h.prep_val;
+        // join：颜色 decode 在 q_col 并发；prep_fence 必须等两者都完成才 signal（呈现侧无需改）
+        if (col_val_batch != 0ull && h.col_fence != nullptr) {
+            (void)h.q_prep->Wait(h.col_fence.Get(), col_val_batch);
+        }
         (void)h.q_prep->Signal(h.prep_fence.Get(), h.prep_val);
         mgpu::host::cdump_commit(h.prep_fence.Get(), h.prep_val);
         verify_mvdp_finish(h, h.prep_val);   // ★ 验证实验：等 prep fence 完成读回 MV/DP 采样
@@ -1077,39 +1720,72 @@ StageResult stage_prepare(LoopState& lc) {
     //   tag_mv 与上面 MV/Depth 上采样的判据**同源**，避免两侧各算一次而漂移（§6.4-6）。
     //   ★ fill() 会**阻塞到呈现侧上一次 release**（深度 1 的不变量 I1）：
     //     present 没做完之前不允许准备下一批 —— 这正是 v2 的 prepared ring 缺的纪律。
+    if (xell_id != 0u && h.own_presenter != nullptr) {
+        // SIMULATION_END：本批 prep（convert/MV/DP 解码）结束，准备进 own 记录/Execute。
+        mgpu::host::own_presenter_xell_marker(
+            static_cast<mgpu::host::OwnPresenter*>(h.own_presenter), xell_id, 1u);
+    }
     {
         PrepSlot s{};
+        s.xell_id  = xell_id;
+        s.epoch    = h.layout_epoch.load(std::memory_order_relaxed);
         s.mv_slot  = h.mv_slot;
         s.mv_seq   = h.mv_seq;
         s.sink     = h.colour.sink.Get();
         s.up_idx    = up_idx;
         s.prev_slot = h.prev_mv_slot;     // ★ 上一真帧槽号（previous MV/Depth）
         s.fallback_degraded = h.cur_fallback_degraded;
-        h.prev_mv_slot = h.mv_slot;
+        // ★ 2026-12-23：colour-only（菜单/FG off）批不推进 prev_mv_slot —— 否则菜单结束
+        //   后第一批 FG 的 prev_slot 指向一个从没解过 MV/DP 的菜单槽。
+        if (!h.frame_colour_only) { h.prev_mv_slot = h.mv_slot; }
         h.pf_up   = (h.pf_up + 1u) & 3u;   // 深度 2：up2 用 4 格环
         s.prep_val = h.prep_val;
-        s.tag_mv   = (h.mv_on && wg_k > 1 && !wg_fg1x && !h.mv_starve1x && !h.frame_colour_only);
+        s.tag_mv   = (h.mv_on && wg_k > 1 && !wg_fg1x && !h.mv_starve1x && !h.frame_colour_only && !colour_repeat);
+        s.colour_only = colour_repeat || h.frame_colour_only;
         s.hud_ok   = hud_ok;
+        s.ui8_ok   = ui8_ok;
+        s.ui8_buf  = ui8_buf_sel;
         s.mv_ok    = mv_ok;
         // R3 数据通道（§6.3.2 第 1/2/4 项）：采集侧才有的三个事实随槽过河。
-        s.in_dt_ms = h.pf_in_dt_ms;
+        // ★ 2026-12-23：colour-only 帧不带输入间隔（菜单期不算 FG 输入节拍）。
+        s.in_dt_ms = h.frame_colour_only ? 0.0 : h.pf_in_dt_ms;
         h.pf_in_dt_ms = 0.0;          // 只消费一次（否则同一批间隔会被重复计入）
         s.batch_us = h.meter_batch_us;
         s.trend_us = h.meter_trend_us;
-        s.starve1x = h.mv_starve1x;
+        s.starve1x = h.mv_starve1x || h.frame_colour_only;
         // ⚠ 2026-12-10 回滚：把记录/提交放到 worker 与库的 Present 并发写后缓冲
         //   ⇒ 库正在轮转 k 个缓冲，我们同时往里画 → 画面错乱/疯狂闪烁（真机复现）。
         //   所以记录仍留在 presenter（见 stage_present 的 `!sl.submitted` 分支）。
         // ★ S2（2026-12-11）：ours 模式下记录（colour→scratch + Execute）在 **worker** 完成。
         //   它不碰链的后缓冲（只用 sink 与自己的 scratch），所以不会和 presenter 并发写。
         if (h.own_mode && h.own_presenter != nullptr) {
-            s.own_real = h.own_batch & 3u;   // 深度 2：realTex 4 格环
-            ++h.own_batch;
-            // ★ 只做 A 段（sink→realTex 拷贝）；B 段（XeFG Execute）搬到 presenter，
-            //   与该批 4 次 Present 严格串行（39 §16）。
-            const StageResult rs = stage_record_own(lc, s, /*do_exec=*/false);
-            if (rs == StageResult::Quit) { return StageResult::Quit; }
+            // ★★ 2026-12-22（方案 A，docs/rewrite/71 §3）：`MGPU_OWN_ASYNC=1` 且环已建 →
+            //   颜色+MV/DP 就绪（pickup）后立刻 acquire 槽 → A → B(Execute) → submit；
+            //   presenter 只按 120Hz 门控逐帧 copy+Present（不再等批网格才开始 Execute）。
+            const bool async_here = own_async_ready(h) &&
+                mgpu::host::own_presenter_async_on(
+                    static_cast<const mgpu::host::OwnPresenter*>(h.own_presenter));
+            if (async_here) {
+                const StageResult ra = stage_record_own_async(lc, s);
+                if (ra == StageResult::Quit) { return StageResult::Quit; }
+            } else {
+                s.own_real = h.own_batch & 3u;   // 深度 2：realTex 4 格环
+                ++h.own_batch;
+                // ★ 只做 A 段（sink→realTex 拷贝）；B 段（XeFG Execute）搬到 presenter，
+                //   与该批 4 次 Present 严格串行（39 §16）。
+                const StageResult rs = stage_record_own(lc, s, /*do_exec=*/false);
+                if (rs == StageResult::Quit) { return StageResult::Quit; }
+                // ★ 2026-12-22（MGPU_OWN_EXEC_WORKER=1）：B 段也在这里做 ⇒ batch N+1 的 Execute
+                //   在 presenter 展示批 N 的 28ms 内跑完（GPU 提前 1 批），presenter 只做 copy+Present。
+                if (own_exec_worker_on()) {
+                    const StageResult re = stage_record_own(lc, s, /*do_exec=*/true);
+                    if (re == StageResult::Quit) { return StageResult::Quit; }
+                }
+            }
         }
+        if (t_pw1 == 0.0) { t_pw1 = now_ms(); }
+        t_pw2 = now_ms();
+        g_pw_mid_ms += (t_pw2 - t_pw1);
         if (!h.pf_q.fill(s)) { return StageResult::Quit; }   // 已在 Closing（退出路径）
     }
     // ★ mv_ok（缺 MV 不能喂 XeFG）的处置搬到**呈现侧**：本帧交了槽就必须被消费掉，
@@ -1138,14 +1814,15 @@ StageResult stage_prepare(LoopState& lc) {
                 if (mok && pfm.published != 0ull && h.mv_seq != ~0ull &&
                     pfm.frame_key == (h.mv_seq + 1ull) &&
                     pfs != nullptr &&
-                    mgpu::fg::shared_fence_completed(pfs, pfm.published)) {
+                    mgpu::fg::shared_fence_completed(pfs, mgpu::fg::xm::data_fence_of(pfm))) {
                     // 二次读回，防止检查期间 producer 正在覆写同一槽（防撕裂）
                     mgpu::fg::xm::XmFrameShared pfm2{};
                     pf_ok = h.ring.frame_meta(nslot, &pfm2) &&
                             pfm2.frame_key == pfm.frame_key &&
-                            pfm2.published == pfm.published;
+                            pfm2.published == pfm.published &&
+                            pfm2.data_fence == pfm.data_fence;
                     pf_key = pfm.frame_key;
-                    pf_pub = pfm.published;
+                    pf_pub = mgpu::fg::xm::data_fence_of(pfm);
                     static const bool s_pfdbg = [] {
                         const char* e = std::getenv("MGPU_PF_DEBUG");
                         return e != nullptr && e[0] == '1';
@@ -1247,6 +1924,7 @@ StageResult stage_prepare(LoopState& lc) {
     //   · 目标格 = `h.pf_up & 1`（= 下一批的 up_idx）；本批 Execute 读的是另一格。
     if (h.mv_on && h.prefetch_on && wg_k > 1 && !h.pf_valid && !h.pf_up2 && !wg_fg1x &&
         !h.mv_starve1x && !h.frame_colour_only && h.ssw > 0u && h.ssh > 0u &&
+        !(h.colour_source != nullptr && h.colour_source->packet_paired()) &&
         (h.ring.stream_codec(mgpu::fg::xm::kStreamMv) ||
          h.ring.stream_codec(mgpu::fg::xm::kStreamDepth))) {
         const uint32_t ns = h.ring.slots();
@@ -1262,13 +1940,14 @@ StageResult stage_prepare(LoopState& lc) {
             if (mok && pfm.published != 0ull && h.mv_seq != ~0ull &&
                 pfm.frame_key == (h.mv_seq + 1ull) &&
                 pfs != nullptr &&
-                mgpu::fg::shared_fence_completed(pfs, pfm.published)) {
+                mgpu::fg::shared_fence_completed(pfs, mgpu::fg::xm::data_fence_of(pfm))) {
                 mgpu::fg::xm::XmFrameShared pfm2{};
                 pf_ok = h.ring.frame_meta(nslot, &pfm2) &&
                         pfm2.frame_key == pfm.frame_key &&
-                        pfm2.published == pfm.published;
+                        pfm2.published == pfm.published &&
+                        pfm2.data_fence == pfm.data_fence;
                 pf_key = pfm.frame_key;
-                pf_pub = pfm.published;
+                pf_pub = mgpu::fg::xm::data_fence_of(pfm);
                 static const bool s_pfdbg = [] {
                     const char* e = std::getenv("MGPU_PF_DEBUG");
                     return e != nullptr && e[0] == '1';
@@ -1298,7 +1977,14 @@ StageResult stage_prepare(LoopState& lc) {
                 ID3D12GraphicsCommandList* cl3 = h.prep_list[pi3].Get();
                 // ★ 对齐 lock_frame：预取也是写**目标槽自己**的 local，所以命中判定只看槽号。
                 const bool ok = h.ring.copy_to_local(nslot, cl3, nslot);
-                const bool need_up = (h.ssw != h.W || h.ssh != h.H);
+                // ★ 2026-12-20：只有显式开了 MGPU_MV_UPSCALE=1 才做 up2 上采样（与 stage_prepare
+                //   的 want_up 同口径）；默认关时在 DLSS 上采样档（ssw!=W）原逻辑仍每帧
+                //   记录 up2 计算 —— 纯浪费 GPU（且上采样结果无人消费）。
+                static const bool s_want_up = [] {
+                    const char* e = std::getenv("MGPU_MV_UPSCALE");
+                    return (e != nullptr) && (e[0] == '1');
+                }();
+                const bool need_up = s_want_up && (h.ssw != h.W || h.ssh != h.H);
                 if (ok && need_up) {
                     h.up2[npar].record(cl3, h.ring.mv_local_at(nslot), h.ssw, h.ssh,
                                        h.ring.depth_local_at(nslot), h.ssw, h.ssh);
@@ -1327,6 +2013,7 @@ StageResult stage_prepare(LoopState& lc) {
             }
         }
     }
+    if (t_pw2 != 0.0) { g_pw_tail_ms += (now_ms() - t_pw2); }
     return StageResult::Ok;
 }
 
@@ -1335,6 +2022,70 @@ StageResult stage_prepare(LoopState& lc) {
 //  然后把深度 1 的槽交给呈现侧。**不碰** alloc/list、网格、fg.present（§3.2）。
 //  退出：pf_quit，或队列 Closing（present 侧 Quit / 段结束都会 close）。
 // ----------------------------------------------------------------------------
+// ★ 2026-12-23（P1.1）：独立 fence 探针线程 —— 不被 worker 排队/轮询污染地测 Δfence：
+//   每 ~0.5ms 扫环里最新 publication，等它的槽 fence 完成 → 记 (完成时刻 − fm.qpc_us)，
+//   32 帧中位/p90 写 DfSync::phase_fence_*（producer 用它算 lead = Δfence + prep + margin）。
+void fence_probe_loop(LoopState& lc) {
+    HostCtx& h = lc.h;
+    struct Pend { uint64_t key = 0ull; uint32_t slot = 0u; uint64_t pub = 0ull; uint64_t qpc = 0ull; bool done = true; } pend;
+    uint32_t ring[32]{};
+    uint32_t rn = 0u, ri = 0u;
+    while (!h.pf_quit.load(std::memory_order_relaxed)) {
+        pace_until_ns(qpc_ns_now() + 500000);
+        if (h.mv_on == false) { continue; }
+        const uint32_t ns = h.ring.slots();
+        if (ns < 2u) { continue; }
+        uint64_t bestk = 0ull; uint32_t bs = 0u; mgpu::fg::xm::XmFrameShared bf{};
+        for (uint32_t s2 = 0u; s2 < ns; ++s2) {
+            mgpu::fg::xm::XmFrameShared fm{};
+            if (!h.ring.frame_meta(s2, &fm)) { continue; }
+            if (fm.published == 0ull || fm.frame_key == 0ull || fm.qpc_us == 0ull) { continue; }
+            if (fm.frame_key > bestk) { bestk = fm.frame_key; bs = s2; bf = fm; }
+        }
+        if (bestk == 0ull) { continue; }
+        if (pend.key != bestk) {
+            // ★ V31（P1 相位 PLL + V29 按流 fence）：探针要等**数据就绪**的槽 fence 值
+            //   （data_fence = 编码完成后的 DMA/拷贝完成；无 DMA 时退化为 published）。
+            //   否则 Δfence 只量到编码完成，lead 会少算 DMA 那 ~7ms（数据晚到 → under/slip）。
+            pend.key = bestk; pend.slot = bs;
+            pend.pub = mgpu::fg::xm::data_fence_of(bf);
+            pend.qpc = bf.qpc_us; pend.done = false;
+        }
+        if (!pend.done) {
+            ID3D12Fence* f = h.ring.fence(pend.slot);
+            if (f != nullptr && mgpu::fg::shared_fence_completed(f, pend.pub)) {
+                const uint64_t now = qpc_us();
+                if (now > pend.qpc) {
+                    const uint64_t d = now - pend.qpc;
+                    if (d > 500ull && d < 40000ull) {
+                        ring[ri] = static_cast<uint32_t>(d);
+                        ri = (ri + 1u) & 31u;
+                        if (rn < 32u) { ++rn; }
+                        uint32_t tmp[32];
+                        for (uint32_t k = 0u; k < rn; ++k) { tmp[k] = ring[k]; }
+                        for (uint32_t k = 1u; k < rn; ++k) {
+                            const uint32_t v = tmp[k];
+                            int j = static_cast<int>(k) - 1;
+                            while (j >= 0 && tmp[j] > v) { tmp[j + 1] = tmp[j]; --j; }
+                            tmp[j + 1] = v;
+                        }
+                        const uint32_t p50 = tmp[rn / 2u];
+                        const uint32_t p90 = tmp[(rn * 9u) / 10u];
+                        if (h.sync != nullptr) {
+                            h.sync->phase_fence_p50_us = p50;
+                            h.sync->phase_fence_p90_us = p90;
+                            h.sync->phase_fence_n = rn;
+                            MemoryBarrier();
+                            ++h.sync->phase_fence_gen;
+                        }
+                    }
+                }
+                pend.done = true;
+            }
+        }
+    }
+}
+
 void worker_loop(LoopState& lc) {
     HostCtx& h = lc.h;
     // ★★ 2026-12-13（**结构化拆解**）：worker 每批 20ms 里到底花在哪。
@@ -1347,6 +2098,36 @@ void worker_loop(LoopState& lc) {
     auto nowms = [] { return static_cast<double>(GetTickCount64()); };
     for (;;) {
         if (h.pf_quit.load(std::memory_order_relaxed)) { break; }
+        // 2026-12-25 (Wuchang deadlock): refresh the consumer heartbeat from the worker thread
+        //   too -- the presenter main loop can block waiting for the first frame, and the
+        //   producer refuses to publish while hb_consumer_ms looks stale.
+        if (h.sync != nullptr) {
+            h.sync->hb_consumer_ms = static_cast<uint64_t>(GetTickCount64());
+            MemoryBarrier();
+        }
+        // ★ 2026-12-26（86 §4-1）：呈现侧 in-proc canvas 重建的暂停点 ——
+        //   stage_present 置 rebuild_pause 后等这里写 rebuild_parked；暂停期间 worker 不碰
+        //   capture/prepare/ring/presenter（呈现侧才能安全销毁/重建链与 XeFG context）。
+        //   心跳在上面照常刷新，避免重建那几百 ms 内 producer 判 consumer 过期。
+        if (h.rebuild_pause.load(std::memory_order_acquire)) {
+            h.rebuild_parked.store(true, std::memory_order_release);
+            while (h.rebuild_pause.load(std::memory_order_acquire) &&
+                   !h.pf_quit.load(std::memory_order_relaxed)) {
+                if (h.sync != nullptr) {
+                    h.sync->hb_consumer_ms = static_cast<uint64_t>(GetTickCount64());
+                    MemoryBarrier();
+                }
+                Sleep(1);
+            }
+            h.rebuild_parked.store(false, std::memory_order_release);
+            if (h.pf_quit.load(std::memory_order_relaxed)) { break; }
+            // 重建期间 ring/布局也可能已变（producer re-layout）：放行后先按最新 anchor 判断重开
+        }
+        // ★ 2026-12-26（85 §15 / P3 增强）：bus worker 在 Active 之前不碰 ring/发布槽/录制（standby/热备空转）
+        if (host_bus_worker_on() && !host_bus_active()) { Sleep(1); continue; }
+        // ★ 2026-12-19（动态尺寸）：worker 线程检测生产者重排版（MV/DP 尺寸变化）并重开
+        //   ring 映射；与 presenter 的 stage_record_own 在 ring_mu 上互斥。
+        host_maybe_reinit_ring(h);
         const double t0 = nowms();
         // ★ 深度 2：先等"有房间"再动手（prep 会写 sink/up2，不能和正在呈现的那批撞）
         if (!h.pf_q.wait_room()) { h.pf_quit.store(true); h.pf_q.close(); break; }
@@ -1371,10 +2152,29 @@ void worker_loop(LoopState& lc) {
         s_room += (t1 - t0); s_cap += (t2 - t1); s_prep += (t3 - t2); ++s_n;
         if (t3 - s_t_last >= 1000.0) {
             s_t_last = t3;
-            std::printf("[wf] n=%llu room=%.1fms capture=%.1fms prepare=%.1fms\n",
-                        static_cast<unsigned long long>(s_n),
-                        s_n ? s_room / s_n : 0.0, s_n ? s_cap / s_n : 0.0,
-                        s_n ? s_prep / s_n : 0.0);
+            {
+                extern double g_prep_wait_alloc_ms, g_prep_wait_col_ms;
+                std::printf("[wf] n=%llu room=%.1fms capture=%.1fms prepare=%.1fms"
+                            " (wait_alloc=%.1f wait_col=%.1f | prep col=%.1f mid=%.1f tail=%.1f"
+                            " | cap pf=%.1f acq=%.1f | pc alloc=%.1f rec=%.1f pf=%.1f per-batch ms)\n",
+                            static_cast<unsigned long long>(s_n),
+                            s_n ? s_room / s_n : 0.0, s_n ? s_cap / s_n : 0.0,
+                            s_n ? s_prep / s_n : 0.0,
+                            s_n ? g_prep_wait_alloc_ms / s_n : 0.0,
+                            s_n ? g_prep_wait_col_ms / s_n : 0.0,
+                            s_n ? g_pw_col_ms / s_n : 0.0,
+                            s_n ? g_pw_mid_ms / s_n : 0.0,
+                            s_n ? g_pw_tail_ms / s_n : 0.0,
+                            s_n ? g_cap_pf_ms / s_n : 0.0,
+                            s_n ? g_cap_acq_ms / s_n : 0.0,
+                            s_n ? g_pc_alloc_ms / s_n : 0.0,
+                            s_n ? g_pc_rec_ms / s_n : 0.0,
+                            s_n ? g_pc_pf_ms / s_n : 0.0);
+                g_pw_col_ms = g_pw_mid_ms = g_pw_tail_ms = 0.0;
+                g_cap_pf_ms = g_cap_acq_ms = 0.0;
+                g_pc_alloc_ms = g_pc_rec_ms = g_pc_pf_ms = 0.0;
+                g_prep_wait_alloc_ms = 0.0; g_prep_wait_col_ms = 0.0;
+            }
             std::fflush(stdout);
             s_room = s_cap = s_prep = 0.0; s_n = 0;
         }

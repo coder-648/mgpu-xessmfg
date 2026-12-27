@@ -82,6 +82,11 @@ add_executable(mgpu_xm_protocol_tests test_xm_protocol.cpp)
 target_link_libraries(mgpu_xm_protocol_tests PRIVATE mgpu_core)
 add_test(NAME mgpu_xm_protocol_tests COMMAND mgpu_xm_protocol_tests)
 
+# ★ 2026-12-27（89 §2 / 90）：FG 数据有效性（Producer 判定 + Consumer DataHold1X）
+add_executable(mgpu_fg_data_validity_tests test_fg_data_validity.cpp)
+target_link_libraries(mgpu_fg_data_validity_tests PRIVATE mgpu_core)
+add_test(NAME mgpu_fg_data_validity_tests COMMAND mgpu_fg_data_validity_tests)
+
 add_executable(mgpu_fg_reference_tests test_fg_reference.cpp)
 target_include_directories(mgpu_fg_reference_tests PRIVATE ${CMAKE_SOURCE_DIR}/include)
 add_test(NAME mgpu_fg_reference_tests COMMAND mgpu_fg_reference_tests)
@@ -240,4 +245,14 @@ add_test(NAME mgpu_k_band_vsync_tests COMMAND mgpu_k_band_vsync_tests)
 add_executable(mgpu_pair_protocol_tests test_pair_protocol.cpp)
 target_link_libraries(mgpu_pair_protocol_tests PRIVATE mgpu_core)
 add_test(NAME mgpu_pair_protocol_tests COMMAND mgpu_pair_protocol_tests)
+
+# 2026-12-21：动态 MFG 选择器（k_selector.h）—— OptiScaler XeFG_DynamicCount 等效（capped/free、滞回带、hold、hitch）
+add_executable(mgpu_k_selector_tests test_k_selector.cpp)
+target_link_libraries(mgpu_k_selector_tests PRIVATE mgpu_core)
+add_test(NAME mgpu_k_selector_tests COMMAND mgpu_k_selector_tests)
+
+# 2026-12-21（66）：双卡动态帧上限选择器（k_ceiling.h）—— 供给尾部/容量表/批计数状态机/证据门控降档
+add_executable(mgpu_k_ceiling_tests test_k_ceiling.cpp)
+target_link_libraries(mgpu_k_ceiling_tests PRIVATE mgpu_core)
+add_test(NAME mgpu_k_ceiling_tests COMMAND mgpu_k_ceiling_tests)
 

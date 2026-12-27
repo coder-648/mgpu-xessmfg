@@ -187,6 +187,26 @@ inline bool fr_decode_ui(ID3D12GraphicsCommandList* cl, ID3D12Device* dev, ID3D1
     return fr_codec().decode(cl, slot, dst, w, h, false, false, true);
 }
 
+// ★ 2026-12-28（UI 原图 RGBA8，XeFG uiMode=2）：游戏 UI tag（R8G8B8A8_UNORM_SRGB）直写共享槽 / 解码
+inline bool fr_encode_ui8_direct(ID3D12GraphicsCommandList* cl, ID3D12Device* dev, ID3D12Resource* src,
+                                 uint32_t state, ID3D12Resource* slotBuf, uint32_t w, uint32_t h) {
+    if (!(fr_enabled(0) || fr_enabled(1))) { return false; }
+    if (!fr_ready(dev)) { return false; }
+    std::lock_guard<std::mutex> gk(fr_lock());
+    const bool ok = fr_codec().encode_ui_direct(cl, src, state, slotBuf, w, h, true);
+    static int told = 0;
+    if (ok && told < 3) { ++told; fr_log_line("[fr] encodeUi8Direct %ux%u", w, h); }
+    return ok;
+}
+
+inline bool fr_decode_ui8(ID3D12GraphicsCommandList* cl, ID3D12Device* dev, ID3D12Resource* slot,
+                          ID3D12Resource* dst, uint32_t w, uint32_t h) {
+    if (!(fr_enabled(0) || fr_enabled(1))) { return false; }
+    if (!fr_ready(dev)) { return false; }
+    std::lock_guard<std::mutex> gk(fr_lock());
+    return fr_codec().decode(cl, slot, dst, w, h, false, false, true, false, true);
+}
+
 // ★ X1b：UI 解码 + LUT + HUDless 重建融合单 pass（槽 raw -> hud.out）
 inline bool fr_decode_ui_final(ID3D12GraphicsCommandList* cl, ID3D12Device* dev, ID3D12Resource* slot,
                                ID3D12Resource* present, ID3D12Resource* lut3d,
@@ -221,6 +241,17 @@ inline bool fr_packed_enabled() {
     return on;
 }
 
+// ★ 2026-12-24（MV/DP 异步 DMA）：fr_direct 改走 packed wire + 本地 staging + COPY 引擎
+//   异步 DMA；消费端 direct lane 直接从共享槽解 packed（省掉整槽 34MB 复制）。
+//   两个进程必须同开关（run_2077_* 脚本同时导出给 game 与 consumer）。
+inline bool fr_direct_packed_enabled() {
+    static const bool on = [] {
+        const char* e = std::getenv("MGPU_MVDP_DMA");
+        return (e != nullptr) && (e[0] == '1');
+    }();
+    return on;
+}
+
 // 紧凑线格式是否可用（CSO 齐 + 没被 env 关掉）。调用前需 fr_ready(dev) 已成功。
 inline bool fr_packed_ready(ID3D12Device* dev) {
     if (!fr_packed_enabled()) { return false; }
@@ -248,11 +279,72 @@ inline bool fr_decode_colour(ID3D12GraphicsCommandList* cl, ID3D12Device* dev,
     if (!(fr_enabled(0) || fr_enabled(1))) { return false; }
     if (!fr_ready(dev)) { return false; }
     std::lock_guard<std::mutex> gk(fr_lock());
+    {
+        static const bool s_dbg = [] {
+            const char* e = std::getenv("MGPU_DEBUG_DECODE_COLOUR");
+            return e != nullptr && e[0] == '1';
+        }();
+        if (s_dbg) {
+            static int told = 0;
+            if (told < 3) {
+                ++told;
+                std::printf("[dbg-dec] ui_ready=%d ready=%d dec_ui=%p rs=%p dst=%p fmt=%u slot=%p bytes=%llu\n",
+                            fr_codec().ui_ready ? 1 : 0, fr_codec().ready ? 1 : 0,
+                            static_cast<void*>(fr_codec().dec_ui.Get()),
+                            static_cast<void*>(fr_codec().rs_dec.Get()),
+                            static_cast<void*>(dst),
+                            dst ? static_cast<unsigned>(dst->GetDesc().Format) : 0u,
+                            static_cast<void*>(slot),
+                            static_cast<unsigned long long>(slot ? slot->GetDesc().Width : 0ull));
+                std::fflush(stdout);
+            }
+        }
+    }
     const bool ok = fr_codec().decode(cl, slot, dst, w, h, false, false, true);
     static int told = 0;
     if (ok && told < 3) { ++told; fr_log_line("[fr] decodeColour %ux%u", w, h); }
     return ok;
 }
+// ★ 2026-12-25（packed colour wire）：颜色 v3 紧凑线格式（packed 布局，DMA 只拷 coded 字节）。
+//   开关 `MGPU_COLOUR_PACKED=1`（producer + consumer 必须同开关）+ 两个新 CSO
+//   （fr_encode10op / fr_decode10p）齐才启用；否则调用方回退整槽 31.9MiB 路径。
+inline bool fr_colour_packed_ready(ID3D12Device* dev) {
+    static const bool on = [] {
+        // 必须同时开 MGPU_COLOUR_PACKED=1 **和** MGPU_COLOUR_DMA=1：
+        //   生产端只有 DMA 分支（staging + 异步拷贝）才走 packed 布局，两端必须一致。
+        const char* p = std::getenv("MGPU_COLOUR_PACKED");
+        const char* d = std::getenv("MGPU_COLOUR_DMA");
+        return (p != nullptr) && (p[0] == '1') && (d != nullptr) && (d[0] == '1');
+    }();
+    if (!on) { return false; }
+    if (!fr_ready(dev)) { return false; }
+    return fr_codec().colour_packed_ready;
+}
+inline bool fr_encode_colour_packed(ID3D12GraphicsCommandList* cl, ID3D12Device* dev,
+                                    ID3D12Resource* src, uint32_t state,
+                                    ID3D12Resource* outBuf, uint32_t w, uint32_t h,
+                                    ID3D12Resource* zero16, ID3D12Resource* hdrRb) {
+    if (!(fr_enabled(0) || fr_enabled(1))) { return false; }
+    if (!fr_colour_packed_ready(dev)) { return false; }
+    std::lock_guard<std::mutex> gk(fr_lock());
+    const bool ok = fr_codec().encode_colour_packed(cl, src, state, outBuf, w, h, zero16, hdrRb);
+    static int told = 0;
+    if (ok && told < 3) { ++told; fr_log_line("[fr] encodeColourPacked %ux%u", w, h); }
+    return ok;
+}
+inline bool fr_decode_colour_packed(ID3D12GraphicsCommandList* cl, ID3D12Device* dev,
+                                    ID3D12Resource* slot, ID3D12Resource* dst,
+                                    uint32_t w, uint32_t h) {
+    if (!(fr_enabled(0) || fr_enabled(1))) { return false; }
+    if (!fr_colour_packed_ready(dev)) { return false; }
+    std::lock_guard<std::mutex> gk(fr_lock());
+    const bool ok = fr_codec().decode(cl, slot, dst, w, h, /*isDepth*/false,
+                                      /*packed*/true, /*ui*/true, /*colourPacked*/true);
+    static int told = 0;
+    if (ok && told < 3) { ++told; fr_log_line("[fr] decodeColourPacked %ux%u", w, h); }
+    return ok;
+}
+
 inline void fr_tilelen_tick_colour(ID3D12GraphicsCommandList* cl, ID3D12Device* dev) {
     if (!fr_ready(dev)) { return; }
     FrCodecGpu& c = fr_codec();
@@ -335,6 +427,12 @@ inline uint64_t fr_coded_bytes(ID3D12Device* dev, bool depth) {
     if (!fr_ready(dev)) { return 0ull; }
     std::lock_guard<std::mutex> gk(fr_lock());
     return fr_codec().coded_bytes(depth);
+}
+// ★ colour / UI 流真实 coded 字节（同一 stream index 2；流色模式 UI slots=0）
+inline uint64_t fr_coded_bytes_colour(ID3D12Device* dev) {
+    if (!fr_ready(dev)) { return 0ull; }
+    std::lock_guard<std::mutex> gk(fr_lock());
+    return fr_codec().coded_ui_bytes();
 }
 
 inline bool fr_decode(ID3D12GraphicsCommandList* cl, ID3D12Device* dev, ID3D12Resource* slot,

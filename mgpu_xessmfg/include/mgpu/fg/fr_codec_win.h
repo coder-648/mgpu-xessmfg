@@ -54,9 +54,17 @@ struct FrCodecGpu {
     bool depth_fp16 = false;
     // ★ 2026-12-14（B：UI patch sparse）：R10(alpha=支撑) 变体（UIFMT_R10 + UI_ALPHA_SPARSE）。
     Microsoft::WRL::ComPtr<ID3D12PipelineState> enc_ui, dec_ui, dec_ui_final;
+    // ★ 2026-12-28（UI 原图 RGBA8 → XeFG uiMode=2）：游戏 UI tag 是 R8G8B8A8_UNORM_SRGB
+    //   （alpha=覆盖率，8-bit 必需）⇒ 用 UIFMT_RGBA8 变体（CSO: fr_encode8 / fr_decode8）。
+    Microsoft::WRL::ComPtr<ID3D12PipelineState> enc_ui8, dec_ui8;
+    bool ui8_ready = false;
     // ★ 2026-12-19（颜色无损压缩）：R10 full-frame **不稀疏** 编码 PSO（fr_encode10o CSO）。
     Microsoft::WRL::ComPtr<ID3D12PipelineState> enc_ui_opaque;
     bool colour_ready = false;
+    // ★ 2026-12-25（packed colour wire）：颜色 v3 紧凑布局（fr_encode10op / fr_decode10p CSO）。
+    //   只写 coded 字节 + 头表 ⇒ DMA 只拷实际长度（~16MB，原整槽 31.9MiB）。
+    Microsoft::WRL::ComPtr<ID3D12PipelineState> encp_colour, decp_colour;
+    bool colour_packed_ready = false;
     Microsoft::WRL::ComPtr<ID3D12RootSignature> rs_decf;
     bool ui_ready = false;
     bool ui_final_ready = false;
@@ -113,13 +121,19 @@ struct FrCodecGpu {
                        ID3D12Resource* outBuf, uint32_t w, uint32_t h, bool isDepth,
                        ID3D12Resource* zero16, ID3D12Resource* hdrRb);
     bool decode(ID3D12GraphicsCommandList* cl, ID3D12Resource* slotBuf, ID3D12Resource* dstTex,
-                uint32_t w, uint32_t h, bool isDepth, bool packed = false, bool ui = false);
+                uint32_t w, uint32_t h, bool isDepth, bool packed = false, bool ui = false,
+                bool colourPacked = false, bool ui8 = false);
     // ★ B：UI patch 直写共享槽（R10 + alpha sparse）与 R10 解码。
     bool encode_ui_direct(ID3D12GraphicsCommandList* cl, ID3D12Resource* srcTex, uint32_t srcState,
-                          ID3D12Resource* slotBuf, uint32_t w, uint32_t h);
+                          ID3D12Resource* slotBuf, uint32_t w, uint32_t h, bool ui8 = false);
     // ★ 2026-12-19：R10 full-frame 不稀疏直写（颜色压缩）
     bool encode_colour_direct(ID3D12GraphicsCommandList* cl, ID3D12Resource* srcTex, uint32_t srcState,
                               ID3D12Resource* slotBuf, uint32_t w, uint32_t h);
+    // ★ 2026-12-25（packed colour wire）：颜色 v3 紧凑 encode（outBuf 由 zero16 清 header，
+    //   同一 list 末尾把 16B header 拷到 hdrRb；DMA 只拷 hdr_bytes(16+tiles*8) + total*4 字节）
+    bool encode_colour_packed(ID3D12GraphicsCommandList* cl, ID3D12Resource* srcTex, uint32_t srcState,
+                              ID3D12Resource* outBuf, uint32_t w, uint32_t h,
+                              ID3D12Resource* zero16, ID3D12Resource* hdrRb);
     // ★ X1b：UI 解码 + LUT 映射 + HUDless 重建融合单 pass
     bool decode_ui_final(ID3D12GraphicsCommandList* cl, ID3D12Resource* slotBuf,
                          ID3D12Resource* present, ID3D12Resource* lut3d,
@@ -462,6 +476,22 @@ inline bool FrCodecGpu::init(ID3D12Device* d, const std::string& hlsl, std::stri
     colour_ready = fr_detail::make_pso(dev.Get(), rs_enc.Get(), hlsl, "Encode", false,
                                        enc_ui_opaque.GetAddressOf(), nullptr, false, true,
                                        false, "fr_encode10o");
+    // ★ 2026-12-25（packed colour wire）：可选变体；CSO 缺失 ⇒ colour_packed_ready=false（调用方回退整槽）
+    // ★ 2026-12-28：UI 原图 RGBA8 变体（CSO 缺失 ⇒ ui8_ready=false，调用方回退旧 patch 路径）
+    ui8_ready =
+        fr_detail::make_pso(dev.Get(), rs_enc.Get(), hlsl, "Encode", false,
+                            enc_ui8.GetAddressOf(), nullptr, false, true,
+                            false, "fr_encode8") &&
+        fr_detail::make_pso(dev.Get(), rs_dec.Get(), hlsl, "Decode", false,
+                            dec_ui8.GetAddressOf(), nullptr, false, true,
+                            false, "fr_decode8");
+    colour_packed_ready =
+        fr_detail::make_pso(dev.Get(), rs_enc.Get(), hlsl, "EncodePacked", false,
+                            encp_colour.GetAddressOf(), nullptr, false, true,
+                            false, "fr_encode10op") &&
+        fr_detail::make_pso(dev.Get(), rs_dec.Get(), hlsl, "DecodePacked", false,
+                            decp_colour.GetAddressOf(), nullptr, false, true,
+                            false, "fr_decode10p");
     D3D12_DESCRIPTOR_HEAP_DESC hd{};
     hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
     hd.NumDescriptors = 5u * kRing;
@@ -732,8 +762,8 @@ inline bool FrCodecGpu::decode_ui_final(ID3D12GraphicsCommandList* cl, ID3D12Res
 //   shader 为 UIFMT_R10 + UI_ALPHA_SPARSE（alpha=0 的空 tile 只写 4B mode=3 头）。
 inline bool FrCodecGpu::encode_ui_direct(ID3D12GraphicsCommandList* cl, ID3D12Resource* srcTex,
                                          uint32_t srcState, ID3D12Resource* slotBuf,
-                                         uint32_t w, uint32_t h) {
-    if (!ready || !ui_ready || cl == nullptr || srcTex == nullptr || slotBuf == nullptr) { return false; }
+                                         uint32_t w, uint32_t h, bool ui8) {
+    if (!ready || !(ui8 ? ui8_ready : ui_ready) || cl == nullptr || srcTex == nullptr || slotBuf == nullptr) { return false; }
     fr_detail::dred_marker(cl, 0x1301ull);
     const uint32_t rg   = ring++;
     const uint32_t slot = rg % kRing;
@@ -794,7 +824,7 @@ inline bool FrCodecGpu::encode_ui_direct(ID3D12GraphicsCommandList* cl, ID3D12Re
     ID3D12DescriptorHeap* heaps[1] = { heap.Get() };
     cl->SetDescriptorHeaps(1, heaps);
     cl->SetComputeRootSignature(rs_enc.Get());
-    cl->SetPipelineState(enc_ui.Get());
+    cl->SetPipelineState(ui8 ? enc_ui8.Get() : enc_ui.Get());
     const uint32_t cb[6] = { w, h, 1u, tiles_x(w), tiles_y(h), kSlotWords };
     cl->SetComputeRoot32BitConstants(0, 6, cb, 0);
     D3D12_GPU_DESCRIPTOR_HANDLE h1 = gpu, h2 = gpu;
@@ -921,6 +951,134 @@ inline bool FrCodecGpu::encode_colour_direct(ID3D12GraphicsCommandList* cl, ID3D
         oc.Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
         oc.Transition.StateAfter  = D3D12_RESOURCE_STATE_COMMON;
         cl->ResourceBarrier(1, &oc);
+    }
+    {
+        D3D12_RESOURCE_BARRIER b2{};
+        b2.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        b2.Transition.pResource = srcTex;
+        b2.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+        b2.Transition.StateBefore = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+        b2.Transition.StateAfter  = static_cast<D3D12_RESOURCE_STATES>(srcState);
+        cl->ResourceBarrier(1, &b2);
+    }
+    return true;
+}
+
+// ★ 2026-12-25（packed colour wire）：颜色 v3 紧凑 encode。
+//   与 encode_colour_direct 同一算法/描述符布局，只是输出写成 packed 布局：
+//     [total words][tiles][off[T]][len[T]][tile data...]
+//   outBuf（staging）保持 COMMON 首尾（与整槽路径同约定，COPY 引擎可直接读）；
+//   若给 hdrRb：同 list 末尾把 16B header（word0=total）拷到 readback，供 worker 算 DMA 长度。
+inline bool FrCodecGpu::encode_colour_packed(ID3D12GraphicsCommandList* cl, ID3D12Resource* srcTex,
+                                             uint32_t srcState, ID3D12Resource* outBuf,
+                                             uint32_t w, uint32_t h,
+                                             ID3D12Resource* zero16, ID3D12Resource* hdrRb) {
+    if (!ready || !colour_packed_ready || cl == nullptr || srcTex == nullptr ||
+        outBuf == nullptr || zero16 == nullptr) {
+        return false;
+    }
+    fr_detail::dred_marker(cl, 0x1402ull);
+    const uint32_t rg   = ring++;
+    const uint32_t slot = rg % kRing;
+    const uint32_t si   = rg % 16u;
+    tl_si[2] = static_cast<int>(si);
+    tl_tiles[2] = static_cast<uint32_t>(tiles(w, h));
+    if (!fr_detail::ensure_tilelen(*this, si, static_cast<uint32_t>(tiles(w, h)))) { return false; }
+    const UINT inc = dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    D3D12_CPU_DESCRIPTOR_HANDLE cpu = heap->GetCPUDescriptorHandleForHeapStart();
+    cpu.ptr += static_cast<size_t>(slot) * 5u * inc;
+    D3D12_GPU_DESCRIPTOR_HANDLE gpu = heap->GetGPUDescriptorHandleForHeapStart();
+    gpu.ptr += static_cast<UINT64>(slot) * 5u * inc;
+    {   // t0：源纹理（R10）
+        D3D12_SHADER_RESOURCE_VIEW_DESC v{};
+        const DXGI_FORMAT src_fmt = srcTex->GetDesc().Format;
+        v.Format = (src_fmt != DXGI_FORMAT_UNKNOWN) ? src_fmt : DXGI_FORMAT_R10G10B10A2_UNORM;
+        v.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+        v.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        v.Texture2D.MipLevels = 1;
+        dev->CreateShaderResourceView(srcTex, &v, cpu);
+    }
+    {   // u0：outBuf（packed staging，RAW）
+        D3D12_CPU_DESCRIPTOR_HANDLE d2 = cpu; d2.ptr += inc;
+        D3D12_UNORDERED_ACCESS_VIEW_DESC v{};
+        v.Format = DXGI_FORMAT_R32_TYPELESS;
+        v.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+        v.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
+        v.Buffer.NumElements = static_cast<UINT>(outBuf->GetDesc().Width / 4ull);
+        dev->CreateUnorderedAccessView(outBuf, nullptr, &v, d2);
+    }
+    {   // u1：TileLen（coded 统计用）
+        D3D12_CPU_DESCRIPTOR_HANDLE d3 = cpu; d3.ptr += 2u * inc;
+        D3D12_UNORDERED_ACCESS_VIEW_DESC v{};
+        v.Format = DXGI_FORMAT_UNKNOWN;
+        v.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+        v.Buffer.NumElements = tilelen_tiles[si];
+        v.Buffer.StructureByteStride = 4;
+        dev->CreateUnorderedAccessView(tilelen[si].Get(), nullptr, &v, d3);
+    }
+    {   // 源纹理：srcState → NON_PIXEL_SR
+        D3D12_RESOURCE_BARRIER b{};
+        b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        b.Transition.pResource = srcTex;
+        b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+        b.Transition.StateBefore = static_cast<D3D12_RESOURCE_STATES>(srcState);
+        b.Transition.StateAfter  = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+        cl->ResourceBarrier(1, &b);
+    }
+    {   // outBuf：COMMON → COPY_DEST → 清零 16B header → UAV
+        D3D12_RESOURCE_BARRIER t1{};
+        t1.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        t1.Transition.pResource = outBuf;
+        t1.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+        t1.Transition.StateBefore = D3D12_RESOURCE_STATE_COMMON;
+        t1.Transition.StateAfter  = D3D12_RESOURCE_STATE_COPY_DEST;
+        cl->ResourceBarrier(1, &t1);
+        cl->CopyBufferRegion(outBuf, 0ull, zero16, 0ull, 16ull);
+        D3D12_RESOURCE_BARRIER t2 = t1;
+        t2.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
+        t2.Transition.StateAfter  = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+        cl->ResourceBarrier(1, &t2);
+    }
+    ID3D12DescriptorHeap* heaps[1] = { heap.Get() };
+    cl->SetDescriptorHeaps(1, heaps);
+    cl->SetComputeRootSignature(rs_enc.Get());
+    cl->SetPipelineState(encp_colour.Get());
+    const uint32_t cb[6] = { w, h, 1u, tiles_x(w), tiles_y(h), kSlotWords };
+    cl->SetComputeRoot32BitConstants(0, 6, cb, 0);
+    D3D12_GPU_DESCRIPTOR_HANDLE h1 = gpu, h2 = gpu;
+    h1.ptr += inc; h2.ptr += 2u * inc;
+    cl->SetComputeRootDescriptorTable(1, gpu);
+    cl->SetComputeRootDescriptorTable(2, h1);
+    cl->SetComputeRootDescriptorTable(3, h2);
+    cl->Dispatch(static_cast<UINT>(tiles(w, h)), 1u, 1u);
+    {
+        D3D12_RESOURCE_BARRIER ub{};
+        ub.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+        ub.UAV.pResource = outBuf;
+        cl->ResourceBarrier(1, &ub);
+        ub.UAV.pResource = tilelen[si].Get();
+        cl->ResourceBarrier(1, &ub);
+    }
+    {   // outBuf：UAV → COPY_SOURCE（拷 header 到 readback）
+        D3D12_RESOURCE_BARRIER oc{};
+        oc.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        oc.Transition.pResource = outBuf;
+        oc.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+        oc.Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+        oc.Transition.StateAfter  = D3D12_RESOURCE_STATE_COPY_SOURCE;
+        cl->ResourceBarrier(1, &oc);
+    }
+    if (hdrRb != nullptr) {
+        cl->CopyBufferRegion(hdrRb, 0ull, outBuf, 0ull, 16ull);
+    }
+    {   // outBuf：COPY_SOURCE → COMMON（DMA 读）
+        D3D12_RESOURCE_BARRIER oc2{};
+        oc2.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        oc2.Transition.pResource = outBuf;
+        oc2.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+        oc2.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
+        oc2.Transition.StateAfter  = D3D12_RESOURCE_STATE_COMMON;
+        cl->ResourceBarrier(1, &oc2);
     }
     {
         D3D12_RESOURCE_BARRIER b2{};
@@ -1111,8 +1269,10 @@ inline void FrCodecGpu::tilelen_tick(ID3D12GraphicsCommandList* cl, int stream) 
 // decode：slot（RAW SRV）→ 本地 typed 纹理（UAV），逐位还原编码前的内容。
 inline bool FrCodecGpu::decode(ID3D12GraphicsCommandList* cl, ID3D12Resource* slotBuf,
                                ID3D12Resource* dstTex, uint32_t w, uint32_t h, bool isDepth,
-                               bool packed, bool ui) {
-    if (!ready || (packed && !packed_ready) || (ui && !ui_ready) ||
+                               bool packed, bool ui, bool colourPacked, bool ui8) {
+    if (!ready || (packed && !colourPacked && !packed_ready) ||
+        (colourPacked && !colour_packed_ready) ||
+        (ui8 ? !ui8_ready : (ui && !colourPacked && !ui_ready)) ||
         cl == nullptr || slotBuf == nullptr || dstTex == nullptr) {
         static int told = 0;
         if (told < 4) {
@@ -1162,8 +1322,13 @@ inline bool FrCodecGpu::decode(ID3D12GraphicsCommandList* cl, ID3D12Resource* sl
         const DXGI_FORMAT dst_fmt = dstTex->GetDesc().Format;
         v.Format = (dst_fmt == DXGI_FORMAT_R32_TYPELESS) ? DXGI_FORMAT_R32_FLOAT
                  : (dst_fmt == DXGI_FORMAT_R16G16_TYPELESS) ? DXGI_FORMAT_R16G16_FLOAT
+                 : (dst_fmt == DXGI_FORMAT_R8G8B8A8_TYPELESS ||
+                    dst_fmt == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB) ? DXGI_FORMAT_R8G8B8A8_UNORM
                  : (dst_fmt != DXGI_FORMAT_UNKNOWN) ? dst_fmt
                  : (isDepth ? DXGI_FORMAT_R32_FLOAT : DXGI_FORMAT_R16G16_FLOAT);
+        // ★ 2026-12-28（第一条真机就 device removed 0x887A0001）：**UAV 不能建在 sRGB/TYPELESS 格式上**
+        //   → 以前把 R8G8B8A8_UNORM_SRGB 原样传进 UAV → 非法描述符 → 整个 device 被拔。
+        //   （RGBA8 解码目标请用 R8G8B8A8_UNORM/TYPELESS；sRGB 只用于给库的纹理。）
         if (dst_fmt == DXGI_FORMAT_D32_FLOAT || dst_fmt == DXGI_FORMAT_D24_UNORM_S8_UINT ||
             dst_fmt == DXGI_FORMAT_D16_UNORM) { return false; }   // UAV 不能建在深度格式上
         v.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
@@ -1172,9 +1337,11 @@ inline bool FrCodecGpu::decode(ID3D12GraphicsCommandList* cl, ID3D12Resource* sl
     ID3D12DescriptorHeap* heaps[1] = { heap.Get() };
     cl->SetDescriptorHeaps(1, heaps);
     cl->SetComputeRootSignature(rs_dec.Get());
-    cl->SetPipelineState(ui ? dec_ui.Get()
-                            : packed ? (isDepth ? decp_dp.Get() : decp_mv.Get())
-                                     : (isDepth ? dec_dp.Get() : dec_mv.Get()));
+    cl->SetPipelineState(ui8 ? dec_ui8.Get()
+                        : colourPacked ? decp_colour.Get()
+                        : ui ? dec_ui.Get()
+                        : packed ? (isDepth ? decp_dp.Get() : decp_mv.Get())
+                                 : (isDepth ? dec_dp.Get() : dec_mv.Get()));
     const uint32_t cb[6] = { w, h, 1u, tiles_x(w), tiles_y(h), kSlotWords };
     cl->SetComputeRoot32BitConstants(0, 6, cb, 0);
     D3D12_GPU_DESCRIPTOR_HANDLE h1 = gpu;

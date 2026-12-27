@@ -16,9 +16,13 @@ namespace xm_util {
 bool env_bool(const char* name, bool def);
 uint64_t qpc_us_now();
 void wait_until_us(uint64_t target_us);
+// ★ 2026-12-21（66 §5.3）：可切片等待（≤ max_slice_us），供限帧器在等待中检测 tick 变更并重算；
+//   内部复用线程级高精度定时器句柄，末段 ≈200µs 忙等（不再是每次创建/销毁定时器 + 1ms 忙等）。
+void wait_until_us_slice(uint64_t target_us, uint64_t max_slice_us);
 
 bool open_sync();
 bool open_camera();
+bool open_slraw();   // ★ v6：跨 DLL Streamline 原始输入快照块（Local\mgpu_slraw_v1）
 
 void mkname(wchar_t* out, int cap, const char* ansi);
 

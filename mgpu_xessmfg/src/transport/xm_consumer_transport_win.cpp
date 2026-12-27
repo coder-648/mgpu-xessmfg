@@ -130,6 +130,8 @@ inline FrJobStat& fr_stat() { static FrJobStat s; return s; }
 }  // namespace
 
 bool XmConsumer::copy_to_local(uint32_t slot, ID3D12GraphicsCommandList* cl, uint32_t parity) {
+        std::lock_guard<std::recursive_mutex> lk(mu_);
+
     if (cl == nullptr || c_ == nullptr || slot >= slots_) { return false; }
     (void)open_slots();
     // ★ 2026-12-12 对齐 lock_frame：解码目标 = **本槽自己的 local**（g_mv_local[slot]）。
@@ -320,10 +322,33 @@ bool XmConsumer::copy_to_local(uint32_t slot, ID3D12GraphicsCommandList* cl, uin
                 }
                 return false;
             }
-            if (scratch == nullptr) { make_scratch(f, w, h, scratch); }
+            // ★ 2026-12-25（消费卡 GPU 操作减量）：typed 解码**直写本地纹理** dst
+            //   （dst 在 make_local 里已带 ALLOW_UNORDERED_ACCESS；旧 codec 的 !use_fr 分支
+            //   本来也是直写 dst）。省掉 scratch 纹理 + 每批 2 次全帧 CopyTextureRegion +
+            //   4 次状态迁移。`MGPU_FR_DECODE_DIRECT=0` 回退旧的 scratch+copy 路径做 A/B。
+            static const bool s_dec_direct = [] {
+                const char* e = std::getenv("MGPU_FR_DECODE_DIRECT");
+                return !(e != nullptr && e[0] == '0');
+            }();
+            // ★ 2026-12-19（动态尺寸）：scratch 必须**按当前码流几何/格式校验**。
+            //   以前只在 nullptr 时建一次 → 生产者重排版（DLSS 档位/分辨率切换，MV/DP 变大）
+            //   后仍按旧尺寸解码：UAV 写越界 + scratch->dst 拷贝 box 越界 ⇒
+            //   DXGI_ERROR_INVALID_CALL（设备移除，复现台 1 秒复现）。
+            if (!s_dec_direct) {
+                if (scratch != nullptr) {
+                    const D3D12_RESOURCE_DESC sd = scratch->GetDesc();
+                    if (static_cast<uint32_t>(sd.Width) != w ||
+                        static_cast<uint32_t>(sd.Height) != h ||
+                        sd.Format != f) {
+                        scratch.Reset();
+                    }
+                }
+                if (scratch == nullptr) { make_scratch(f, w, h, scratch); }
+                if (scratch == nullptr) { return false; }
+            }
             static Microsoft::WRL::ComPtr<ID3D12Resource> priv_mv, priv_dp;
             Microsoft::WRL::ComPtr<ID3D12Resource>& priv = fr_dp ? priv_dp : priv_mv;
-            if (scratch != nullptr && fr_job().init(dev_)) {
+            if ((s_dec_direct || scratch != nullptr) && fr_job().init(dev_)) {
                 bool ok = false;
                 static LARGE_INTEGER s_freq{};
                 if (s_freq.QuadPart == 0) { (void)QueryPerformanceFrequency(&s_freq); }
@@ -379,24 +404,52 @@ bool XmConsumer::copy_to_local(uint32_t slot, ID3D12GraphicsCommandList* cl, uin
                     //   却对它做 UAV 写，紧接着那条 `UNORDERED_ACCESS -> COPY_SOURCE`
                     //   又是**假屏障** ⇒ AMD 上直接挂起（本地 10s 内必现 0x887a0001；
                     //   本地把消费端 fr 关掉则 30.0/s、零移除，对照成立）。
-                    B(scratch.Get(), D3D12_RESOURCE_STATE_COMMON,
+                    // ★ 2026-12-25：直写模式解码目标是 dst（本地 MV/DP 纹理，NPR→UAV→NPR）；
+                    //   旧模式走 scratch（COMMON→UAV→COPY_SOURCE→cp→COMMON）。
+                    ID3D12Resource* dec_dst = s_dec_direct ? dst : scratch.Get();
+                    if (dec_dst == nullptr) { return; }
+                    B(dec_dst,
+                      s_dec_direct ? D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
+                                   : D3D12_RESOURCE_STATE_COMMON,
                       D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
                     // ★ 2026-12-14（packed wire）：与生产端同一开关；消费端按 compact 解码。
                     //   fr_direct 走旧固定 stride（lock_frame 线格式），不能走 packed。
-                    const bool pk = !direct && mgpu::fg::fr_packed_ready(dev_);
+                    // ★ 2026-12-24（MGPU_MVDP_DMA）：direct lane 也可走 packed（生产端 packed
+                    //   encode -> 本地 staging -> COPY 引擎 DMA 写共享槽）；直接对共享槽解 packed，
+                    //   仍不做整槽 34MB 私有拷贝。
+                    const bool pk = mgpu::fg::fr_packed_ready(dev_) &&
+                                    (!direct || mgpu::fg::fr_direct_packed_enabled());
                     const bool dec_ok = pk
-                        ? mgpu::fg::fr_decode_packed(L, dev_, codec_src, scratch.Get(), w, h, fr_dp)
-                        : mgpu::fg::fr_decode(L, dev_, codec_src, scratch.Get(), w, h, fr_dp);
+                        ? mgpu::fg::fr_decode_packed(L, dev_, codec_src, dec_dst, w, h, fr_dp)
+                        : mgpu::fg::fr_decode(L, dev_, codec_src, dec_dst, w, h, fr_dp);
                     if (!dec_ok) { return; }
                     if (direct) {
                         B(src_buf, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
                           D3D12_RESOURCE_STATE_COMMON);
                     }
                     {
-                        D3D12_RESOURCE_BARRIER u{};
-                        u.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
-                        u.UAV.pResource = scratch.Get();
-                        L->ResourceBarrier(1, &u);
+                        // ★ 2026-12-25：直写模式下 FrCodecGpu::decode 已对 dst 发过 UAV barrier
+                        //   ⇒ 不再重复一条（消费卡每批 2 条少 2 条 GPU 命令）
+                        if (!s_dec_direct) {
+                            D3D12_RESOURCE_BARRIER u{};
+                            u.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+                            u.UAV.pResource = dec_dst;
+                            L->ResourceBarrier(1, &u);
+                        }
+                    }
+                    if (s_dec_direct) {
+                        // dst: UAV → NPR（XeFG 输入；presenter Execute 前/后都按 NPR 处理）
+                        B(dst, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                          D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                        if (!direct) {
+                            // 非 direct lane（旧 fr 通道）：priv 与槽状态按既有契约还原
+                            B(priv.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                              D3D12_RESOURCE_STATE_COMMON);
+                            B(src_buf, D3D12_RESOURCE_STATE_COPY_SOURCE,
+                              D3D12_RESOURCE_STATE_COPY_DEST);
+                        }
+                        ok = true;
+                        return;
                     }
                     B(scratch.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                       D3D12_RESOURCE_STATE_COPY_SOURCE);
@@ -608,6 +661,8 @@ bool XmConsumer::copy_to_local(uint32_t slot, ID3D12GraphicsCommandList* cl, uin
 //   槽 fence 用同一份有界等待（20ms）；等不到就跳过本帧（上层 1X / skip）。
 bool XmConsumer::copy_colour_to_tex(uint32_t slot, ID3D12Resource* dst_tex,
                                     ID3D12GraphicsCommandList* cl, bool end_common) {
+        std::lock_guard<std::recursive_mutex> lk(mu_);
+
     if (cl == nullptr || dst_tex == nullptr || c_ == nullptr || slot >= slots_) { return false; }
     ID3D12Resource* src = colour_slot(slot);
     if (src == nullptr) { return false; }
@@ -615,6 +670,22 @@ bool XmConsumer::copy_colour_to_tex(uint32_t slot, ID3D12Resource* dst_tex,
     const uint32_t ch = colour_height();
     const uint32_t fmt_raw = colour_format();
     if (cw < 16u || ch < 16u || fmt_raw == 0u) { return false; }
+    // ★ 2026-12-25（85 §10）：src footprint 与 dst 子资源必须同尺寸；不一致时 1:1 CopyTextureRegion
+    //   会把小尺寸画面写进大 canvas 的左上角、留下旧内容的边带（2k 叠 4k）→ 直接拒绝并告警。
+    {
+        const D3D12_RESOURCE_DESC dd = dst_tex->GetDesc();
+        if (static_cast<uint32_t>(dd.Width) != cw || static_cast<uint32_t>(dd.Height) != ch) {
+            static uint32_t tw = 0u, th = 0u;
+            if (tw != cw || th != ch) {
+                tw = cw; th = ch;
+                std::printf("[xm] colour copy size mismatch: src=%ux%u dst=%llux%llu -> skip\n",
+                            cw, ch, static_cast<unsigned long long>(dd.Width),
+                            static_cast<unsigned long long>(dd.Height));
+                std::fflush(stdout);
+            }
+            return false;
+        }
+    }
     ID3D12Fence* wf = fence(slot);
     if (wf != nullptr && fence_value(slot) != 0ull &&
         !shared_fence_completed(wf, fence_value(slot))) {
@@ -665,6 +736,8 @@ bool XmConsumer::copy_colour_to_tex(uint32_t slot, ID3D12Resource* dst_tex,
 }
 
 bool XmConsumer::decode_patch(uint32_t slot, ID3D12GraphicsCommandList* cl) {
+        std::lock_guard<std::recursive_mutex> lk(mu_);
+
     if (cl == nullptr || c_ == nullptr || dev_ == nullptr || slot >= slots_) { return false; }
     const xm::XmStreamShared& us = c_->streams[xm::kStreamUi];
     // 只有码流 patch 需要解码；纹理槽（降级路径）直接把资源交给调用方。

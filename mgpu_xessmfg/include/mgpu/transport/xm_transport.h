@@ -49,7 +49,7 @@ enum TransportLane : uint32_t {
 
 inline constexpr uint32_t kTpMagic = 0x4D525054u;   // 'TPRM'
 inline constexpr uint32_t kPlanMagic = 0x4E414C50u; // 'PLAN'（0x504C414E? 小端）
-inline constexpr uint32_t kPlanVersion = 2u;   // v2: + versioned pairing protocol
+inline constexpr uint32_t kPlanVersion = 3u;   // v3: + fg_lane / fg_model（FG 输入车道/插帧模型由消费者选）
 inline constexpr uint32_t kTpStatePending   = 0;
 inline constexpr uint32_t kTpStateApplied   = 1;
 inline constexpr uint32_t kTpStateRejected  = 2;
@@ -87,6 +87,20 @@ struct StreamSpec {
     uint32_t flags    = 0;
 };
 
+// 2026-12-20: FG 输入车道（哪条 DLSS-G 输入 lane 供 MV/DP/常量；仿 OptiScaler FGInput 单选车道）
+enum FgInputLane : uint32_t {
+    kFgLaneAuto     = 0,   // 生产端自选：SL tag 优先（5s 内无 SL 才回退 NGX/upscaler）
+    kFgLaneSl       = 1,   // Streamline tag lane（slSetTag/slSetConstants）——CP2077 的正确车道
+    kFgLaneNgx      = 2,   // NGX DLSS-G Evaluate lane
+    kFgLaneUpscaler = 3,   // DLSS-SR upscaler lane（NGX 参数块）
+};
+// 2026-12-20: 插帧模型（XeFG MFG 模型选择；当前仅登记，供 host 侧后续落地）
+enum FgModel : uint32_t {
+    kFgModelAuto    = 0,   // 默认 = ported MFG model 15->16
+    kFgModelMfgPort = 1,   // 强制 port 模型
+    kFgModelKeep2x  = 2,   // 保留原 2x 模型（不 port）
+};
+
 struct TransportPlan {
     uint32_t magic   = kPlanMagic;
     uint32_t version = kPlanVersion;
@@ -96,6 +110,9 @@ struct TransportPlan {
     // ★ 2026-12-16（配对协议版本化）：消费者选择配对协议（v1/v2），
     //   与流传输计划一起随 DfSync 下发；生产者按该 spec 行为（v2 水位窗口等）。
     mgpu_pair_proto::PairProtocolSpec pair{};
+    // 2026-12-20: FG 输入车道 / 插帧模型（消费者选择；crc 覆盖）
+    uint32_t fg_lane  = 0;
+    uint32_t fg_model = 0;
     uint32_t crc = 0;
     // ★ 2026-12-16：默认颜色流协议 = WGC（保持旧行为；stream 由消费者显式选择）。
     TransportPlan() { s[kStreamColour].protocol = kSpWgc; s[kStreamColour].impl = kImplLegacy; }
@@ -163,6 +180,8 @@ inline bool plan_check(const TransportPlan& p, const char** err) {
     if (p.version != kPlanVersion) { return fail("version"); }
     if (p.count != kStreamCount) { return fail("count"); }
     if (!mgpu_pair_proto::valid_spec(p.pair)) { return fail("pair"); }
+    if (p.fg_lane > 3u)  { return fail("fg-lane"); }
+    if (p.fg_model > 2u) { return fail("fg-model"); }
     static const char* kNames[kStreamCount] = { "mv", "dp", "ui", "colour" };
     for (uint32_t i = 0; i < kStreamCount; ++i) {
         const StreamSpec& s = p.s[i];
@@ -210,6 +229,9 @@ inline void plan_format(const TransportPlan& p, char* out, size_t n) {
         if (w <= 0) { break; }
         used += static_cast<size_t>(w);
         if (used >= n) { return; }
+    }
+    if (used < n) {
+        (void)std::snprintf(out + used, n - used, " fg(l%u m%u)", p.fg_lane, p.fg_model);
     }
 }
 
@@ -345,6 +367,20 @@ inline TransportPlan plan_from_env() {
     }
     if (const char* e = std::getenv("MGPU_FUSE_ENC")) {
         if (e[0] == '1') { p.s[kStreamMv].flags |= 1u; p.s[kStreamDepth].flags |= 1u; }
+    }
+    // ★ 2026-12-20：FG 输入车道 / 插帧模型由消费者选择
+    //   MGPU_FG_LANE=auto|sl|ngx|upscaler   （默认 auto=SL 优先；CP2077 建议 sl）
+    //   MGPU_FG_MODEL=auto|port|keep2x      （默认 auto=ported MFG 模型）
+    if (const char* fl = std::getenv("MGPU_FG_LANE")) {
+        if (plan_stricmp(fl, "sl") == 0 || plan_stricmp(fl, "sltag") == 0) { p.fg_lane = kFgLaneSl; }
+        else if (plan_stricmp(fl, "ngx") == 0 || plan_stricmp(fl, "dlssg") == 0) { p.fg_lane = kFgLaneNgx; }
+        else if (plan_stricmp(fl, "upscaler") == 0 || plan_stricmp(fl, "sr") == 0) { p.fg_lane = kFgLaneUpscaler; }
+        else { p.fg_lane = kFgLaneAuto; }
+    }
+    if (const char* fm = std::getenv("MGPU_FG_MODEL")) {
+        if (plan_stricmp(fm, "port") == 0 || plan_stricmp(fm, "mfg") == 0) { p.fg_model = kFgModelMfgPort; }
+        else if (plan_stricmp(fm, "keep2x") == 0 || plan_stricmp(fm, "stock") == 0) { p.fg_model = kFgModelKeep2x; }
+        else { p.fg_model = kFgModelAuto; }
     }
     // ★ 2026-12-16：配对协议也由消费者选择（默认 v1；MGPU_PAIR_PROTO=v2 切 lock_frame 锚定）。
     p.pair = mgpu_pair_proto::spec_from_env();

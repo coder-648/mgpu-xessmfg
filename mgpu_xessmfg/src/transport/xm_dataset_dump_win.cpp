@@ -35,6 +35,7 @@ struct Job {
     UINT64 id = 0;
     int kind = 0;   // 0=colour 1=mv 2=depth
     uint32_t w = 0, h = 0, fmt = 0, pitch = 0, flags = 0;
+    uint32_t lane = 0;
     std::string path;
 };
 struct State {
@@ -88,8 +89,8 @@ void writer_loop() {
         }
         if (j.kind == 0) {
             char mp[MAX_PATH];
-            std::snprintf(mp, sizeof(mp), "%s\\f%06llu_meta.txt", g_d.dir.c_str(),
-                          static_cast<unsigned long long>(j.id));
+            std::snprintf(mp, sizeof(mp), "%s\\L%u_f%06llu_meta.txt", g_d.dir.c_str(),
+                          static_cast<unsigned>(j.lane), static_cast<unsigned long long>(j.id));
             if (FILE* m = std::fopen(mp, "w")) {
                 std::fprintf(m, "id %llu\nseq %llu\ncolour %ux%u fmt %u\npitch %u\nflags %u\nvalid %d\n",
                              static_cast<unsigned long long>(j.id),
@@ -144,7 +145,7 @@ Slot* acquire_slot(ID3D12Device* dev) {
 }
 void submit(ID3D12Device* dev, ID3D12CommandQueue* q, ID3D12Resource* tex,
             uint32_t w, uint32_t h, uint32_t fmt, uint32_t from_state,
-            int kind, uint64_t id, uint32_t flags) {
+            int kind, uint64_t id, uint32_t flags, uint32_t lane) {
     if (tex == nullptr || q == nullptr || w < 16u || h < 16u) { return; }
     Slot* sp = acquire_slot(dev);
     if (sp == nullptr) { ++g_d.drops; return; }
@@ -199,11 +200,11 @@ void submit(ID3D12Device* dev, ID3D12CommandQueue* q, ID3D12Resource* tex,
     Job j;
     j.slot = static_cast<int>(sp - g_d.slots);
     j.fence_val = s.fv; j.id = id; j.kind = kind;
-    j.w = w; j.h = h; j.fmt = fmt; j.pitch = pitch; j.flags = flags;
+    j.w = w; j.h = h; j.fmt = fmt; j.pitch = pitch; j.flags = flags; j.lane = lane;
     const char* tag = (kind == 0) ? "colour" : ((kind == 1) ? "mv" : "depth");
     char path[MAX_PATH];
-    std::snprintf(path, sizeof(path), "%s\\f%06llu_%s.raw", g_d.dir.c_str(),
-                  static_cast<unsigned long long>(id), tag);
+    std::snprintf(path, sizeof(path), "%s\\L%u_f%06llu_%s.raw", g_d.dir.c_str(),
+                  static_cast<unsigned>(lane), static_cast<unsigned long long>(id), tag);
     j.path = path;
     {
         std::lock_guard<std::mutex> lk(g_d.qmu);
@@ -214,13 +215,14 @@ void submit(ID3D12Device* dev, ID3D12CommandQueue* q, ID3D12Resource* tex,
 }  // namespace
 bool dataset_dump_enabled() { init_state(); return g_d.on; }
 void dataset_dump_colour(ID3D12Device* dev, ID3D12CommandQueue* q, ID3D12Resource* bb,
-                         uint32_t w, uint32_t h, uint32_t fmt, uint64_t seq, uint32_t flags) {
+                         uint32_t w, uint32_t h, uint32_t fmt, uint64_t seq, uint32_t flags,
+                         uint32_t lane) {
     init_state();
     if (!g_d.on || g_d.idx >= g_d.max_frames) { return; }
     ++g_d.seen;
     if (g_d.every > 1 && ((g_d.seen - 1ull) % static_cast<uint64_t>(g_d.every)) != 0ull) { return; }
     g_d.last_colour_id = seq;
-    submit(dev, q, bb, w, h, fmt, D3D12_RESOURCE_STATE_PRESENT, 0, seq, flags);
+    submit(dev, q, bb, w, h, fmt, D3D12_RESOURCE_STATE_PRESENT, 0, seq, flags, lane);
     ++g_d.idx;
     if ((g_d.idx % 60) == 0) {
         std::printf("[dump] colour idx=%d/%d done=%llu drops=%llu\n", g_d.idx, g_d.max_frames,
@@ -231,10 +233,16 @@ void dataset_dump_colour(ID3D12Device* dev, ID3D12CommandQueue* q, ID3D12Resourc
 }
 void dataset_dump_mvdp(ID3D12Device* dev, ID3D12CommandQueue* q,
                        ID3D12Resource* mv, uint32_t w, uint32_t h, uint32_t mv_fmt, uint32_t mv_state,
-                       ID3D12Resource* dp, uint32_t dp_fmt, uint32_t dp_state, uint64_t seq) {
+                       ID3D12Resource* dp, uint32_t dp_fmt, uint32_t dp_state, uint64_t seq,
+                       uint32_t lane) {
     init_state();
-    if (!g_d.on || seq == 0ull || seq != g_d.last_colour_id) { return; }
-    submit(dev, q, mv, w, h, mv_fmt, mv_state, 1, seq, 0u);
-    submit(dev, q, dp, w, h, dp_fmt, dp_state, 2, seq, 0u);
+    if (!g_d.on || seq == 0ull || g_d.idx >= g_d.max_frames) { return; }
+    // When colour dumping is active (stream colour protocol) only dump the mv/dp of a frame
+    // whose colour was dumped (same seq). With WGC colour there is no colour dump at all
+    // (last_colour_id stays 0) -> dump mv/dp unconditionally.
+    if (g_d.last_colour_id != 0ull && seq != g_d.last_colour_id) { return; }
+    submit(dev, q, mv, w, h, mv_fmt, mv_state, 1, seq, 0u, lane);
+    submit(dev, q, dp, w, h, dp_fmt, dp_state, 2, seq, 0u, lane);
+    ++g_d.idx;
 }
 }  // namespace mgpu::fg::xm::tx

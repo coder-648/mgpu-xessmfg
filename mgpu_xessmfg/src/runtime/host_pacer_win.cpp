@@ -30,8 +30,9 @@ void pacer_set_k(HostCtx& h, uint32_t k) {
     if (k == h.pacer_k) { return; }
     h.pacer_k = k;
     const double c = (h.panel_hz > 1.0) ? h.panel_hz : 120.0;
-    h.vpll.set_period_ns(
-        static_cast<int64_t>(std::llround(1e9 * static_cast<double>(k) / c)));
+    // ★ 2026-12-21（66 §5.2）：vblank 格 + 步长（k）——换 k 只改 stride，保持相位不重锁。
+    const int64_t grid_ns = static_cast<int64_t>(std::llround(1e9 / c));
+    h.vpll.set_grid_stride(grid_ns, static_cast<int>(k));
     // ★ 2026-12-12 棘轮核对：一次 host Present = k 帧 ⇒ 网格必须是 k×(1/C)。
     std::printf("[host] pacer: k=%u -> period=%.3fms (C=%.1fHz)\n", k,
                 static_cast<double>(k) * 1000.0 / c, c);

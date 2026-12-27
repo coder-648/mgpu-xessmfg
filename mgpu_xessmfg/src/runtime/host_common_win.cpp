@@ -12,6 +12,8 @@
 #include "mgpu/runtime/host_ctx.h"
 #include "mgpu/runtime/colour_source.h"   // ★ 2026-12-16 颜色流协议（stream）
 #include "mgpu/transport/pair_protocol.h"
+#include "mgpu/transport/fg_link.h"        // ★ 2026-12-23（76）：FgLink/epoch 握手
+#include <cstdio>
 #include <cstdlib>
 #include <thread>
 
@@ -60,6 +62,8 @@ void host_publish_plan(HostCtx& h) {
         h.sync->tp_pair_proto   = h.tp_plan.pair.protocol;
         h.sync->tp_pair_flags   = h.tp_plan.pair.flags;
         h.sync->tp_pair_miss    = h.tp_plan.pair.miss_policy;
+        h.sync->tp_fg_lane      = h.tp_plan.fg_lane;
+        h.sync->tp_fg_model     = h.tp_plan.fg_model;
         h.sync->tp_plan_state = mgpu::fg::xm::kTpStatePending;
         h.sync->tp_plan_gen   = 0u;
         MemoryBarrier();
@@ -174,13 +178,38 @@ HWND find_game_window(const wchar_t* exe) {
     return c.found;
 }
 
+// ★ 2026-12-24（窗口 ↔ producer supervisor 绑定）：优先按 FgGovernor 登记的 game_pid 找窗口，
+//   避免同名游戏多开/多个窗口时连到“不是用户所选 producer supervisor”的那一个。
+struct FindPidCtx { DWORD pid; HWND found; };
+BOOL CALLBACK enum_pid_cb(HWND hw, LPARAM lp) {
+    auto* c = reinterpret_cast<FindPidCtx*>(lp);
+    DWORD wpid = 0;
+    GetWindowThreadProcessId(hw, &wpid);
+    if (wpid != 0u && wpid == c->pid && IsWindowVisible(hw)) {
+        RECT r{};
+        GetClientRect(hw, &r);
+        if ((r.right - r.left) >= 320 && (r.bottom - r.top) >= 240) {
+            c->found = hw;
+            return FALSE;
+        }
+    }
+    return TRUE;
+}
+HWND find_game_window_for_pid(uint32_t pid) {
+    if (pid == 0u) { return nullptr; }
+    FindPidCtx c{ static_cast<DWORD>(pid), nullptr };
+    EnumWindows(enum_pid_cb, reinterpret_cast<LPARAM>(&c));
+    return c.found;
+}
+
 // XeFG 要的 backbuffer tag（与 v3 逐行同形）。**必须**每帧打，否则 Present 返回
 //   -14 INCORRECT_INPUT_RESOURCES（"Missing resource of type XEFG_RES_BACK_BUFFER"）。
-bool tag_backbuffer_rect(mgpu::fg::XessFgBackend& fg, uint32_t pid, uint32_t w, uint32_t h) {
+bool tag_backbuffer_rect(mgpu::fg::XessFgBackend& fg, uint32_t pid,
+                         uint32_t base_x, uint32_t base_y, uint32_t w, uint32_t h) {
     xefg_swapchain_d3d12_resource_data_t d{};
     d.type         = XEFG_SWAPCHAIN_RES_BACKBUFFER;
     d.validity     = XEFG_SWAPCHAIN_RV_UNTIL_NEXT_PRESENT;
-    d.resourceBase = xefg_swapchain_2d_t{ 0, 0 };
+    d.resourceBase = xefg_swapchain_2d_t{ base_x, base_y };
     d.resourceSize = xefg_swapchain_2d_t{ w, h };
     d.pResource    = nullptr;     // backbuffer 由库自己按 present_id 找，不传资源
     return fg.tag_resource(reinterpret_cast<ID3D12CommandList*>(1), pid, &d);
@@ -393,6 +422,264 @@ void dump_d3d12_messages(ID3D12Device* dev, const char* why) {
                     (msg->pDescription != nullptr) ? msg->pDescription : "?");
     }
     iq->ClearStoredMessages();
+}
+
+// ============================================================================
+//  ★ 2026-12-23（FG 态开关 consumer 架构）
+//   producer 在 DfSync 里广播游戏 FG 门控（api_set_game_fg / on_record / publish_frame /
+//   stream colour-only 路径）。消费者与 supervisor 用同一份状态决定"开/关 consumer"。
+// ============================================================================
+bool host_env_game_source() {
+    const char* s = std::getenv("MGPU_HOST_SOURCE");
+    if (s == nullptr || s[0] == '\0') { return false; }
+    return mgpu::env_flag_equals(s, "game") || mgpu::env_flag_equals(s, "passthrough");
+}
+
+int host_fg_gate_state() {
+    HANDLE sm = OpenFileMappingW(FILE_MAP_READ, FALSE, mgpu::kDfSyncName);
+    if (sm == nullptr) { return -1; }
+    int st = -1;
+    void* v = MapViewOfFile(sm, FILE_MAP_READ, 0, 0, mgpu::kDfSyncBytes);
+    if (v != nullptr) {
+        const auto* dfs = static_cast<const mgpu::DfSync*>(v);
+        const uint32_t want = mgpu::kDfSyncMagic ^ mgpu::kDfSyncVersion;
+        if (dfs->magic == mgpu::kDfSyncMagic && dfs->version == mgpu::kDfSyncVersion &&
+            dfs->flavor == want && dfs->fg_valid == mgpu::kDfFgFlagValid) {
+            st = (dfs->fg_enabled != 0u) ? 1 : 0;
+        }
+        UnmapViewOfFile(v);
+    }
+    CloseHandle(sm);
+    return st;
+}
+
+// ============================================================================
+//  ★ 2026-12-23（76 顶层结构）：FgLink / epoch 握手
+//    ConsumerSupervisor ↔ ConsumerWorker ↔ ProducerRuntime ↔ FgGovernor（fakerFG）
+//    共用 Local\mgpu_fg_link_v1。worker 的 epoch 来自 env MGPU_FG_WORKER_EPOCH。
+// ============================================================================
+uint32_t host_worker_epoch() {
+    static const uint32_t e = [] {
+        const char* v = std::getenv("MGPU_FG_WORKER_EPOCH");
+        return (v != nullptr && v[0] != '\0') ? static_cast<uint32_t>(std::strtoul(v, nullptr, 10)) : 0u;
+    }();
+    return e;
+}
+
+namespace {
+mgpu::fg::FgLink* link() {
+    return mgpu::fg::fg_link_open();
+}
+}  // namespace
+
+bool host_fg_link_active() { return mgpu::fg::fg_link_valid(link()); }
+
+// ★ 2026-12-24（P1-11）：worker 优雅退出请求（单进程全局；host_run 主循环检查 → host_shutdown）
+static volatile LONG g_host_exit_req = 0;
+static volatile LONG g_host_exit_req_code = 0;
+void host_request_exit(int code) {
+    InterlockedExchange(&g_host_exit_req_code, static_cast<LONG>(code));
+    InterlockedExchange(&g_host_exit_req, 1);
+}
+bool host_exit_requested() { return InterlockedCompareExchange(&g_host_exit_req, 0, 0) != 0; }
+int  host_exit_code() { return static_cast<int>(InterlockedCompareExchange(&g_host_exit_req_code, 0, 0)); }
+
+// ★ 2026-12-24（P1-7）：ConsumerSupervisor 单实例（mgpu_console 与 mgpu_vrr_host supervisor 互斥）
+bool host_supervisor_lock_acquire() {
+    static HANDLE s_mu = nullptr;
+    if (s_mu != nullptr) { return true; }
+    HANDLE h = CreateMutexW(nullptr, TRUE, L"Local\\mgpu_consumer_supervisor_v1");
+    if (h == nullptr) { return true; }   // 创建失败不阻塞（退回旧行为）
+    if (GetLastError() == ERROR_ALREADY_EXISTS) {
+        CloseHandle(h);
+        return false;
+    }
+    s_mu = h;
+    return true;
+}
+
+// ★ 2026-12-24（P0-3）：FgGovernor 在场时 DfSync.fg_* 以 FgLink 为权威（避免新 worker 启动瞬态
+//   仍读到上一 epoch 的 fg_enabled=0 而进入 want1x）。
+void host_sync_fg_from_link(HostCtx& h) {
+    if (h.sync == nullptr) { return; }
+    mgpu::fg::FgLink* l = link();
+    if (!mgpu::fg::fg_link_valid(l) || l->game_pid == 0u) { return; }
+    const uint32_t en = (host_fg_link_fg_on() && host_fg_link_user_enabled()) ? 1u : 0u;
+    if (h.sync->fg_valid != mgpu::kDfFgFlagValid || h.sync->fg_enabled != en) {
+        if (h.sync->fg_valid == mgpu::kDfFgFlagValid && h.sync->fg_enabled != en) {
+            ++h.sync->fg_epoch;
+        }
+        h.sync->fg_enabled = en;
+        h.sync->fg_valid = mgpu::kDfFgFlagValid;
+        MemoryBarrier();
+    }
+}
+
+// ★ 2026-12-24（P2）：游戏崩溃/关进程后 FgLink 可能残留 game_pid/game_fg/req/worker_epoch；
+//   supervisor 检测到 governor 进程确实已死时清理（新游戏 governor init 也会清）。
+bool host_fg_link_reap_dead_governor() {
+    auto* l = link();
+    if (!mgpu::fg::fg_link_valid(l) || l->game_pid == 0u) { return false; }
+    bool dead = false;
+    HANDLE p = OpenProcess(SYNCHRONIZE, FALSE, l->game_pid);
+    if (p != nullptr) {
+        dead = (WaitForSingleObject(p, 0) == WAIT_OBJECT_0);
+        CloseHandle(p);
+    } else {
+        const uint32_t now = mgpu::fg::fg_link_tick_ms();
+        const uint32_t age = now - l->game_hb_ms;
+        dead = (l->game_hb_ms != 0u) && (age > 5000u);
+    }
+    if (!dead) { return false; }
+    const uint32_t oldpid = l->game_pid;
+    if (l->game_fg != 0u) {
+        ++l->game_epoch;
+        if (l->game_epoch == 0u) { l->game_epoch = 1u; }
+    }
+    l->game_pid = 0u;
+    l->game_fg = 0u;
+    l->req_epoch = 0u;
+    l->game_state = mgpu::fg::kGameIdle;
+    l->game_hb_ms = 0u;
+    l->producer_ready_epoch = 0u;
+    l->active_epoch = 0u;
+    l->worker_epoch = 0u;
+    l->worker_ready_epoch = 0u;
+    l->worker_pid = 0u;
+    l->worker_state = mgpu::fg::kWorkerInit;
+    l->sup_state = mgpu::fg::kSupIdle;
+    MemoryBarrier();
+    char b[128];
+    std::snprintf(b, sizeof(b), "[fg_link] reaped dead governor pid=%u (stale FGLink cleared)",
+                  static_cast<unsigned>(oldpid));
+    std::printf("%s\n", b);
+    std::fflush(stdout);
+    return true;
+}
+
+bool host_fg_link_epoch_stable(uint32_t e) {
+    if (e == 0u) { return false; }
+    auto* l = link();
+    if (!mgpu::fg::fg_link_valid(l)) { return false; }
+    for (int i = 0; i < 3; ++i) {
+        const uint32_t fg1 = l->game_fg, u1 = l->user_enabled, ge1 = l->game_epoch, re1 = l->req_epoch;
+        MemoryBarrier();
+        const uint32_t fg2 = l->game_fg, u2 = l->user_enabled, ge2 = l->game_epoch, re2 = l->req_epoch;
+        if (fg1 == fg2 && u1 == u2 && ge1 == ge2 && re1 == re2) {
+            return fg2 != 0u && u2 != 0u && ge2 == e && re2 == e && host_fg_link_governor_alive();
+        }
+        Sleep(0);
+    }
+    return false;
+}
+bool host_fg_link_user_enabled() {
+    auto* l = link();
+    return mgpu::fg::fg_link_valid(l) && l->user_enabled != 0u;
+}
+void host_fg_link_set_user_enabled(bool on) {
+    auto* l = link();
+    if (!mgpu::fg::fg_link_valid(l)) { return; }
+    l->user_enabled = on ? 1u : 0u;
+    MemoryBarrier();
+}
+bool host_fg_link_governor_alive() {
+    auto* l = link();
+    if (!mgpu::fg::fg_link_valid(l) || l->game_pid == 0u) { return false; }
+    HANDLE p = OpenProcess(SYNCHRONIZE, FALSE, l->game_pid);
+    if (p != nullptr) {
+        const DWORD w = WaitForSingleObject(p, 0);
+        CloseHandle(p);
+        return w == WAIT_TIMEOUT;   // 进程仍存活
+    }
+    // 拿不到句柄（不同权限/保护进程）：退回心跳新鲜度（≤5s）
+    const uint32_t now = mgpu::fg::fg_link_tick_ms();
+    const uint32_t hb = l->game_hb_ms;
+    const uint32_t d = now - hb;
+    return (d < 5000u) || (l->game_hb_ms == 0u && d < 5000u);
+}
+bool host_fg_link_fg_on() {
+    auto* l = link();
+    return mgpu::fg::fg_link_valid(l) && l->game_fg != 0u && host_fg_link_governor_alive();
+}
+uint32_t host_fg_link_game_pid() {
+    auto* l = link();
+    return mgpu::fg::fg_link_valid(l) ? l->game_pid : 0u;
+}
+uint32_t host_fg_link_game_epoch() {
+    auto* l = link();
+    return mgpu::fg::fg_link_valid(l) ? l->game_epoch : 0u;
+}
+uint32_t host_fg_link_req_epoch() {
+    auto* l = link();
+    return mgpu::fg::fg_link_valid(l) ? l->req_epoch : 0u;
+}
+uint32_t host_fg_link_active_epoch() {
+    auto* l = link();
+    return mgpu::fg::fg_link_valid(l) ? l->active_epoch : 0u;
+}
+void host_fg_link_set_active_epoch(uint32_t e, uint32_t worker_pid, uint32_t sup_state) {
+    auto* l = link();
+    if (!mgpu::fg::fg_link_valid(l)) { return; }
+    l->active_epoch = e;
+    l->worker_pid = worker_pid;
+    l->sup_state = sup_state;
+    l->sup_hb_ms = mgpu::fg::fg_link_tick_ms();
+    l->sup_epoch = (e != 0u) ? e : l->sup_epoch;
+    MemoryBarrier();
+}
+void host_fg_link_set_sup_state(uint32_t st, uint32_t worker_pid) {
+    auto* l = link();
+    if (!mgpu::fg::fg_link_valid(l)) { return; }
+    l->sup_state = st;
+    l->worker_pid = worker_pid;
+    l->sup_hb_ms = mgpu::fg::fg_link_tick_ms();
+    MemoryBarrier();
+}
+void host_fg_link_clear_worker() {
+    auto* l = link();
+    if (!mgpu::fg::fg_link_valid(l)) { return; }
+    l->worker_epoch = 0u;
+    l->worker_ready_epoch = 0u;
+    l->worker_pid = 0u;
+    l->active_epoch = 0u;
+    l->worker_state = mgpu::fg::kWorkerInit;
+    MemoryBarrier();
+}
+void host_fg_link_hello() {
+    const uint32_t e = host_worker_epoch();
+    if (e == 0u) { return; }
+    auto* l = link();
+    if (!mgpu::fg::fg_link_valid(l)) { return; }
+    l->worker_epoch = e;
+    l->worker_ready_epoch = 0u;
+    l->worker_state = mgpu::fg::kWorkerHello;
+    l->worker_hb_ms = mgpu::fg::fg_link_tick_ms();
+    MemoryBarrier();
+    char b[128];
+    std::snprintf(b, sizeof(b), "[host] worker HELLO epoch=%u pid=%lu", e,
+                  static_cast<unsigned long>(GetCurrentProcessId()));
+    std::printf("%s\n", b);
+    std::fflush(stdout);
+}
+void host_fg_link_ready(uint32_t epoch) {
+    if (epoch == 0u) { return; }
+    auto* l = link();
+    if (!mgpu::fg::fg_link_valid(l)) { return; }
+    l->worker_epoch = epoch;
+    l->worker_ready_epoch = epoch;
+    l->worker_state = mgpu::fg::kWorkerReady;
+    l->worker_hb_ms = mgpu::fg::fg_link_tick_ms();
+    MemoryBarrier();
+    std::printf("[host] worker READY epoch=%u\n", epoch);
+    std::fflush(stdout);
+}
+void host_fg_link_exiting() {
+    auto* l = link();
+    if (!mgpu::fg::fg_link_valid(l)) { return; }
+    if (l->worker_epoch == host_worker_epoch()) {
+        l->worker_state = mgpu::fg::kWorkerExiting;
+        MemoryBarrier();
+    }
 }
 
 }  // namespace mgpu::host

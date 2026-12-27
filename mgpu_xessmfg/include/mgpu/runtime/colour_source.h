@@ -42,6 +42,10 @@ public:
     virtual void warmup(HostCtx& h) { (void)h; }
     // 游戏窗口重采纳（WGC 重新绑定 capture；stream 空操作）。
     virtual void on_window_reacquire(HostCtx& h) = 0;
+    // ★ 2026-12-23（切档/重排）：生产端 re-layout（anchor 代次变化）→ 消费端 ring 重开后
+    //   调用。stream 源必须清掉指向旧映射/旧槽的缓存（slot_/have_/colour_only_ 等）；
+    //   WGC 源与环无关，空操作。
+    virtual void on_layout_reset(HostCtx& h) { (void)h; }
     virtual void shutdown(HostCtx& h) = 0;
 
     // 取一帧新颜色（WGC: drain_game；stream: 取一个环 publication）。
@@ -51,6 +55,20 @@ public:
     // 在 prep command list 上准备颜色（WGC: 空操作；stream: 槽 buffer -> bridge 纹理）。
     virtual void prepare(HostCtx& h, ID3D12GraphicsCommandList* cl) = 0;
 
+    // ---- ★ 2026-12-25（消费卡·颜色预取）----
+    // 提前把**下一帧** publication 的颜色解码到下一张 sink（录进 cl；调用方负责 Close/提交/等 fence）。
+    //   返回 true = 已录制并 commit sink；false = 没有可预取的帧（调用方 Close 但不提交）。
+    virtual bool prefetch_next(HostCtx& h, ID3D12GraphicsCommandList* cl) { (void)h; (void)cl; return false; }
+    // 是否有「已解好待用」的预取帧
+    virtual bool prefetch_pending() const { return false; }
+    // 当前 acquire 到的帧（slot_/seq_）是否正是预取那一帧 → prepare 无需解码
+    virtual bool prefetch_hit() const { return false; }
+    // 命中时把预取那张 sink 正式提交为「当前 sink」（h.colour.sink）；**不在 prefetch_next 里提交**——
+    // 否则当前批的 PrepSlot.sink 会被换成下一帧的 sink（真机 抖动/错乱 的根因）。
+    virtual void prefetch_commit(HostCtx& h) { (void)h; }
+    // 清掉预取标记（命中消费 或 不匹配丢弃）
+    virtual void prefetch_consume() {}
+
     // ---- packet 模式信息（仅 packet_paired()==true 有意义）----
     virtual uint32_t packet_slot() const { return 0u; }
     virtual uint64_t packet_seq() const { return 0ull; }
@@ -58,6 +76,9 @@ public:
     virtual bool packet_in_dt(double* dt_ms) const { (void)dt_ms; return false; }
     // true = 本 publication 只有颜色（kFrameColourOnly：菜单/FG off），无 MV/DP/UI。
     virtual bool packet_colour_only() const { return false; }
+    // ★ 2026-12-27（FG 数据有效性）：当前 publication 的 XmFrameShared.flags
+    //   （kFrameColourOnly / kFrameDataInvalid / kFrameCameraFallback / reason 位）。
+    virtual uint32_t packet_flags() const { return 0u; }
 };
 
 // 工厂：按消费者 TransportPlan 选定的颜色协议构造实现（拥有所有权）。

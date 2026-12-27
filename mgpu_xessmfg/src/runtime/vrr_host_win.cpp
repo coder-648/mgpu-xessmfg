@@ -10,12 +10,15 @@
 //  实现：host_util/common/pacer/pacing/pipeline/present/window/init/run_win.cpp
 // ============================================================================
 #include "mgpu/runtime/host_ctx.h"
+#include "mgpu/shim/shim_ini_win.h"   // ★ V22：mgpu_shim.ini（exe 同目录）→ env；env 优先
 
 #ifdef _WIN32
 int main() {
+    (void)mgpu::shimini::buffer();   // ★ V22：把 bin\mgpu_shim.ini 的 MGPU_* 写入进程 env（早于任何静态 getenv）
     mgpu::host::HostRunDesc desc;
     desc.profile = mgpu::host::HostProfile::Legacy;
     desc.exe     = "mgpu_vrr_host";
-    return mgpu::host::host_run(desc);
+    // ★ 2026-12-23：默认走 supervisor（FG 态开关 consumer；MGPU_FG_SUPERVISE=0 回退直接 host_run）
+    return mgpu::host::host_supervise_run(desc);
 }
 #endif  // _WIN32

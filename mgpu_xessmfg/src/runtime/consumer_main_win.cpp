@@ -983,7 +983,8 @@ int main(int, char**) {
     // 只留我们这条 XeFG flip 链（DWM 才可能走 independent flip / MPO）。
     // 注意：cloak 可能让 WGC 抓到黑帧（颜色会变黑），所以默认关，仅用于时序 A/B。
     const bool cloak_game = mgpu::env_flag_value(std::getenv("MGPU_CLOAK_GAME"), false);
-    const bool tag_hudless = mgpu::env_flag_value(std::getenv("MGPU_TAG_HUDLESS"), true);
+    // ★ 2026-12-20：HUDless/UI 默认关闭（性价比过低）。
+    const bool tag_hudless = mgpu::env_flag_value(std::getenv("MGPU_TAG_HUDLESS"), false);
     const bool sink_probe = mgpu::env_flag_value(std::getenv("MGPU_SINK_PROBE"), false);
     // backbuffer tag 形态：默认显式给资源（老内核的 null-resource 形态在真机上会让
     // libxess_fg 崩/设备移除，见 tag_backbuffer_rect 注释）。

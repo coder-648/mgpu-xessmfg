@@ -1,0 +1,740 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<title>mgpu-xessmfg v1.0.0 — 双显卡补帧</title>
+<style>
+:root{--bg:#070b16;--fg:#e9f0ff;--dim:#93a4c6;--blue:#4ea1ff;--cyan:#35e0c4;--amber:#ffb454;--pink:#ff6b9d;--violet:#9d8bff;--red:#ff5c72;--card:rgba(18,30,58,.72);--line:rgba(120,160,255,.22)}
+*{box-sizing:border-box}
+html,body{margin:0;height:100%;background:#000;overflow:hidden;font-family:'Noto Sans CJK SC','Noto Sans SC','Microsoft YaHei',sans-serif;color:var(--fg);-webkit-font-smoothing:antialiased}
+#stage{position:absolute;left:50%;top:50%;width:1920px;height:1080px;transform-origin:center;
+ background:radial-gradient(1200px 700px at 82% 8%,rgba(78,161,255,.17),transparent 60%),
+ radial-gradient(900px 600px at 6% 94%,rgba(53,224,196,.10),transparent 60%),
+ linear-gradient(160deg,#070b16,#0a1224 55%,#080d1a);overflow:hidden}
+.bg-grid{position:absolute;inset:0;background-image:linear-gradient(rgba(120,160,255,.05) 1px,transparent 1px),linear-gradient(90deg,rgba(120,160,255,.05) 1px,transparent 1px);background-size:64px 64px;-webkit-mask-image:radial-gradient(1200px 820px at 50% 46%,#000 28%,transparent 100%)}
+.slide{position:absolute;inset:0;opacity:0;visibility:hidden}
+.slide.on{opacity:1;visibility:visible}
+.brand{position:absolute;left:84px;top:38px;display:flex;gap:12px;align-items:center;font-size:22px;font-weight:700;color:#cfe0ff;opacity:.85;letter-spacing:.5px}
+.brand i{width:14px;height:14px;border-radius:4px;background:linear-gradient(135deg,var(--blue),var(--cyan));box-shadow:0 0 18px rgba(78,161,255,.8);display:inline-block}
+.pidx{position:absolute;right:84px;top:38px;font-size:20px;color:#7f93b8;letter-spacing:1px}
+h1.t{font-size:60px;font-weight:900;margin:0;letter-spacing:1px;line-height:1.15}
+h1.t em{font-style:normal;color:var(--blue)}
+.sub{font-size:26px;color:var(--dim);margin:14px 0 0}
+.card{background:var(--card);border:1px solid var(--line);border-radius:22px;box-shadow:0 18px 50px rgba(0,0,0,.35)}
+.chip{display:inline-flex;align-items:center;gap:10px;padding:10px 20px;border-radius:999px;background:rgba(78,161,255,.10);border:1px solid rgba(78,161,255,.30);font-size:22px;color:#cfe2ff}
+.chip.cy{background:rgba(53,224,196,.09);border-color:rgba(53,224,196,.32);color:#c6fff4}
+.chip.am{background:rgba(255,180,84,.10);border-color:rgba(255,180,84,.32);color:#ffe1b8}
+.chip.rd{background:rgba(255,92,114,.10);border-color:rgba(255,92,114,.34);color:#ffd3da}
+.chip.pk{background:rgba(255,107,157,.10);border-color:rgba(255,107,157,.32);color:#ffd6e5}
+.mono{font-family:'DejaVu Sans Mono',Consolas,monospace}
+.dim{color:var(--dim)}
+.cap{position:absolute;left:0;right:0;bottom:30px;display:flex;justify-content:center;z-index:40}
+.cap .txt{max-width:1560px;padding:13px 34px;border-radius:16px;background:rgba(4,8,18,.78);border:1px solid rgba(120,160,255,.20);font-size:30px;line-height:1.35;text-align:center;color:#eef4ff;box-shadow:0 10px 40px rgba(0,0,0,.45)}
+.prog{position:absolute;left:0;bottom:0;height:6px;width:0;background:linear-gradient(90deg,var(--blue),var(--cyan));z-index:50}
+#dip{position:absolute;inset:0;background:#000;opacity:0;pointer-events:none;z-index:60}
+#hint{position:absolute;right:18px;bottom:10px;font-size:15px;color:#5e7094;z-index:55}
+body.record #hint{display:none}
+.pkt{filter:drop-shadow(0 0 6px currentColor)}
+.bar{height:16px;border-radius:8px;background:rgba(120,160,255,.14);overflow:hidden}
+.bar>i{display:block;height:100%;width:0;border-radius:8px;background:linear-gradient(90deg,var(--blue),var(--cyan))}
+.bar.am>i{background:linear-gradient(90deg,var(--amber),var(--pink))}
+.big{font-size:64px;font-weight:900;letter-spacing:.5px}
+.kpi{padding:22px 26px;border-radius:18px;background:rgba(12,22,44,.78);border:1px solid var(--line)}
+.kpi .v{font-size:46px;font-weight:900;color:#fff}
+.kpi .l{font-size:20px;color:var(--dim);margin-top:6px}
+.row{display:flex;gap:24px}
+.col{display:flex;flex-direction:column;gap:24px}
+.tag{font-size:18px;color:#8fa4c8;letter-spacing:2px}
+table.m{border-collapse:collapse;width:100%;font-size:20px}
+table.m th{text-align:left;color:#8fa4c8;font-weight:600;padding:10px 12px;border-bottom:1px solid var(--line);white-space:nowrap}
+table.m td{padding:11px 12px;border-bottom:1px solid rgba(120,160,255,.10);white-space:nowrap}
+table.m td.n{font-weight:800;color:#fff}
+</style></head>
+<body>
+<div id="stage">
+ <div class="bg-grid"></div>
+ <div class="brand"><i></i>mgpu-xessmfg<span class="dim" style="font-weight:400"> · 双显卡补帧</span></div>
+ <section class="slide" id="s1">
+ <div style="position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center">
+  <div data-a="0.15" data-y="-18" class="chip cy" style="font-size:24px">双显卡补帧 · Dual-GPU Frame Generation</div>
+  <div data-a="0.35" data-s="0.9" style="font-size:190px;font-weight:900;letter-spacing:6px;line-height:1;margin:26px 0 6px;text-shadow:0 0 70px rgba(78,161,255,.55)">mgpu<span style="color:var(--cyan)">.</span></div>
+  <div data-a="0.55" data-y="22" style="font-size:48px;font-weight:800">把游戏的帧生成拆到第二块显卡上</div>
+  <div data-a="0.8" data-y="16" style="font-size:28px;color:var(--dim);margin-top:16px">不换显卡，把 30 / 40 / 60 帧补到 <b style="color:#fff">120 帧</b></div>
+  <div data-a="1.15" data-y="14" style="display:flex;gap:16px;margin-top:38px">
+   <span class="chip">GPL-3.0 开源</span><span class="chip cy">v1.0.0 · 首个正式版</span><span class="chip am">5 款游戏实机验证</span><span class="chip pk">自动 k · VRR · 事件总线</span>
+  </div>
+  <svg width="1500" height="96" style="margin-top:42px;overflow:visible">
+   <path id="c_p1" d="M150 44 H620" stroke="rgba(78,161,255,.55)" stroke-width="3" fill="none" data-draw data-a="1.3" data-d="0.9"/>
+   <path id="c_p2" d="M880 44 H1350" stroke="rgba(53,224,196,.55)" stroke-width="3" fill="none" data-draw data-a="1.45" data-d="0.9"/>
+   <circle class="pkt" r="7" fill="#4ea1ff" style="color:#4ea1ff" data-path="c_p1" data-speed="280" data-a="1.3"/>
+   <circle class="pkt" r="7" fill="#35e0c4" style="color:#35e0c4" data-path="c_p2" data-speed="280" data-off="140" data-a="1.45"/>
+   <text x="20" y="88" fill="#9fb3d8" font-size="21">渲染卡：游戏 + DLSS 超分</text>
+   <text x="750" y="88" fill="#cfe0ff" font-size="21" text-anchor="middle">colour / MV / depth · FR 码流</text>
+   <text x="1480" y="88" fill="#9fb3d8" font-size="21" text-anchor="end">消费卡：XeFG 插帧 + VRR 上屏</text>
+  </svg>
+ </div>
+</section>
+
+<section class="slide" id="s2">
+ <div style="position:absolute;left:84px;right:84px;top:96px">
+  <h1 class="t" data-a="0.15" data-y="18">问题：单卡帧生成，<em>在和游戏抢 GPU</em></h1>
+  <div class="row" style="margin-top:44px;gap:36px">
+   <div class="card" data-a="0.5" data-y="26" style="flex:1.18;padding:34px 38px">
+    <div class="tag">同一块显卡的占用（CP2077 4K DLAA · RTSS 实测）</div>
+    <div data-a="1.0" style="margin-top:26px;font-size:24px">
+     <div style="display:flex;justify-content:space-between"><span>游戏原生（不开 FG）</span><b>94%</b></div>
+     <div class="bar" style="margin:8px 0 18px"><i data-a="1.0" data-w="0.94"></i></div>
+     <div style="display:flex;justify-content:space-between"><span>开 DLSS-FG 管线</span><b>97.5%</b></div>
+     <div class="bar am" style="margin:8px 0 18px"><i data-a="1.35" data-w="0.975"></i></div>
+     <div style="display:flex;justify-content:space-between"><span>+ MV/depth 传输 · WGC/配对</span><b>100%</b></div>
+     <div class="bar" style="margin:8px 0 18px"><i data-a="1.7" data-w="1.0"></i></div>
+     <div style="display:flex;justify-content:space-between"><span>+ UI 合成（旧版）</span><b>102.5%</b></div>
+     <div class="bar am" style="margin:8px 0 0"><i data-a="2.05" data-w="1.0"></i></div>
+    </div>
+   </div>
+   <div class="col" style="flex:1">
+    <div class="card" data-a="0.95" data-y="26" style="padding:30px 34px">
+     <div class="tag">单卡 FG 的代价</div>
+     <div style="font-size:38px;font-weight:900;margin-top:14px;color:#ffd3da">帧时间抖 · 延迟涨</div>
+     <div class="dim" style="font-size:24px;margin-top:10px">插帧与游戏争抢同一份算力：帧数上去了，手感并没有变好</div>
+    </div>
+    <div class="card" data-a="1.6" data-y="26" style="padding:30px 34px;border-color:rgba(53,224,196,.4)">
+     <div class="tag" style="color:#7ff0dc">我们的思路</div>
+     <div style="font-size:34px;font-weight:800;margin-top:12px">渲染留在主力卡<br>插帧 + 上屏搬到<b style="color:var(--cyan)">第二块卡</b></div>
+    </div>
+   </div>
+  </div>
+ </div>
+</section>
+
+<section class="slide" id="s3">
+ <div style="position:absolute;left:84px;right:84px;top:96px">
+  <h1 class="t" data-a="0.15" data-y="18">一句话方案：<em>两张卡</em> + 一份跨卡小数据</h1>
+  <svg width="1752" height="470" style="margin-top:26px;overflow:visible">
+   <defs><marker id="ar1" markerWidth="10" markerHeight="10" refX="8" refY="3.5" orient="auto"><path d="M0,0 L8,3.5 L0,7 Z" fill="#4ea1ff"/></marker></defs>
+   <g data-a="0.45" data-y="24">
+    <rect x="40" y="40" width="560" height="250" rx="22" fill="rgba(18,30,58,.78)" stroke="rgba(78,161,255,.35)"/>
+    <text x="70" y="92" fill="#7fb4ff" font-size="22" letter-spacing="2">渲染卡 · 游戏所在</text>
+    <text x="70" y="150" fill="#fff" font-size="34" font-weight="800">游戏渲染 + DLSS 超分</text>
+    <text x="70" y="200" fill="#9fb3d8" font-size="23">fakerFG：冒充 DLSS-G，只记录输入</text>
+    <text x="70" y="240" fill="#9fb3d8" font-size="23">producer：FR 码流编码 + 限帧到 120/k</text>
+   </g>
+   <g data-a="0.85" data-y="24">
+    <rect x="1152" y="40" width="560" height="250" rx="22" fill="rgba(18,30,58,.78)" stroke="rgba(53,224,196,.35)"/>
+    <text x="1182" y="92" fill="#7ff0dc" font-size="22" letter-spacing="2">消费卡 · 接显示器</text>
+    <text x="1182" y="150" fill="#fff" font-size="34" font-weight="800">解码 → XeFG 插帧 → 上屏</text>
+    <text x="1182" y="200" fill="#9fb3d8" font-size="23">自持 flip 链 + waitable + VRR</text>
+    <text x="1182" y="240" fill="#9fb3d8" font-size="23">一批 k 帧铺在 k 个 vblank 上</text>
+   </g>
+   <path id="s3_p" d="M640 150 H1110" stroke="rgba(78,161,255,.6)" stroke-width="4" fill="none" marker-end="url(#ar1)" data-draw data-a="1.2" data-d="0.8"/>
+   <circle class="pkt" r="8" fill="#4ea1ff" style="color:#4ea1ff" data-path="s3_p" data-speed="430" data-a="1.2"/>
+   <circle class="pkt" r="6" fill="#35e0c4" style="color:#35e0c4" data-path="s3_p" data-speed="430" data-off="160" data-a="1.2"/>
+   <circle class="pkt" r="6" fill="#ffb454" style="color:#ffb454" data-path="s3_p" data-speed="430" data-off="300" data-a="1.2"/>
+   <g data-a="1.5" data-y="14">
+    <text x="875" y="112" fill="#cfe0ff" font-size="24" text-anchor="middle">colour / MV / depth</text>
+    <text x="875" y="196" fill="#8fa4c8" font-size="21" text-anchor="middle">FR 码流 · 同槽同 fence</text>
+   </g>
+   <g data-a="1.9" data-y="18">
+    <rect x="360" y="350" width="480" height="86" rx="16" fill="rgba(78,161,255,.08)" stroke="rgba(78,161,255,.28)"/>
+    <text x="600" y="392" fill="#fff" font-size="25" font-weight="700" text-anchor="middle">两张卡各一个 Supervisor</text>
+    <text x="600" y="422" fill="#9fb3d8" font-size="19" text-anchor="middle">游戏态权威 ↔ 用户意图权威</text>
+    <rect x="920" y="350" width="480" height="86" rx="16" fill="rgba(53,224,196,.07)" stroke="rgba(53,224,196,.28)"/>
+    <text x="1160" y="392" fill="#fff" font-size="25" font-weight="700" text-anchor="middle">共享内存事件总线</text>
+    <text x="1160" y="422" fill="#9fb3d8" font-size="19" text-anchor="middle">1写1读环 + 命名事件唤醒</text>
+   </g>
+  </svg>
+ </div>
+</section>
+
+<section class="slide" id="s4">
+ <div style="position:absolute;left:84px;right:84px;top:96px">
+  <h1 class="t" data-a="0.15" data-y="18">为什么必须是<em>两个进程</em></h1>
+  <div class="row" style="margin-top:48px;gap:36px">
+   <div class="card" data-a="0.45" data-y="26" style="flex:1;padding:34px 38px;border-color:rgba(255,92,114,.4)">
+    <div class="chip rd" style="font-size:20px">硬事实 ①</div>
+    <div style="font-size:40px;font-weight:900;margin-top:18px;line-height:1.3">同一进程里创建<br><span style="color:var(--red)">第二家厂商的设备</span></div>
+    <div style="font-size:30px;margin-top:14px;color:#ffd3da">→ 死锁</div>
+   </div>
+   <div class="card" data-a="0.8" data-y="26" style="flex:1;padding:34px 38px;border-color:rgba(53,224,196,.35)">
+    <div class="chip cy" style="font-size:20px">硬事实 ②</div>
+    <div style="font-size:40px;font-weight:900;margin-top:18px;line-height:1.3">消费端是独立进程<br>副卡崩溃 / 被回收</div>
+    <div style="font-size:30px;margin-top:14px;color:#c6fff4">→ 不带走游戏</div>
+   </div>
+  </div>
+  <div class="card" data-a="1.35" data-y="24" style="margin-top:34px;padding:28px 38px;display:flex;align-items:center;gap:28px">
+   <div style="font-size:26px;font-weight:800;white-space:nowrap">生命周期自动化</div>
+   <div class="dim" style="font-size:24px">游戏内 FgGovernor 用 <b style="color:#fff">Job Object（KILL_ON_JOB_CLOSE）+ game_pid</b> 拉起消费端 Supervisor：</div>
+   <div class="chip cy" style="font-size:22px;white-space:nowrap">游戏退出 → 自动回收</div>
+  </div>
+ </div>
+</section>
+
+<section class="slide" id="s5">
+ <div style="position:absolute;left:84px;right:84px;top:86px">
+  <h1 class="t" data-a="0.15" data-y="18" style="font-size:52px">核心架构：<em>渲染卡</em> → 共享槽 → <em>消费卡</em></h1>
+  <div style="display:flex;gap:18px;align-items:stretch;margin-top:22px">
+   <div class="card" data-a="0.4" data-y="22" style="width:600px;padding:18px 22px;border-color:rgba(78,161,255,.40)">
+    <div style="font-size:22px;color:#7fb4ff;letter-spacing:2px">渲染卡 · 游戏进程内</div>
+    <div style="margin-top:10px;padding:10px 14px;border-radius:12px;background:rgba(78,161,255,.08);font-size:21px"><b>Game.exe</b> <span class="dim">· 渲染 + DLSS 超分</span></div>
+    <div class="dim" style="margin:4px 0 0 10px;font-size:20px">↓</div>
+    <div style="padding:10px 14px;border-radius:12px;background:rgba(78,161,255,.08);font-size:21px;line-height:1.45">
+     <b>fakerFG.dll</b> <span class="dim">（dxgi / nvngx 代理；SL 导出原地钩）</span><br>
+     <span style="color:#cfe0ff">冒充 DLSS-G · 抓输入 · </span><b style="color:var(--cyan)">FgGovernor</b><span style="color:#cfe0ff">（游戏态权威 + 自动拉起）</span>
+    </div>
+    <div class="dim" style="margin:4px 0 0 10px;font-size:20px">↓</div>
+    <div style="padding:10px 14px;border-radius:12px;background:rgba(78,161,255,.08);font-size:21px;line-height:1.45">
+     <b>xess_mfg_producer.dll</b><br>
+     <span class="dim">FR 码流（colour / MV / depth）· 16 槽发布 · 限帧 120/k · GPU busy</span>
+    </div>
+   </div>
+   <svg width="400" height="330" style="align-self:center;overflow:visible">
+    <path id="s5_d" d="M20 120 H380" stroke="rgba(78,161,255,.55)" stroke-width="4" fill="none" data-draw data-a="0.9" data-d="0.7"/>
+    <circle class="pkt" r="8" fill="#4ea1ff" style="color:#4ea1ff" data-path="s5_d" data-speed="360" data-a="0.9"/>
+    <circle class="pkt" r="6" fill="#35e0c4" style="color:#35e0c4" data-path="s5_d" data-speed="360" data-off="120" data-a="0.9"/>
+    <circle class="pkt" r="6" fill="#ffb454" style="color:#ffb454" data-path="s5_d" data-speed="360" data-off="240" data-a="0.9"/>
+    <g data-a="1.0"><text x="200" y="96" fill="#cfe0ff" font-size="21" text-anchor="middle">数据面 · 同槽同 fence</text></g>
+    <path id="s5_c" d="M380 250 H20" stroke="rgba(157,139,255,.6)" stroke-width="3" stroke-dasharray="8 8" fill="none" data-draw data-a="1.4" data-d="0.7"/>
+    <circle class="pkt" r="6" fill="#9d8bff" style="color:#9d8bff" data-path="s5_c" data-speed="300" data-a="1.4"/>
+    <circle class="pkt" r="6" fill="#9d8bff" style="color:#9d8bff" data-path="s5_c" data-speed="300" data-off="200" data-a="1.4"/>
+    <g data-a="1.5"><text x="200" y="282" fill="#c9c0ff" font-size="21" text-anchor="middle">控制面 · 事件总线 P↔S↔W</text></g>
+   </svg>
+   <div class="card" data-a="0.55" data-y="22" style="width:600px;padding:18px 22px;border-color:rgba(53,224,196,.40)">
+    <div style="font-size:22px;color:#7ff0dc;letter-spacing:2px">消费卡 · 独立进程</div>
+    <div style="margin-top:10px;padding:10px 14px;border-radius:12px;background:rgba(53,224,196,.07);font-size:21px;line-height:1.45">
+     <b>mgpu_vrr_host.exe</b> <span class="dim">（Supervisor：会话 / early spare / 热备 / 自动回收）</span>
+    </div>
+    <div class="dim" style="margin:4px 0 0 10px;font-size:20px">↓ spawn</div>
+    <div style="padding:10px 14px;border-radius:12px;background:rgba(53,224,196,.07);font-size:21px;line-height:1.5">
+     <b>ConsumerWorker</b> <span class="dim">（同一 exe，env MGPU_FG_WORKER=1）</span><br>
+     ② 解码 colour / MV / depth → 组批<br>
+     ③ <b>XeFG</b>：1 输入 → k-1 张插值帧<br>
+     ④ <b>own presenter</b>：自持 flip 链 + VRR
+    </div>
+   </div>
+  </div>
+  <div style="display:flex;gap:18px;margin-top:16px">
+   <div class="card" data-a="1.15" data-y="18" style="flex:1;padding:14px 20px;border-color:rgba(78,161,255,.28)">
+    <div style="font-size:21px"><b style="color:var(--blue)">① 数据面</b>　<span class="mono dim" style="font-size:19px">Local\mgpu_xessmfg_v1_p&lt;pid&gt;_g&lt;gen&gt;</span>　<span class="dim">共享槽 + 跨卡 fence（协议 v8）</span></div>
+    <div style="display:flex;gap:6px;margin-top:10px;align-items:center">
+     <span class="dim" style="font-size:19px;margin-right:6px">16 槽</span>
+     <span style="flex:1;height:26px;border-radius:7px;background:rgba(78,161,255,.10);border:1px solid rgba(78,161,255,.25)"></span>
+     <span style="flex:1;height:26px;border-radius:7px;background:rgba(78,161,255,.10);border:1px solid rgba(78,161,255,.25)"></span>
+     <span style="flex:1;height:26px;border-radius:7px;background:rgba(78,161,255,.32);border:1px solid var(--blue);box-shadow:0 0 16px rgba(78,161,255,.5)"></span>
+     <span style="flex:1;height:26px;border-radius:7px;background:rgba(78,161,255,.10);border:1px solid rgba(78,161,255,.25)"></span>
+     <span style="flex:1;height:26px;border-radius:7px;background:rgba(78,161,255,.10);border:1px solid rgba(78,161,255,.25)"></span>
+     <span class="chip" style="font-size:17px;padding:3px 12px">…</span>
+     <span class="chip cy" style="font-size:17px;padding:4px 12px">colour + MV + depth 同一 publication</span>
+    </div>
+   </div>
+   <div class="card" data-a="1.45" data-y="18" style="flex:1;padding:14px 20px;border-color:rgba(157,139,255,.30)">
+    <div style="font-size:21px"><b style="color:var(--violet)">② 控制面</b>　<span class="mono dim" style="font-size:19px">Local\mgpu_fg_bus_v2</span>　<span class="dim">FG Event Bus v2</span></div>
+    <div style="display:flex;gap:10px;margin-top:10px;flex-wrap:wrap">
+     <span class="chip" style="font-size:18px;padding:5px 14px">P = FgGovernor</span>
+     <span class="chip cy" style="font-size:18px;padding:5px 14px">S = ConsumerSupervisor</span>
+     <span class="chip am" style="font-size:18px;padding:5px 14px">W = ConsumerWorker</span>
+     <span class="chip" style="font-size:18px;padding:5px 14px">1写1读 ring + 命名事件</span>
+    </div>
+   </div>
+  </div>
+ </div>
+</section>
+
+<section class="slide" id="s6">
+ <div style="position:absolute;left:84px;right:84px;top:92px">
+  <h1 class="t" data-a="0.15" data-y="18">控制面：<em>双端 Supervisor</em> + FG 事件总线</h1>
+  <div style="display:flex;gap:30px;margin-top:26px">
+   <div class="col" style="width:620px;gap:16px">
+    <div class="card" data-a="0.45" data-x="-24" style="padding:18px 22px;border-color:rgba(78,161,255,.38)">
+     <div style="font-size:25px;font-weight:800;color:#8cbcff">P · FgGovernor <span class="dim" style="font-weight:400;font-size:20px">（游戏进程 / fakerFG）</span></div>
+     <div class="dim" style="font-size:21px;margin-top:6px">唯一知道：游戏态 <span class="mono">game_fg / game_epoch</span>、quiet 证据窗；自动拉起消费端</div>
+    </div>
+    <div class="card" data-a="0.7" data-x="-24" style="padding:18px 22px;border-color:rgba(53,224,196,.38)">
+     <div style="font-size:25px;font-weight:800;color:#7ff0dc">S · ConsumerSupervisor <span class="dim" style="font-weight:400;font-size:20px">（mgpu_vrr_host.exe）</span></div>
+     <div class="dim" style="font-size:21px;margin-top:6px">唯一知道：用户开关、worker 生命周期；early spare / 热备 / 进程内重置</div>
+    </div>
+    <div class="card" data-a="0.95" data-x="-24" style="padding:18px 22px;border-color:rgba(255,180,84,.38)">
+     <div style="font-size:25px;font-weight:800;color:#ffc878">W · ConsumerWorker <span class="dim" style="font-weight:400;font-size:20px">（同一 exe 子进程）</span></div>
+     <div class="dim" style="font-size:21px;margin-top:6px">只服务当前会话号 <span class="mono">sid</span>；解码 → XeFG → 自持呈现</div>
+    </div>
+   </div>
+   <div style="flex:1;position:relative">
+    <svg width="100%" height="330" viewBox="0 0 920 330" style="overflow:visible">
+     <path id="sp_ps" d="M300 70 L640 60" stroke="rgba(78,161,255,.5)" stroke-width="3" fill="none"/>
+     <path id="sp_sp" d="M640 84 L300 96" stroke="rgba(53,224,196,.45)" stroke-width="3" fill="none"/>
+     <path id="sp_sw" d="M690 110 C820 150 820 210 690 250" stroke="rgba(53,224,196,.45)" stroke-width="3" fill="none" data-draw data-a="0.8" data-d="0.6"/>
+     <path id="sp_ws" d="M660 250 C790 210 790 150 660 110" stroke="rgba(255,180,84,.45)" stroke-width="3" fill="none" data-draw data-a="0.85" data-d="0.6"/>
+     <circle class="pkt" r="6" fill="#4ea1ff" style="color:#4ea1ff" data-path="sp_ps" data-speed="320" data-a="0.6"/>
+     <circle class="pkt" r="6" fill="#35e0c4" style="color:#35e0c4" data-path="sp_sp" data-speed="320" data-off="120" data-a="0.65"/>
+     <circle class="pkt" r="6" fill="#35e0c4" style="color:#35e0c4" data-path="sp_sw" data-speed="300" data-a="0.9"/>
+     <circle class="pkt" r="6" fill="#ffb454" style="color:#ffb454" data-path="sp_ws" data-speed="300" data-off="120" data-a="0.95"/>
+     <g data-a="0.4"><circle cx="120" cy="80" r="52" fill="rgba(78,161,255,.16)" stroke="rgba(78,161,255,.6)" stroke-width="2"/><text x="120" y="72" fill="#fff" font-size="30" font-weight="800" text-anchor="middle">P</text><text x="120" y="102" fill="#9fb3d8" font-size="18" text-anchor="middle">FgGovernor</text></g>
+     <g data-a="0.65"><circle cx="660" cy="78" r="52" fill="rgba(53,224,196,.14)" stroke="rgba(53,224,196,.6)" stroke-width="2"/><text x="660" y="70" fill="#fff" font-size="30" font-weight="800" text-anchor="middle">S</text><text x="660" y="100" fill="#9fb3d8" font-size="18" text-anchor="middle">Supervisor</text></g>
+     <g data-a="0.9"><circle cx="580" cy="250" r="52" fill="rgba(255,180,84,.14)" stroke="rgba(255,180,84,.6)" stroke-width="2"/><text x="580" y="242" fill="#fff" font-size="30" font-weight="800" text-anchor="middle">W</text><text x="580" y="272" fill="#9fb3d8" font-size="18" text-anchor="middle">Worker</text></g>
+     <g data-a="1.2"><text x="460" y="150" fill="#cfe0ff" font-size="20" text-anchor="middle">星形 P↔S↔W</text><text x="460" y="180" fill="#8fa4c8" font-size="18" text-anchor="middle">每条链路双向 1写1读环</text><text x="460" y="206" fill="#8fa4c8" font-size="18" text-anchor="middle">+ 命名事件唤醒（不轮询）</text></g>
+    </svg>
+   </div>
+  </div>
+  <div class="card" data-a="1.4" data-y="18" style="margin-top:14px;padding:16px 24px">
+   <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;font-size:20px">
+    <span class="dim" style="margin-right:6px">会话</span>
+    <span class="chip" style="font-size:19px">EvSessionRequest</span><span class="dim">→</span>
+    <span class="chip" style="font-size:19px">EvPlanUpdate / Applied</span><span class="dim">→</span>
+    <span class="chip am" style="font-size:19px">ProducerReady / WorkerReady</span><span class="dim">→</span>
+    <span class="chip cy" style="font-size:19px">EvSessionActive</span><span class="dim">→</span>
+    <span class="chip" style="font-size:19px">StreamPause / Resume</span><span class="dim">→</span>
+    <span class="chip" style="font-size:19px">EvSessionEnd</span>
+   </div>
+   <div style="display:flex;gap:12px;margin-top:10px;flex-wrap:wrap">
+    <span class="chip pk" style="font-size:19px">重置：ResetSession / Layout / Xefg / Colour / FlushHistory</span>
+    <span class="chip cy" style="font-size:19px">热备同 sid 切换：33 ms 到 ACTIVE · 113 ms 到 present</span>
+    <span class="chip" style="font-size:19px">HELLO / PING / PONG / RESYNC / ACK</span>
+   </div>
+  </div>
+ </div>
+</section>
+
+<section class="slide" id="s7">
+ <div style="position:absolute;left:84px;right:84px;top:96px">
+  <h1 class="t" data-a="0.15" data-y="18">一帧的旅程：<em>6 步</em></h1>
+  <div style="display:flex;gap:18px;margin-top:54px">
+   <div class="card" data-a="0.45" data-y="26" style="flex:1;padding:22px 16px;text-align:center"><div style="font-size:54px;font-weight:900;color:var(--blue)">①</div><div style="font-size:25px;font-weight:800;margin-top:4px">游戏渲染</div><div class="dim" style="font-size:19px;margin-top:8px">DLSS-G Evaluate<br>被 fakerFG 接住</div></div>
+   <div class="card" data-a="0.75" data-y="26" style="flex:1;padding:22px 16px;text-align:center"><div style="font-size:54px;font-weight:900;color:var(--violet)">②</div><div style="font-size:25px;font-weight:800;margin-top:4px">状态 + 会话</div><div class="dim" style="font-size:19px;margin-top:8px">FgGovernor 判定<br>事件总线完成会话</div></div>
+   <div class="card" data-a="1.05" data-y="26" style="flex:1;padding:22px 16px;text-align:center"><div style="font-size:54px;font-weight:900;color:var(--blue)">③</div><div style="font-size:25px;font-weight:800;margin-top:4px">编码 · 写槽 · 限帧</div><div class="dim" style="font-size:19px;margin-top:8px">FR 码流 + Signal 跨卡 fence<br>输入压到 120/k</div></div>
+   <div class="card" data-a="1.35" data-y="26" style="flex:1;padding:22px 16px;text-align:center"><div style="font-size:54px;font-weight:900;color:var(--cyan)">④</div><div style="font-size:25px;font-weight:800;margin-top:4px">解码 · 组批</div><div class="dim" style="font-size:19px;margin-top:8px">等槽 fence<br>colour+MV+depth 同帧</div></div>
+   <div class="card" data-a="1.65" data-y="26" style="flex:1;padding:22px 16px;text-align:center"><div style="font-size:54px;font-weight:900;color:var(--cyan)">⑤</div><div style="font-size:25px;font-weight:800;margin-top:4px">vblank 上屏</div><div class="dim" style="font-size:19px;margin-top:8px">real + gen0..k-1<br>自持 flip 链 + VRR</div></div>
+   <div class="card" data-a="1.95" data-y="26" style="flex:1;padding:22px 16px;text-align:center"><div style="font-size:54px;font-weight:900;color:var(--amber)">⑥</div><div style="font-size:25px;font-weight:800;margin-top:4px">反馈 · 定 k</div><div class="dim" style="font-size:19px;margin-top:8px">presented / ACK<br>GPU busy → F_tail → k</div></div>
+  </div>
+  <div class="card" data-a="2.35" data-y="16" style="margin-top:46px;padding:22px 30px;display:flex;align-items:center;gap:22px">
+   <div class="tag">重置也走显式事件</div>
+   <span class="chip" style="font-size:20px">EvStreamPause / Resume</span>
+   <span class="chip" style="font-size:20px">EvResetLayout</span>
+   <span class="chip" style="font-size:20px">EvResetXefg</span>
+   <span class="dim" style="font-size:22px">→ 切分辨率 / 菜单 / 开关 FG 都不再"互相猜"</span>
+  </div>
+ </div>
+</section>
+
+<section class="slide" id="s8">
+ <div style="position:absolute;left:84px;right:84px;top:96px">
+  <h1 class="t" data-a="0.15" data-y="18">关键设计 ①：<em>同槽同 fence</em> 的跨卡数据</h1>
+  <div style="display:flex;gap:34px;margin-top:38px">
+   <div class="card" data-a="0.45" data-x="-24" style="width:900px;padding:26px 30px">
+    <div class="tag">16 槽共享环 · 一个 publication = 同帧</div>
+    <div style="display:grid;grid-template-columns:repeat(8,1fr);gap:10px;margin-top:18px">
+     <div style="height:44px;border-radius:9px;background:rgba(78,161,255,.10);border:1px solid rgba(78,161,255,.22)"></div><div style="height:44px;border-radius:9px;background:rgba(78,161,255,.10);border:1px solid rgba(78,161,255,.22)"></div><div style="height:44px;border-radius:9px;background:rgba(78,161,255,.10);border:1px solid rgba(78,161,255,.22)"></div><div style="height:44px;border-radius:9px;background:rgba(78,161,255,.10);border:1px solid rgba(78,161,255,.22)"></div><div style="height:44px;border-radius:9px;background:rgba(78,161,255,.10);border:1px solid rgba(78,161,255,.22)"></div><div style="height:44px;border-radius:9px;background:rgba(78,161,255,.10);border:1px solid rgba(78,161,255,.22)"></div><div style="height:44px;border-radius:9px;background:rgba(78,161,255,.10);border:1px solid rgba(78,161,255,.22)"></div><div style="height:44px;border-radius:9px;background:rgba(78,161,255,.10);border:1px solid rgba(78,161,255,.22)"></div>
+     <div style="height:44px;border-radius:9px;background:rgba(78,161,255,.10);border:1px solid rgba(78,161,255,.22)"></div><div style="height:44px;border-radius:9px;background:rgba(78,161,255,.10);border:1px solid rgba(78,161,255,.22)"></div><div style="height:44px;border-radius:9px;background:rgba(78,161,255,.10);border:1px solid rgba(78,161,255,.22)"></div><div style="height:44px;border-radius:9px;background:rgba(78,161,255,.10);border:1px solid rgba(78,161,255,.22)"></div><div style="height:44px;border-radius:9px;background:rgba(78,161,255,.10);border:1px solid rgba(78,161,255,.22)"></div><div style="height:44px;border-radius:9px;background:rgba(78,161,255,.38);border:1px solid var(--blue);box-shadow:0 0 20px rgba(78,161,255,.55)"></div><div style="height:44px;border-radius:9px;background:rgba(78,161,255,.10);border:1px solid rgba(78,161,255,.22)"></div><div style="height:44px;border-radius:9px;background:rgba(78,161,255,.10);border:1px solid rgba(78,161,255,.22)"></div>
+    </div>
+    <div class="row" style="margin-top:22px;gap:14px">
+     <div style="flex:1;padding:14px 16px;border-radius:14px;background:rgba(78,161,255,.12);border:1px solid rgba(78,161,255,.4)"><div style="font-size:22px;font-weight:800">colour</div><div class="dim" style="font-size:18px">R10 无损 · fr_direct</div></div>
+     <div style="flex:1;padding:14px 16px;border-radius:14px;background:rgba(53,224,196,.12);border:1px solid rgba(53,224,196,.4)"><div style="font-size:22px;font-weight:800">MV</div><div class="dim" style="font-size:18px">逐位无损</div></div>
+     <div style="flex:1;padding:14px 16px;border-radius:14px;background:rgba(255,180,84,.12);border:1px solid rgba(255,180,84,.4)"><div style="font-size:22px;font-weight:800">depth</div><div class="dim" style="font-size:18px">FP16 近似 · ≈0.09%</div></div>
+     <div style="flex:0.9;padding:14px 16px;border-radius:14px;background:rgba(157,139,255,.12);border:1px solid rgba(157,139,255,.4)"><div style="font-size:22px;font-weight:800">fence</div><div class="dim" style="font-size:18px">split · 跨适配器</div></div>
+    </div>
+   </div>
+   <div class="col" style="flex:1;gap:16px">
+    <div class="kpi" data-a="0.9" data-y="20"><div class="v"><span data-a="0.9" data-count="23" data-suffix=" MB">0</span></div><div class="l">4K colour / 帧（fr_direct 压缩，异步拷贝）</div></div>
+    <div class="kpi" data-a="1.2" data-y="20"><div class="v" style="color:#7ff0dc"><span data-a="1.2" data-count="100" data-suffix="%">0</span></div><div class="l">pair2 strict 配对（同槽同 fence，天然同帧）</div></div>
+    <div class="kpi" data-a="1.5" data-y="20"><div class="v" style="color:#ffd39a;font-size:38px">MGPU_MARKER=0</div><div class="l">画面四角 marker 只属旧 WGC 颜色路径</div></div>
+   </div>
+  </div>
+  <div class="card" data-a="1.9" data-y="14" style="margin-top:22px;padding:16px 26px;display:flex;gap:22px;align-items:center">
+   <span class="chip" style="font-size:19px">为什么颜色也跨卡</span>
+   <span class="dim" style="font-size:21px">WGC 路径的采帧 / 交接延迟更高 → 降级为 <span class="mono">MGPU_COLOUR_PROTO=wgc</span> 可选；stream 配合 DMA 拷贝 + 消费端预取，解码开销可控</span>
+  </div>
+ </div>
+</section>
+
+<section class="slide" id="s9">
+ <div style="position:absolute;left:84px;right:84px;top:96px">
+  <h1 class="t" data-a="0.15" data-y="18">关键设计 ②：<em>自持呈现</em> + VRR</h1>
+  <div class="card" data-a="0.45" data-y="22" style="margin-top:36px;padding:26px 34px">
+   <div class="tag">一批 k 帧铺在 k 个显示 vblank 上（120 Hz → 每格 8.33 ms）</div>
+   <svg width="100%" height="260" viewBox="0 0 1680 260" style="margin-top:10px">
+    <g data-a="0.8">
+     <line x1="20" y1="150" x2="1660" y2="150" stroke="rgba(120,160,255,.35)" stroke-width="2"/>
+     
+     <text x="20" y="186" fill="#8fa4c8" font-size="20">vblank（120 Hz）</text>
+     <g fill="rgba(120,160,255,.5)">
+      <rect x="40" y="142" width="4" height="16"/><rect x="152" y="142" width="4" height="16"/><rect x="264" y="142" width="4" height="16"/><rect x="376" y="142" width="4" height="16"/><rect x="488" y="142" width="4" height="16"/><rect x="600" y="142" width="4" height="16"/><rect x="712" y="142" width="4" height="16"/><rect x="824" y="142" width="4" height="16"/><rect x="936" y="142" width="4" height="16"/><rect x="1048" y="142" width="4" height="16"/><rect x="1160" y="142" width="4" height="16"/><rect x="1272" y="142" width="4" height="16"/><rect x="1384" y="142" width="4" height="16"/><rect x="1496" y="142" width="4" height="16"/><rect x="1608" y="142" width="4" height="16"/>
+     </g>
+    </g>
+    <g data-a="1.15">
+     <rect x="30" y="60" width="108" height="54" rx="12" fill="rgba(78,161,255,.25)" stroke="var(--blue)" stroke-width="2"/><text x="84" y="95" fill="#fff" font-size="24" font-weight="800" text-anchor="middle">real</text>
+     <rect x="142" y="60" width="108" height="54" rx="12" fill="rgba(53,224,196,.20)" stroke="var(--cyan)" stroke-width="2"/><text x="196" y="95" fill="#d7fff7" font-size="24" font-weight="800" text-anchor="middle">gen0</text>
+     <rect x="254" y="60" width="108" height="54" rx="12" fill="rgba(53,224,196,.20)" stroke="var(--cyan)" stroke-width="2"/><text x="308" y="95" fill="#d7fff7" font-size="24" font-weight="800" text-anchor="middle">gen1</text>
+     <text x="392" y="95" fill="#8fa4c8" font-size="21">← 一批 k=3</text>
+    </g>
+    <g data-a="1.55">
+     <rect x="580" y="60" width="108" height="54" rx="12" fill="rgba(78,161,255,.25)" stroke="var(--blue)" stroke-width="2"/><text x="634" y="95" fill="#fff" font-size="24" font-weight="800" text-anchor="middle">real</text>
+     <rect x="692" y="60" width="108" height="54" rx="12" fill="rgba(53,224,196,.20)" stroke="var(--cyan)" stroke-width="2"/><text x="746" y="95" fill="#d7fff7" font-size="24" font-weight="800" text-anchor="middle">gen0</text>
+     <rect x="804" y="60" width="108" height="54" rx="12" fill="rgba(53,224,196,.20)" stroke="var(--cyan)" stroke-width="2"/><text x="858" y="95" fill="#d7fff7" font-size="24" font-weight="800" text-anchor="middle">gen1</text>
+     <text x="942" y="95" fill="#8fa4c8" font-size="21">← 下一批</text>
+    </g>
+    <g data-a="1.95">
+     <rect x="1220" y="60" width="250" height="54" rx="12" fill="rgba(255,180,84,.14)" stroke="rgba(255,180,84,.5)" stroke-dasharray="6 6"/>
+     <text x="1345" y="95" fill="#ffe1b8" font-size="22" font-weight="700" text-anchor="middle">欠供 → 交给 VRR</text>
+     <text x="1345" y="200" fill="#8fa4c8" font-size="20" text-anchor="middle">绝不补重复帧</text>
+    </g>
+    <g data-a="1.3"><text x="20" y="238" fill="#9fb3d8" font-size="21">waitable 交换链 · Present(1,0) · MAXLAT=4 · PRESENT_SYNC=1 · STREAM_EXEC=1</text></g>
+   </svg>
+  </div>
+  <div class="row" style="margin-top:26px;gap:20px">
+   <div class="kpi" data-a="2.2" data-y="18" style="flex:1"><div class="v" style="font-size:34px">一批 = real + gen0..gen(k-1)</div><div class="l">与 XeFG 解耦：worker 流式 Execute → presenter 逐帧 copy/flip</div></div>
+   <div class="kpi" data-a="2.45" data-y="18" style="flex:1"><div class="v" style="font-size:34px">固定 vblank 节拍</div><div class="l">只有自己控制呈现，才能决定 k 帧怎么铺、和 k 怎么联动</div></div>
+  </div>
+ </div>
+</section>
+
+<section class="slide" id="s10">
+ <div style="position:absolute;left:84px;right:84px;top:96px">
+  <h1 class="t" data-a="0.15" data-y="18">关键设计 ③：<em>自动 k</em>（只看 GPU busy）</h1>
+  <div class="row" style="margin-top:42px;gap:26px;align-items:stretch">
+   <div class="card" data-a="0.45" data-y="22" style="flex:1.25;padding:30px 34px">
+    <div class="tag">公式</div>
+    <div style="margin-top:16px;font-size:27px;line-height:1.9">
+     <div data-a="0.8" data-x="-20">① <span class="mono" style="color:#9fc6ff">T_render</span> = gpu_busy(P90) × safety(1.25) + prodCost</div>
+     <div data-a="1.15" data-x="-20">② <span class="mono" style="color:#7ff0dc">F_tail</span> = 1000 / T_render <span class="dim">（游戏可持续输入帧率）</span></div>
+     <div data-a="1.5" data-x="-20">③ <span class="mono" style="color:#ffd39a">k</span> = ceil( target_fps / F_tail ) <span class="dim">，120 Hz → target=116（VRR 下界）</span></div>
+    </div>
+    <div data-a="2.0" class="card" style="margin-top:26px;padding:18px 22px;border-color:rgba(255,92,114,.35)">
+     <div style="font-size:23px;color:#ffd3da">✗ 曾用「翻转计数」做 verify：受 FrameStatistics 采样影响 → 反复误判 UNDO</div>
+     <div style="font-size:23px;color:#c6fff4;margin-top:6px">✓ 收敛为 gpu_busy 单一依赖（VERIFY=off）→ PRAGMATA k=3 稳、undo=0</div>
+    </div>
+   </div>
+   <div class="col" style="flex:1;gap:16px">
+    <div class="card" data-a="0.8" data-y="20" style="padding:20px 24px">
+     <div style="font-size:24px;font-weight:800;color:#8cbcff">升档：即时</div>
+     <div class="dim" style="font-size:21px;margin-top:4px">want &gt; curK → 立刻换（trigger=gpuup）</div>
+    </div>
+    <div class="card" data-a="1.1" data-y="20" style="padding:20px 24px">
+     <div style="font-size:24px;font-weight:800;color:#ffc878">降档：驻留 600 ms</div>
+     <div class="dim" style="font-size:21px;margin-top:4px">want &lt; curK 持续 600ms → 降（trigger=gpudown）</div>
+    </div>
+    <div class="card" data-a="1.4" data-y="20" style="padding:20px 24px">
+     <div style="font-size:24px;font-weight:800;color:#7ff0dc">数据源：GPU busy</div>
+     <div class="dim" style="font-size:21px;margin-top:4px">旧探针（ExecuteCommandLists timestamp）+ DXGK 回退；失败有退避</div>
+    </div>
+    <div class="kpi" data-a="1.75" data-y="20" style="display:flex;align-items:center;gap:20px">
+     <div class="v" style="font-size:52px"><span data-a="1.75" data-count="0" data-from="0" data-suffix=" undo">0 undo</span></div>
+     <div class="l" style="margin-top:0">PRAGMATA 65 s · k=3 占 55 个 1s 窗</div>
+    </div>
+   </div>
+  </div>
+  <div class="card" data-a="2.2" data-y="14" style="margin-top:22px;padding:16px 26px;display:flex;gap:22px;align-items:center">
+   <span class="chip" style="font-size:19px">通用 ini 的取法</span>
+   <span class="dim" style="font-size:21px">默认 <span class="mono">auto</span>：先试旧探针，无有效样本回退 <span class="mono">DXGK</span> 每进程 GPU 忙时；PRAGMATA 还可在 ini 取消注释 <span class="mono">GPU_SRC=probe / IP_MIN=4 / BOUND=0.35</span></span>
+  </div>
+ </div>
+</section>
+
+<section class="slide" id="s11">
+ <div style="position:absolute;left:84px;right:84px;top:96px">
+  <h1 class="t" data-a="0.15" data-y="18">实测：<em>五款游戏</em> · 统一一套代码路径</h1>
+  <div style="display:flex;gap:30px;margin-top:34px">
+   <div class="card" data-a="0.45" data-y="22" style="flex:1.35;padding:18px 26px">
+    <table class="m">
+     <tr><th>游戏</th><th>时长</th><th>k 分布</th><th>out p50 / p10</th><th>real_at_present p50 / p90</th></tr>
+     <tr data-a="0.8"><td class="n">CP2077</td><td>206 s</td><td>{4:150, 3:48, 5:3, 6:3, 2:2}</td><td class="n">120.0 / 115.2</td><td>74 / 93 ms</td></tr>
+     <tr data-a="1.05"><td class="n">Wuchang (UE5)</td><td>101 s</td><td>{4:57, 3:22, 5:18, 6:2, 2:2}</td><td class="n">119.9 / 112.1</td><td>58 / 94 ms</td></tr>
+     <tr data-a="1.3"><td class="n">PBZ (UE5)</td><td>90 s</td><td>{3:55, 4:32, 5:2, 2:1}</td><td class="n">120.0 / 116.7</td><td>62 / 85 ms</td></tr>
+     <tr data-a="1.55"><td class="n">Khazan (UE4)</td><td>22 s</td><td>{3:19, 4:2, 2:1}</td><td class="n">120.0 / 96.7（含启动）</td><td>57 / 82 ms</td></tr>
+     <tr data-a="1.8"><td class="n" style="color:#7ff0dc">PRAGMATA (RE)</td><td>65 s</td><td style="color:#7ff0dc;font-weight:800">{3:55, 4:8, 2:2}</td><td class="n" style="color:#7ff0dc">118.6 / 63.8（含启动）</td><td style="color:#7ff0dc;font-weight:700">55 / 64 ms</td></tr>
+    </table>
+    <div class="dim" style="font-size:19px;margin-top:12px">测试环境：RTX 3080 Ti 渲染 + RX 6750 GRE 补帧 · 120 Hz · CP2077 / PRAGMATA 为 4K DLAA</div>
+   </div>
+   <div class="col" style="flex:1;gap:14px">
+    <div class="kpi" data-a="0.9" data-y="20"><div class="v"><span data-a="0.9" data-count="120" data-dec="1" data-from="112" data-suffix=" fps">0</span></div><div class="l">输出中位数（118.6 ~ 120.0）</div></div>
+    <div class="kpi" data-a="1.25" data-y="20"><div class="v" style="color:#9fc6ff"><span data-a="1.25" data-count="55" data-suffix="–74 ms">0</span></div><div class="l">端到端 real_at_present 中位（随 tick 走）</div></div>
+    <div class="kpi" data-a="1.6" data-y="20"><div class="v" style="color:#7ff0dc">0.8 / 0.4 ms</div><div class="l">worker capture / prepare；exec fail = 0</div></div>
+   </div>
+  </div>
+ </div>
+</section>
+
+<section class="slide" id="s12">
+ <div style="position:absolute;left:84px;right:84px;top:96px">
+  <h1 class="t" data-a="0.15" data-y="18">演进：仓库保留<em>四代代码</em>（一笔带过）</h1>
+  <div class="card" data-a="0.5" data-y="24" style="margin-top:52px;padding:46px 40px">
+   <svg width="100%" height="300" viewBox="0 0 1680 300">
+    <line x1="60" y1="150" x2="1620" y2="150" stroke="rgba(120,160,255,.35)" stroke-width="3"/>
+    <g data-a="0.8" opacity="0.62">
+     <circle cx="220" cy="150" r="14" fill="#5f6f92"/><text x="220" y="90" fill="#c9d6ee" font-size="26" font-weight="800" text-anchor="middle">v0 实验版</text><text x="220" y="205" fill="#8fa4c8" font-size="20" text-anchor="middle">ReShade add-on + bridge</text><text x="220" y="235" fill="#8fa4c8" font-size="20" text-anchor="middle">证明双卡拆帧生成可行</text>
+    </g>
+    <g data-a="1.05" opacity="0.7">
+     <circle cx="600" cy="150" r="14" fill="#6f86b8"/><text x="600" y="90" fill="#c9d6ee" font-size="26" font-weight="800" text-anchor="middle">lock_frame 1.x</text><text x="600" y="205" fill="#8fa4c8" font-size="20" text-anchor="middle">固定 2x / 3x / 4x + 图形界面</text><text x="600" y="235" fill="#8fa4c8" font-size="20" text-anchor="middle">1.0 → 1.3.3</text>
+    </g>
+    <g data-a="1.3" opacity="0.78">
+     <circle cx="980" cy="150" r="14" fill="#7d97cc"/><text x="980" y="90" fill="#c9d6ee" font-size="26" font-weight="800" text-anchor="middle">dynamic_frame</text><text x="980" y="205" fill="#8fa4c8" font-size="20" text-anchor="middle">动态倍率 C-target 原型</text><text x="980" y="235" fill="#8fa4c8" font-size="20" text-anchor="middle">反压 / 队列 / vblank presenter</text>
+    </g>
+    <g data-a="1.6">
+     <circle cx="1400" cy="150" r="26" fill="rgba(53,224,196,.25)" stroke="var(--cyan)" stroke-width="3"/>
+     <circle cx="1400" cy="150" r="10" fill="var(--cyan)"/>
+     <text x="1400" y="78" fill="#fff" font-size="32" font-weight="900" text-anchor="middle">mgpu_xessmfg</text>
+     <text x="1400" y="210" fill="#c6fff4" font-size="21" text-anchor="middle" font-weight="700">双端 Supervisor · 事件总线 · 颜色跨卡</text>
+     <text x="1400" y="241" fill="#c6fff4" font-size="21" text-anchor="middle" font-weight="700">自持 VRR · 自动 k · 五游戏 live</text>
+    </g>
+   </svg>
+  </div>
+  <div class="chip cy" data-a="2.05" data-y="14" style="margin-top:18px;font-size:22px">旧版仅作对照保留；本视频只讲当前主线 mgpu_xessmfg</div>
+ </div>
+</section>
+
+<section class="slide" id="s13">
+ <div style="position:absolute;left:84px;right:84px;top:96px">
+  <h1 class="t" data-a="0.15" data-y="18">工程与质量：<em>改不坏</em>的两层</h1>
+  <div class="row" style="margin-top:44px;gap:30px">
+   <div class="card" data-a="0.45" data-y="24" style="flex:1;padding:30px 34px;border-color:rgba(78,161,255,.36)">
+    <div class="tag" style="color:#8cbcff">平台无关控制核</div>
+    <div style="font-size:34px;font-weight:900;margin-top:12px">纯函数 + 离线单测</div>
+    <div style="font-size:23px;line-height:1.85;margin-top:16px">
+     <div>▸ 限帧器 / 决策 / 时态机 / 协议：不依赖 Windows</div>
+     <div>▸ Linux 直接 <span class="mono">cmake + ctest</span>（62 套）</div>
+     <div>▸ 回归锁死：k 公式、门控、信用、配对、状态机</div>
+    </div>
+    <div class="row" style="margin-top:22px;gap:14px">
+     <div class="kpi" style="flex:1;padding:14px 18px"><div class="v" style="font-size:40px"><span data-a="1.0" data-count="62" data-from="0">0</span></div><div class="l">离线单测套件</div></div>
+     <div class="kpi" style="flex:1;padding:14px 18px"><div class="v" style="font-size:40px;color:#7ff0dc"><span data-a="1.2" data-count="55" data-from="0">0</span></div><div class="l">当前通过（7 套旧断言更新中）</div></div>
+    </div>
+   </div>
+   <div class="card" data-a="0.8" data-y="24" style="flex:1;padding:30px 34px;border-color:rgba(53,224,196,.36)">
+    <div class="tag" style="color:#7ff0dc">数据面与复现台</div>
+    <div style="font-size:34px;font-weight:900;margin-top:12px">可观测 · 可重放</div>
+    <div style="font-size:23px;line-height:1.85;margin-top:16px">
+     <div>▸ 每秒指标 JSONL + 数据集 dump</div>
+     <div>▸ 离线分析器：延迟 / 切档 / 码流 / 配对</div>
+     <div>▸ <b>fr_harness</b> 冒充生产端 ↔ 真实 host：事件总线 9 个场景全 PASS</div>
+    </div>
+    <div class="row" style="margin-top:22px;gap:14px;flex-wrap:wrap">
+     <span class="chip cy" style="font-size:19px">抖动合并</span><span class="chip cy" style="font-size:19px">菜单突发</span><span class="chip cy" style="font-size:19px">几何切换</span><span class="chip cy" style="font-size:19px">worker 被杀</span><span class="chip cy" style="font-size:19px">游戏崩溃</span><span class="chip" style="font-size:19px">控制事件 ≤ 亚毫秒~百毫秒</span>
+    </div>
+   </div>
+  </div>
+ </div>
+</section>
+
+<section class="slide" id="s14">
+ <div style="position:absolute;left:84px;right:84px;top:96px">
+  <h1 class="t" data-a="0.15" data-y="18">支持与限制</h1>
+  <div class="row" style="margin-top:44px;gap:30px">
+   <div class="card" data-a="0.45" data-y="24" style="flex:1.15;padding:28px 32px">
+    <div class="tag" style="color:#7ff0dc">已实机验证 · 5 款</div>
+    <div style="display:grid;grid-template-columns:1fr 1fr;gap:14px;margin-top:18px">
+     <div style="padding:16px 18px;border-radius:14px;background:rgba(78,161,255,.10);border:1px solid rgba(78,161,255,.3)"><div style="font-size:26px;font-weight:800">Cyberpunk 2077</div><div class="dim" style="font-size:19px">RED4 · SL/DLSS-G 车道</div></div>
+     <div style="padding:16px 18px;border-radius:14px;background:rgba(78,161,255,.10);border:1px solid rgba(78,161,255,.3)"><div style="font-size:26px;font-weight:800">Wuchang</div><div class="dim" style="font-size:19px">UE5 · Unreal 相机字段</div></div>
+     <div style="padding:16px 18px;border-radius:14px;background:rgba(78,161,255,.10);border:1px solid rgba(78,161,255,.3)"><div style="font-size:26px;font-weight:800">PBZ</div><div class="dim" style="font-size:19px">UE5 · HUDless 回退路径</div></div>
+     <div style="padding:16px 18px;border-radius:14px;background:rgba(78,161,255,.10);border:1px solid rgba(78,161,255,.3)"><div style="font-size:26px;font-weight:800">Khazan</div><div class="dim" style="font-size:19px">UE4 · UE4 适配</div></div>
+     <div style="padding:16px 18px;border-radius:14px;background:rgba(53,224,196,.10);border:1px solid rgba(53,224,196,.35);grid-column:span 2"><div style="font-size:26px;font-weight:800">PRAGMATA</div><div class="dim" style="font-size:19px">RE Engine · 双目录（_storage_）· render pass 内 tag · k=3 稳定</div></div>
+    </div>
+   </div>
+   <div class="card" data-a="0.85" data-y="24" style="flex:1;padding:28px 32px;border-color:rgba(255,92,114,.32)">
+    <div class="tag" style="color:#ffb3bf">边界与限制</div>
+    <div style="font-size:23px;line-height:2.0;margin-top:14px">
+     <div><span style="color:var(--red)">✗</span> 仅单机 / 离线；<b>不要用于带反作弊的在线游戏</b></div>
+     <div><span style="color:var(--red)">✗</span> 不支持独占全屏（需无边框 / 窗口化全屏）</div>
+     <div><span style="color:var(--red)">✗</span> 需要两块 GPU（核显 + 独显也算）</div>
+     <div><span style="color:var(--red)">✗</span> HDR 要求 R10 / HDR10</div>
+     <div><span style="color:var(--red)">✗</span> 当前由 DLSS-G 触发（FSR 是下一阶段）</div>
+    </div>
+   </div>
+  </div>
+ </div>
+</section>
+
+<section class="slide" id="s15">
+ <div style="position:absolute;left:84px;right:84px;top:96px">
+  <h1 class="t" data-a="0.15" data-y="18">怎么用：<em>复制文件就能用</em></h1>
+  <div class="row" style="margin-top:40px;gap:22px">
+   <div class="card" data-a="0.45" data-y="24" style="flex:1;padding:26px 24px">
+    <div style="font-size:56px;font-weight:900;color:var(--amber)">①</div>
+    <div style="font-size:29px;font-weight:800;margin-top:6px">先裸跑一遍游戏</div>
+    <div class="dim" style="font-size:21px;margin-top:10px;line-height:1.6">装好/下载好游戏后，<b style="color:#fff">不带补帧文件先启动一次</b>：等着色器编译完成，并建立或保存一个存档，再退出</div>
+   </div>
+   <div class="card" data-a="0.8" data-y="24" style="flex:1;padding:26px 24px">
+    <div style="font-size:56px;font-weight:900;color:var(--blue)">②</div>
+    <div style="font-size:29px;font-weight:800;margin-top:6px">全部文件复制到游戏根目录</div>
+    <div class="dim" style="font-size:21px;margin-top:10px;line-height:1.6">游戏 exe 所在目录（如 <span class="mono">bin\x64</span>）。包内附<b style="color:#fff">全游戏通用</b>的 <span class="mono">mgpu_shim.ini</span>，<b style="color:#7ff0dc">不需要改</b>；PRAGMATA 再放一份到 <span class="mono">_storage_\</span></div>
+   </div>
+   <div class="card" data-a="1.15" data-y="24" style="flex:1;padding:26px 24px">
+    <div style="font-size:56px;font-weight:900;color:var(--cyan)">③</div>
+    <div style="font-size:29px;font-weight:800;margin-top:6px">启动游戏，开 DLSS 帧生成</div>
+    <div class="dim" style="font-size:21px;margin-top:10px;line-height:1.6">其余全自动：<b style="color:#fff">自动拉起</b>消费端 → 首帧上屏；<b style="color:#fff">游戏退出自动回收</b></div>
+   </div>
+  </div>
+  <div class="card" data-a="1.7" data-y="18" style="margin-top:30px;padding:18px 24px">
+   <div style="display:flex;flex-wrap:wrap;gap:10px;align-items:center">
+    <span class="dim" style="font-size:20px;margin-right:6px">发布包内容</span>
+    <span class="chip" style="font-size:19px">dxgi.dll / nvngx_dlssg.dll / fakerFG.dll</span>
+    <span class="chip" style="font-size:19px">xess_mfg_producer.dll</span>
+    <span class="chip" style="font-size:19px">mgpu_vrr_host.exe</span>
+    <span class="chip" style="font-size:19px">mgpu_launch.bat</span>
+    <span class="chip" style="font-size:19px">mgpu_shim.ini（通用）</span>
+    <span class="chip" style="font-size:19px">shaders\ · fr_codec.*</span>
+    <span class="chip" style="font-size:19px">libxess_fg.dll · libxell.dll</span>
+   </div>
+  </div>
+  <div class="card" data-a="2.05" data-y="14" style="margin-top:20px;padding:16px 26px;display:flex;gap:22px;align-items:center">
+   <span class="chip am" style="font-size:19px">为什么先裸跑一次</span>
+   <span class="dim" style="font-size:21px">首次启动游戏常常还在编译着色器、而且没有存档；这时直接挂补帧容易卡顿、掉帧或出现异常</span>
+  </div>
+ </div>
+</section>
+
+<section class="slide" id="s16">
+ <div style="position:absolute;left:84px;right:84px;top:96px">
+  <h1 class="t" data-a="0.15" data-y="18">下一步：<em>FSR 输入 → FSR 输出</em>（让 A 卡也能当渲染卡）</h1>
+  <div class="card" data-a="0.45" data-y="22" style="margin-top:34px;padding:26px 34px">
+   <svg width="100%" height="230" viewBox="0 0 1680 230">
+    <g data-a="0.8">
+     <rect x="20" y="40" width="470" height="140" rx="18" fill="rgba(255,92,114,.10)" stroke="rgba(255,92,114,.45)"/>
+     <text x="50" y="86" fill="#ffb3bf" font-size="21" letter-spacing="1">A 卡渲染卡 · 游戏 FSR3 FG</text>
+     <text x="50" y="124" fill="#fff" font-size="25" font-weight="800">FFX API 抓流</text>
+     <text x="50" y="156" fill="#9fb3d8" font-size="19">ffxCreateContext / Configure / Dispatch(PREPARE / FG)</text>
+    </g>
+    <g data-a="1.05">
+     <rect x="590" y="60" width="460" height="100" rx="16" fill="rgba(78,161,255,.10)" stroke="rgba(78,161,255,.4)"/>
+     <text x="820" y="102" fill="#cfe0ff" font-size="23" font-weight="800" text-anchor="middle">现有 xm 传输</text>
+     <text x="820" y="134" fill="#9fb3d8" font-size="19" text-anchor="middle">FR 码流 · 同槽同 fence（原封不动复用）</text>
+    </g>
+    <g data-a="1.3">
+     <rect x="1130" y="40" width="520" height="140" rx="18" fill="rgba(53,224,196,.10)" stroke="rgba(53,224,196,.45)"/>
+     <text x="1160" y="86" fill="#7ff0dc" font-size="21" letter-spacing="1">消费卡 · FSR3 FG 输出</text>
+     <text x="1160" y="124" fill="#fff" font-size="25" font-weight="800">headless FSR3 FG</text>
+     <text x="1160" y="152" fill="#9fb3d8" font-size="18">NO_SWAPCHAIN_CONTEXT_NOTIFY</text>
+     <text x="1160" y="174" fill="#9fb3d8" font-size="18">presentColor / outputs[] / transferFunction</text>
+    </g>
+    <path id="s16_a" d="M490 110 H580" stroke="rgba(78,161,255,.6)" stroke-width="4" fill="none" data-draw data-a="1.0" data-d="0.5"/>
+    <path id="s16_b" d="M1050 110 H1120" stroke="rgba(53,224,196,.6)" stroke-width="4" fill="none" data-draw data-a="1.25" data-d="0.5"/>
+    <circle class="pkt" r="7" fill="#4ea1ff" style="color:#4ea1ff" data-path="s16_a" data-speed="220" data-a="1.0"/>
+    <circle class="pkt" r="7" fill="#35e0c4" style="color:#35e0c4" data-path="s16_b" data-speed="220" data-a="1.25"/>
+   </svg>
+  </div>
+  <div class="row" style="margin-top:22px;gap:18px">
+   <div class="card" data-a="1.7" data-y="16" style="flex:1;padding:18px 22px"><div style="font-size:22px;font-weight:800;color:#ffd39a">S0 探针</div><div class="dim" style="font-size:20px;margin-top:4px">6750 GRE 上抓 FFX 调用 trace</div></div>
+   <div class="card" data-a="1.95" data-y="16" style="flex:1;padding:18px 22px"><div style="font-size:22px;font-weight:800;color:#9fc6ff">S1 输入</div><div class="dim" style="font-size:20px;margin-top:4px">FSR 输入 → 现传输 → XeFG 输出</div></div>
+   <div class="card" data-a="2.2" data-y="16" style="flex:1;padding:18px 22px"><div style="font-size:22px;font-weight:800;color:#7ff0dc">S2 输出</div><div class="dim" style="font-size:20px;margin-top:4px">消费卡 headless FSR3 FG</div></div>
+  </div>
+  <div class="chip" data-a="2.55" data-y="12" style="margin-top:18px;font-size:21px">方案细节：<span class="mono">mgpu_xessmfg/docs/rewrite/104_*.md</span>（OptiScaler 实现通读 + FFX 字段对照）</div>
+ </div>
+</section>
+
+<section class="slide" id="s17">
+ <div style="position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center">
+  <div data-a="0.15" data-y="-16" class="chip cy" style="font-size:23px">开源 · GPL-3.0-or-later · v1.0.0</div>
+  <div data-a="0.35" data-s="0.92" style="font-size:120px;font-weight:900;letter-spacing:4px;margin:20px 0 8px;text-shadow:0 0 60px rgba(78,161,255,.5)">谢谢观看</div>
+  <div data-a="0.6" data-y="18" style="font-size:42px;font-weight:800;color:#cfe0ff">github.com/coder-648/mgpu-xessmfg</div>
+  <div data-a="0.85" data-y="14" style="display:flex;gap:16px;margin-top:34px">
+   <span class="chip" style="font-size:22px">README：架构图 / 实测数字 / 使用步骤</span>
+   <span class="chip cy" style="font-size:22px">100+ 篇工程文档 · docs/rewrite</span>
+   <span class="chip am" style="font-size:22px">Issue · 新游戏适配 · FSR 协作</span>
+  </div>
+  <div data-a="1.15" data-y="12" style="margin-top:42px;display:flex;gap:18px;align-items:center;opacity:.85">
+   <span class="dim" style="font-size:21px">渲染卡</span>
+   <svg width="360" height="40"><path id="end_p" d="M10 20 H350" stroke="rgba(78,161,255,.5)" stroke-width="3" fill="none"/><circle class="pkt" r="6" fill="#4ea1ff" style="color:#4ea1ff" data-path="end_p" data-speed="240" data-a="1.15"/><circle class="pkt" r="5" fill="#35e0c4" style="color:#35e0c4" data-path="end_p" data-speed="240" data-off="180" data-a="1.15"/></svg>
+   <span class="dim" style="font-size:21px">消费卡 · VRR 120 fps</span>
+  </div>
+ </div>
+</section>
+
+<!--S17-->
+ <div class="cap"><div class="txt" id="cap"></div></div>
+ <div class="prog" id="prog"></div>
+ <div id="dip"></div>
+ <div id="hint">←/→ 翻页 · 空格 下一页 · P 自动播放 · R 重播</div>
+<script>
+const NARR = ["这是 mgpu，一个把游戏的帧生成拆到第二块显卡上的开源项目。不换显卡，把三十、四十、六十帧补到一百二十帧。今天用几分钟讲清三件事：它解决什么问题、它的核心架构怎么搭、以及怎么用。", "开 DLSS 帧生成，插帧和游戏渲染挤在同一块显卡上。游戏本身已经占了九成多的算力，插帧再和它抢，帧时间就会抖、延迟也会涨。我们的思路很直接：渲染留在主力卡，插帧和上屏搬到第二块卡。", "渲染卡只多干一件事：把每帧的颜色、运动矢量和深度编码成小数据，写进跨卡的共享槽。第二块卡负责解码、把一张画变成 k 张、再按显示器节拍逐帧上屏。两张卡各有一个主管，用一条共享内存事件总线对讲。", "两个硬事实决定了架构：同一进程里创建第二家厂商的设备会死锁；拆开后副卡崩了也不带走游戏。而且游戏里的主管会用 Job 对象把消费端绑定，游戏退出它就自动回收。", "这是完整架构。左边渲染卡：fakerFG 顶替 DXGI 和 DLSS-G 的位置，游戏以为自己在跑帧生成，其实我们只记录输入；FgGovernor 判断游戏是否在出帧，并自动拉起消费端；xess_mfg_producer 把颜色、MV、深度用 FR 码流写进十六槽共享环，同时把输入限到一百二十除以 k。右边消费卡：主管拉起 worker，解码组批，用 XeFG 生成 k 减一张插值帧，最后由自己的呈现器按显示节拍上屏。中间两条线：数据面走共享槽，控制面走事件总线。", "控制面是这版的核心。游戏态只有 FgGovernor 知道；用户开关和 worker 生命周期只有 Supervisor 知道；worker 只服务当前会话号。三者用星形事件总线：每条链路双向一个读写环，加命名事件唤醒，不轮询。会话生命周期、布局、颜色和插帧重置、暂停恢复、热备切换，全都是显式事件加确认应答。效果就是切分辨率、菜单、开关帧生成都不再抖动。", "一帧进来：游戏渲染，帧生成调用被接住；主管确认状态，事件总线完成会话；生产端编码写槽、通知跨卡栅栏，限帧器卡住下一帧；消费端解码组批；呈现器按节拍播出一张真帧加 k 减一张生成帧；确认和 GPU 忙时反馈回来，自动决定下一批的 k。", "第一个关键设计：颜色也跨卡，并且和 MV、深度共用同一个发布槽和栅栏。为了延迟，颜色走 fr_direct 压缩，四 K 每帧约二十三兆，走异步拷贝。三条流天然同帧，配对严格率实测百分之百。码流方面：颜色 R10 无损，MV 逐位无损，深度默认 FP16 近似、误差约百分之零点零九。", "第二个关键设计：呈现器自己写。一批 k 帧铺在 k 个显示节拍上，用 waitable 交换链加 VRR；欠供就交给 VRR，绝不补重复帧。只有自己控制呈现，才能决定这一批怎么铺、怎么和 k 联动。", "倍率 k 自动决定：测游戏在渲染卡上的真实 GPU 忙时，乘安全系数、加上生产端成本，换算成可持续输入帧率，再用目标帧率除它向上取整。目标帧率默认取面板 VRR 下界，一百二十赫兹就是一百一十六。试过再加一层翻转计数验证，结果来回误判，最后收敛成只看 GPU 忙时一个信号。", "五款游戏实测：输出中位数一百一十八点六到一百二十帧；端到端延迟中位五十五到七十四毫秒，随 k 的节拍走。PRAGMATA 上 k 最稳：六十五秒里五十五次 k 等于三，零撤销。消费端 worker 捕获零点八毫秒、准备零点四毫秒，插帧执行零失败。", "仓库里保留了四代代码：最早是 ReShade 插件加 bridge 的实验版；后来有固定倍率和图形界面的 1.x；中间做过动态倍率原型；现在是 mgpu_xessmfg：双端主管、事件总线、颜色跨卡、自持 VRR、自动 k。", "工程上分两层：平台无关的控制核全是纯函数，Linux 上就能跑几十套单测；数据面有完整指标和数据集，可以离线重放。控制面还有专属复现台，用九个事件场景验证抖动、菜单、切分辨率、worker 被杀等全部通过。", "已实机验证五款：2077、Wuchang、PBZ、Khazan、PRAGMATA，覆盖 RED4、UE5、UE4 和 RE Engine。边界也要说清：只能单机离线，别用于反作弊在线游戏；必须无边框全屏；需要两块显卡；HDR 需要 R10。", "使用非常简单。先建议把游戏裸跑一遍：不带补帧文件启动一次，等着色器编译完成、存一个档再退出，避免首次启动出异常。然后把发布包里的全部文件复制到游戏根目录，包里带一份全游戏通用的配置文件，不用改。启动游戏、开 DLSS 帧生成，剩下全自动：游戏内自动拉起消费端，首帧上屏；游戏退出，消费端自动回收。", "现在靠 DLSS-G 触发，只覆盖 N 卡游戏。下一步是 FSR 输入到 FSR 输出，让 A 卡也能当渲染卡。抓流点就是 FFX API，方案在仓库的一零四号文档里：先抓 trace，接现有传输，最后在消费卡用无交换链的 FSR3 帧生成出帧。欢迎一起做。", "代码和一百多篇工程文档都在 GitHub，GPL-3.0 开源。README 里有架构图、实测数字、使用步骤。欢迎提 issue、适配新游戏，或者来讨论 FSR 和延迟优化。谢谢观看。"];
+const DURS = [17.136, 17.88, 19.008, 15.672, 40.2, 32.88, 21.72, 27.984, 17.4, 24.696, 20.688, 18.336, 19.464, 20.4, 27.864, 22.92, 16.368];
+const LEAD = 0.55, TAIL = 0.65;
+const slides = Array.from(document.querySelectorAll('.slide'));
+const starts = []; let acc = 0;
+for (let i = 0; i < slides.length; i++) { starts.push(acc); acc += DURS[i] + LEAD + TAIL; }
+const TOTAL = acc;
+slides.forEach((s, i) => { const t = s.querySelector('.pidx'); if (t) t.textContent = String(i + 1).padStart(2, '0') + ' / ' + String(slides.length).padStart(2, '0'); });
+const ease = p => p <= 0 ? 0 : p >= 1 ? 1 : 1 - Math.pow(1 - p, 3);
+const clamp = (x, a, b) => Math.max(a, Math.min(b, x));
+const sents = NARR.map(t => t.match(/[^。；！？]+[。；！？]?/g) || [t]);
+// 让每页的元素出场时间自动拉长到该页前 ~一半时长（长解说页也持续有动画）
+const AF = slides.map((s, i) => {
+  let m = 0; s.querySelectorAll('[data-a]').forEach(el => { m = Math.max(m, parseFloat(el.getAttribute('data-a')) || 0); });
+  const target = Math.min(Math.max((DURS[i] || 0) * 0.5, 2.5), 13.0);
+  return (m > 2.2 && m < target) ? (target / m) : 1;
+});
+function initFlows() {
+  document.querySelectorAll('.pkt').forEach(el => {
+    const path = document.getElementById(el.getAttribute('data-path'));
+    if (path) { el._path = path; el._len = path.getTotalLength(); }
+  });
+  document.querySelectorAll('path[data-draw]').forEach(p => { const L = p.getTotalLength(); p._len = L; p.style.strokeDasharray = L; p.style.strokeDashoffset = L; });
+}
+function fmt(v, dec) { return dec > 0 ? v.toFixed(dec) : String(Math.round(v)); }
+function seek(T) {
+  T = clamp(T, 0, TOTAL - 0.001);
+  let si = 0; for (let i = 0; i < slides.length; i++) if (T >= starts[i]) si = i;
+  const lt = T - starts[si];
+  slides.forEach((s, i) => s.classList.toggle('on', i === si));
+  const root = slides[si];
+  root.querySelectorAll('[data-a]').forEach(el => {
+    const a = (parseFloat(el.getAttribute('data-a')) || 0) * AF[si];
+    const d = parseFloat(el.getAttribute('data-d')) || 0.55;
+    const dy = parseFloat(el.getAttribute('data-y')) || 0, dx = parseFloat(el.getAttribute('data-x')) || 0;
+    const sc = parseFloat(el.getAttribute('data-s')) || 0;
+    const p = ease(clamp((lt - a) / d, 0, 1));
+    el.style.opacity = p;
+    let tr = '';
+    if (dx || dy) tr += `translate(${(dx * (1 - p)).toFixed(2)}px,${(dy * (1 - p)).toFixed(2)}px) `;
+    if (sc) tr += `scale(${(1 + (sc - 1) * (1 - p)).toFixed(4)}) `;
+    if (tr) el.style.transform = tr;
+    if (el.hasAttribute('data-count')) {
+      const from = parseFloat(el.getAttribute('data-from')) || 0, to = parseFloat(el.getAttribute('data-count'));
+      const dec = parseInt(el.getAttribute('data-dec') || '0', 10);
+      el.textContent = (el.getAttribute('data-prefix') || '') + fmt(from + (to - from) * p, dec) + (el.getAttribute('data-suffix') || '');
+    }
+    if (el.hasAttribute('data-w')) el.style.width = (parseFloat(el.getAttribute('data-w')) * 100 * p).toFixed(2) + '%';
+  });
+  root.querySelectorAll('path[data-draw]').forEach(p => {
+    const a = (parseFloat(p.getAttribute('data-a')) || 0) * AF[si], d = parseFloat(p.getAttribute('data-d')) || 0.8;
+    const q = ease(clamp((lt - a) / d, 0, 1));
+    if (p._len) p.style.strokeDashoffset = (p._len * (1 - q)).toFixed(1);
+  });
+  root.querySelectorAll('.pkt').forEach(el => {
+    if (!el._path) return;
+    const speed = parseFloat(el.getAttribute('data-speed')) || 380, off = parseFloat(el.getAttribute('data-off')) || 0;
+    const a = (parseFloat(el.getAttribute('data-a')) || 0) * AF[si];
+    const pt = el._path.getPointAtLength((((speed * Math.max(0, lt - a) + off) % el._len) + el._len) % el._len);
+    el.setAttribute('cx', pt.x.toFixed(1)); el.setAttribute('cy', pt.y.toFixed(1));
+    el.style.opacity = clamp((lt - a) / 0.4, 0, 1);
+  });
+  const audioStart = starts[si] + LEAD, ad = DURS[si] || 1;
+  const ss = sents[si] || [], lens = ss.map(x => x.length), sum = lens.reduce((a, b) => a + b, 0) || 1;
+  let c = 0, cur = '';
+  for (let k = 0; k < ss.length; k++) {
+    const a = audioStart + ad * (c / sum); c += lens[k];
+    const b = audioStart + ad * (c / sum);
+    if (T + 0.05 >= a && T < b + 0.35) { cur = ss[k]; break; }
+    if (k === ss.length - 1 && T >= a) cur = ss[k];
+  }
+  document.getElementById('cap').textContent = cur;
+  document.getElementById('prog').style.width = (T / TOTAL * 100).toFixed(3) + '%';
+  let dip = clamp(1 - Math.abs(T) / 0.28, 0, 1) * 0.92;
+  for (let i = 1; i < starts.length; i++) dip = Math.max(dip, clamp(1 - Math.abs(T - starts[i]) / 0.28, 0, 1) * 0.92);
+  dip = Math.max(dip, clamp(1 - Math.abs(T - TOTAL) / 0.28, 0, 1) * 0.92);
+  document.getElementById('dip').style.opacity = dip.toFixed(3);
+}
+function fit() { const s = Math.min(innerWidth / 1920, innerHeight / 1080); document.getElementById('stage').style.transform = `translate(-50%,-50%) scale(${s})`; }
+addEventListener('resize', fit); fit(); initFlows();
+window.__seek = seek; window.__total = TOTAL; window.__starts = starts; window.__durs = DURS;
+let playing = false, t0 = 0, base = 0, raf = 0;
+function tick() { const T = base + (performance.now() - t0) / 1000; if (T >= TOTAL) { seek(TOTAL); playing = false; return; } seek(T); raf = requestAnimationFrame(tick); }
+function play() { if (playing) return; playing = true; t0 = performance.now(); raf = requestAnimationFrame(tick); }
+function pause() { playing = false; cancelAnimationFrame(raf); }
+function curT() { return playing ? base + (performance.now() - t0) / 1000 : base; }
+function goto(t) { pause(); base = clamp(t, 0, TOTAL); seek(base); }
+addEventListener('keydown', e => {
+  if (e.key === 'ArrowRight' || e.key === ' ') { const T = curT(); let n = 0; while (n < starts.length && starts[n] <= T + 0.05) n++; goto(n < starts.length ? starts[n] : TOTAL); e.preventDefault(); }
+  else if (e.key === 'ArrowLeft') { const T = curT(); let n = 0; for (let i = 0; i < starts.length; i++) if (starts[i] < T - 0.35) n = i; goto(starts[n]); }
+  else if (e.key === 'p' || e.key === 'P') { if (playing) pause(); else play(); }
+  else if (e.key === 'r' || e.key === 'R') goto(0);
+});
+if (location.search.includes('record')) document.body.classList.add('record');
+seek(0);
+if (location.search.includes('auto')) play();
+</script>
+
+</div></body></html>

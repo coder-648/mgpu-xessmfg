@@ -20,7 +20,12 @@ int main() {
     // 1) 抽干不停手：5 帧入 cap=3 队 -> 取走 5、丢最旧 2、留最新 3
     {
         FakeCaptureSource src;
-        for (uint32_t i = 1; i <= 5; ++i) src.push(FrameArrival{i, 1000u + i, 0, 0, 0, nullptr});
+        for (uint32_t i = 1; i <= 5; ++i) {
+            FrameArrival a{};
+            a.frame_id = i;
+            a.qpc_ms = 1000u + i;
+            src.push(a);
+        }
         ReadyQueue<FrameArrival> q(3);
         uint32_t taken = drain_capture(src, q);
         CHECK_EQ(taken, 5u);
@@ -47,7 +52,10 @@ int main() {
         FakeCaptureSource src;
         for (uint32_t i = 1; i <= 6; ++i) {
             ring.publish(i, 1000u + i);
-            src.push(FrameArrival{i, 1000u + i, 0, 0, 0, nullptr});
+            FrameArrival a{};
+            a.frame_id = i;
+            a.qpc_ms = 1000u + i;
+            src.push(a);
         }
         FrameArrival f;
         while (src.next(f)) cp.on_capture(f.frame_id, f.qpc_ms);

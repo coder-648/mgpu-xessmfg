@@ -1465,6 +1465,186 @@ drain 新颜色；颜色和 MV/DP 同帧。
   （真机 4K 场景约 7 次/90s），非消费端队列/配对问题。
 
 
+### 6.5.31 真机长跑（启动→进世界→菜单/场景切换）暴露的两个问题与修复（2026-12-19 23:10）
+
+**长跑会话**：`E:\mgpu_trackb_test\logs\game2077_long_20261219_224734`（`run_long_2077.py` 自动编排：
+`prod_2077.bat` 启动 → 窗口出现即起消费端；启动早期 `xm producer not ready` 自动重试 2 次，
+第 3 次 22:49:16 `ConnectedRun` 接入，约 11.5 分钟后环境清理中断 `exit=1073807364`）。
+配置：默认 `lowlat + lane=1 + LAGMARK=0 + wgc + MARKER_READ=1 + MV100`。
+
+**日志量化**：617 个 `[pair2] strict` 窗；55 gap 窗 / 94 gap 帧（其中 4 个菜单→加载切换窗
+`gap=4/6/9/6` 且 `fallback=1`，其余为 `gap=1`）；`raw_drop=663`（全部发生在菜单/加载期：
+lane `n=2700..4200` 三次，之后为 0）；4 次 `[pair] miss why=no_seq12 fid=0`；marker decode
+`ok=21539 fail=61`（fail 集中在启动/菜单期）；4 次 `[host] 1X:` / 4 次 `[host] FG on:`；
+`session ConnectedRun -> Searching` 每次菜单/加载都发生（与旧 20261216 轮相同）且伴随
+`[wf] ... (skip)` 连续刷、`[own] take max≈1s`、`out_meas` 掉到 1.9–65Hz、`real_at_present`
+到 1–1.6s。
+
+**问题 1：菜单/加载巨大延迟与卡顿（1X 路径回归）**
+- 根因：1X（`fg_enabled=0`）时生产端停发，marker **冻结**（fid 不变）或缺失；新 lane 路径
+  `next_from_lane` 仍按「同 fid = 重复帧」丢弃 WGC 帧（`dup+=1259`/`1071`），worker 抽不到
+  颜色 → 每次 `drain_game` 还做同步 marker Map（~15ms）后 Skip，主线程卡在 `pf_q.take()`
+  ~1s；`session` 掉 `Searching` 只是结果。旧 `next_latest/emit` 没有 fid 去重，所以旧轮菜单正常。
+- 修复：
+  1. `WgcCapture::set_onex(bool)`（`MGPU...` 运行时状态）：1X 时跳过 marker 解码与 fid 去重，
+     每个 WGC 交付帧都作为新颜色；`WgcColourSource::acquire` 每轮按
+     `h.fg1x || h.mv_starve1x` 设置（`include/mgpu/transport/wgc_capture.h`、
+     `src/transport/wgc_capture_win.cpp`、`src/runtime/host_colour_wgc_win.cpp`）。
+  2. `stage_capture` lane 预取门：1X（`pf_fg1x/mv_starve1x/unsupported`）下没新颜色不再
+     `return Skip`，走 `game_mode` 的 repeat-last-frame 颜色直通；并要求已有颜色帧
+     （`cap_frames>0`）才重复。同时把 `s_wgc_lane` 默认改为与 capture 一致（未设/非 0 = 开）
+     （`src/runtime/host_pipeline_win.cpp`）。
+
+**问题 2：少量可感知 gap 同时伴画面伪影（颜色/MV 错位观感）**
+- 日志显示稳态 gap 窗 marker hits/misses=0，且 `[own] pair gap ... self-pair` 逻辑已存在
+  （gap 批次不再插值），但伪影仍出现，两个原因：
+  1. `own_presenter_execute` 的 self-pair 只做 `previous=current`，仍把 current 的非零真实
+     运动场（`motionVectorScale`）传给 XeFG；同一张真帧按真实 MV 做位移采样 ⇒ 该批（33ms）
+     观感像拖影/颜色-MV 错位。修复：self-pair 时把 current/previous 的
+     `motionVectorScaleX/Y` 归零（库按零运动处理 → 生成帧=真帧副本）；并把
+     `kconsts.reset_history` 也作为 self-pair 触发（场景切换/瞬移的 history 重置）
+     （`src/runtime/own_presenter_win.cpp`）。
+  2. 1X/菜单退出时 `s_last_exec_seq=0`，原 gap 条件要求 `s_last_exec_seq!=0` ⇒ 退出菜单/加载
+     后的**第一批 Execute 不做 self-pair**，拿切菜单前的旧 previous 真帧 + 旧 MV 插值新场景
+     （对应 `gap=4/6/9/6 + fallback=1` 那几个大窗）。修复：条件改为
+     `s_last_exec_seq==0 || mv_seq!=last+1` 即触发 self-pair（`src/runtime/host_present_win.cpp`）。
+- 剩余稳态 `gap=1`（~6 次/8 分钟）来自 WGC/DWM 自身未交付某帧（marker/dup/raw_drop 均无变化），
+  属采集固有；修复后至少该批只做真帧重复、不再带 MT 位移伪影。
+
+**构建**：已同步到 `E:\mgpu_trackb_test\src`，`_build_once.bat`（SKIP_TESTS=1）通过并发布
+`bin\mgpu_vrr_host.exe / mgpu_consumer_v4.exe`（23:11）。全量 4K 真机复测待下一轮。
+
+### 6.5.32 第二轮真机长跑：菜单偶发卡死 + DLSS 档位切换（2026-12-19 23:45）
+
+**会话**：`logs\game2077_long_20261219_231618`（attempt3 接入 965.9s，游戏在最后切回 DLAA 时
+终止）。日志量化：27 次 1X / 26 次 FG on；menu 期 `[wf] (skip)` 为 0、`take max` 中位 1.2ms
+（上一轮问题 1 已解决）；`raw_drop` 仍集中在启动/菜单（4845，之后不再增长）；`[wgc-lane] dup=37`。
+
+**问题 A（回归，已修）：self-pair 的 MV scale=0 使 Execute -4**
+- 本轮 `[own] Execute FAILED -4` 共 222 次（上一轮 0 次），`exec stats fail=221`，且 166/222 紧跟在
+  gap 窗口后、菜单退出后集中出现（`prevMvEqCur=1` = self-pair 批次）。原因：6.5.31 里给
+  self-pair 把 `motionVectorScaleX/Y` 归零，XeFG 拒绝该参数 → `-4`。
+- 修复：回滚 MV scale 归零（`own_presenter_win.cpp`）；保留「退出 1X 后第一批 self-pair」与
+  `reset_history → self-pair`（这两个逻辑本轮未造成 -4）。
+
+**问题 B：菜单「正常 / 卡死」两态**
+- 日志：只有两次长暂停菜单（#49 boot 1451593..1469875、#51 1729406..1747734，均 18.3s）异常：
+  out_meas 掉到 27–48Hz、`present p50=16–25ms`、`wf capture=10–13ms`、lane pops≈42/s；
+  其余菜单（含 13–14s 的加载/长菜单）out=120、take<1ms 正常。
+- 根因：暂停菜单下游戏 FG 关闭、原生只有 ~40fps，WGC 以 ~42帧/s 交付；1X onex 下没有新帧时
+  `WgcColourSource::acquire` 仍走 poll/事件 ~8ms 等待 → worker 只有 ~40 节点/s、Present 阻塞
+  16–25ms；同时 WGC `IsCursorCaptureEnabled(false)` 不抓硬件光标，暂停菜单背景静止 + 光标不可见
+  ⇒ 观感「画面卡死」。退出菜单后 producer 日志显示游戏自身仍有 ~13s `fg gate enabled=0`
+  （游戏侧过渡），期间 consumer 保持 1X。
+- 修复：
+  1. `WgcColourSource::acquire`：onex（`fg1x || mv_starve1x`）下不做 8ms 重试等待，没帧立即
+     返回 false → worker 立即走 repeat-last-frame，按面板 120Hz 重复最近真帧（新 WGC 帧到达替换）
+     （`host_colour_wgc_win.cpp`）。
+  2. WGC 默认捕获光标（`IsCursorCaptureEnabled(true)`，`MGPU_WGC_CURSOR=0` 可关）
+     （`wgc_capture_win.cpp`）。
+
+**问题 C：游戏内切换 DLSS 档位**
+- 日志：切到 DLSS 质量/平衡档时 render 分辨率 < output（`rec2: mv=2560x1440 render=2560x1440
+  output=2560x1440`、`2227x1253`），`dlssg_provider` 打印
+  `provider: drop SR-lane MV ... (render<output)` 主动丢弃 SR-lane MV/DP；producer 再把小于首帧
+  槽尺寸的记录当「其它 NGX 特征」忽略（`record: ignore 2560x1440 (slots at 3840x2160)`）→ 无发布
+  → consumer 回 1X。**当前设计不支持 DLSS 上采样档位下的 FG**（槽按首帧 3840x2160 固定，避免
+  与 DLSS-RR 的小尺寸记录互相触发 1GB 重排与崩溃）。切回 DLAA（boot 1912359/1912375）producer
+  打印 `rec2: mv=3840x2160 ... render=3840x2160 output=3840x2160` 后日志终止（无 WER/系统事件，
+  游戏进程在此终止/挂死）。
+- 修复（防护，未根治）：`xm_record_win.cpp` 在「忽略小尺寸记录」分支中，若距上次正常发布
+  >100ms（持续其它模式，非同帧插播），清空遗留的 `g_pending / g_rec_slot_valid /
+  g_patch_on_title / g_patch_pending / g_cmd_open_pending`，避免切回 DLAA 使用已销毁的资源/槽位。
+- 后续：若需 DLSS 质量档也开 FG，需要 producer 允许 MV/DP 尺寸变更（重排槽，且区分 DLSS-RR
+  小尺寸记录）+ consumer `poll_reinit` 后上采样 MV/DP 到输出尺寸；属于独立大改。
+
+**构建/部署**：同步 `E:\mgpu_trackb_test\src` → `_build_once.bat`（SKIP_TESTS=1）通过 →
+`mgpu_vrr_host.exe` 23:45:15、`xess_mfg_producer.dll` 23:45:08；已 `_deploy_once.bat` 部署到游戏目录。
+
+### 6.5.33 正式实现：颜色 / MV / Depth 动态尺寸（DLSS 档位 & 分辨率切换）（2026-12-20 00:05）
+
+**目标**：游戏中切换 DLSS 档位（MV/DP = 渲染分辨率 2560x1440 / 2227x1253，输出仍 4K）或
+输出分辨率变化（颜色 4K↔2K）时不再回退/崩溃，动态重建链路并继续 FG。
+
+**provider (`src/shim/dlssg_provider_win.cpp`)**
+- 移除 render<output 时丢弃 SR-lane MV/DP 的逻辑（`MGPU_DROP_SR_LANE_MV=1` 可回退 A/B）。
+- `mgpu_publish_eval`：`render_w/h` 取 MV/Depth 资源实际尺寸（渲染分辨率），`output_w/h`
+  取颜色/后缓冲实际尺寸（输出分辨率）；consumer 已有 `mv_scale * (W/render_w)` 归一化。
+- 两个发布车道（SL tag lane / NGX lane）都按各自资源实际 desc 填 stream；SL lane 的
+  `mgpu_sl_fg_publish` 本来就用 MV 尺寸作为 w/h。
+
+**producer (`src/transport/xm_record_win.cpp` / `xm_tx_layout_win.cpp`)**
+- `on_record`：尺寸变化（grow / 持续 shrink / patch 变化）统一走异步 `start_slot_init`
+  重排槽+映射（新 data_name/gen → consumer 通过 anchor 重开）。
+- 缩小需连续 `kSmallNeed=15` 帧同尺寸才认定真实档位（避免 DLSS-RR 等其它 NGX 特征
+  插播小尺寸记录触发反复 1GB 重排）；同尺寸正常记录清零候选；grow/patch 变化立即重排。
+- 重排前清 `g_pending / g_rec_slot_valid / g_patch_on_title / g_patch_pending /
+  g_cmd_open_pending`；`ensure_slots_impl` 重建时同样清空旧状态。
+
+**consumer (`src/runtime/host_*.cpp`)**
+- `host_maybe_reinit_ring`：检测 `ring.poll_reinit`（anchor 变化）→ 更新 `h.ssw/ssh`、
+  重建 `h.up`、清 prefetch 状态；节拍 200ms。
+- PF 线程下由 `worker_loop` 每轮调用（单线程模式由 `stage_pacing` 调用）；与 presenter
+  的 `stage_record_own` 用 `HostCtx::ring_mu`（recursive_mutex）互斥，避免 shutdown/init
+  撞到呈现侧正在使用的 ring/本地纹理。
+- XeFG 直接接受渲染分辨率的 MV/DP（XeSS-FG 指南：MV/DP 不必等于后缓冲；`mw/mh` 按
+  实际 desc 传入，`motionVectorScale` 由 `render_w` 归一）。
+
+**颜色动态尺寸**
+- `WgcCapture::refresh_size()`：检测 `item.Size()` 变化（4K↔2K）→ shutdown + init 重建
+  frame pool/session/lane（`acquire` 每轮调用）。
+- `ColourBridge::ensure`：源尺寸变化时**只重建 source**（源纹理/共享句柄/SRV），保留
+  sink（固定输出 4K）/描述符堆/PSO/fence，避免 presenter 持有 sink 悬空；缩放由 convert
+  pass 全屏采样完成。
+
+**构建/部署**：`_build_once.bat`（SKIP_TESTS=1）通过；`bin\mgpu_vrr_host.exe`、
+`fakerFG.dll`、`xess_mfg_producer.dll` 更新到 00:04，`_deploy_once.bat` 已部署游戏目录。
+待真机验证：DLAA↔DLSS 质量/平衡档切换后 FG 持续、MV/DP 槽动态 3840↔2560/2227、
+输出分辨率 4K↔2K 颜色缩放。
+
+### 6.5.34 复现台验证：动态尺寸 + 异常情况（2026-12-20 00:30）
+
+**复现台增强**（`tools/fm_fakefg_win.cpp` → `bench\fr_harness.exe`，v18_raw 数据集 48 帧 + 降采样）
+- `HARNESS_SIZE_SCRIPT="outW,outH,mvW,mvH,dpW,dpH:frames;..."`（段间 `;`，按帧循环）：
+  段切换时 GPU idle 后重建 swapchain（`ResizeBuffers` + `SetWindowPos`）、MV/DP 纹理与
+  上传缓冲；数据集按目标尺寸预降采样并缓存（`[harness] downscale caches ready ...`）。
+- 异常模拟：`HARNESS_NO_MV=1`（MV resource=null）/`HARNESS_NO_DEPTH=1`、
+  `HARNESS_DROP_MV_EVERY=N`/`HARNESS_DROP_DEPTH_EVERY=N`（周期丢帧）、
+  `HARNESS_MV_DP_MISMATCH=1`（DP 尺寸强制与 MV 不同）、`MGPU_HARNESS_MAX_FRAMES=N`。
+- `run_scenarios_win.py` 新增场景：`ds_dyn_mv_sizes`（4K↔2560x1440↔2227x1253）、
+  `ds_dyn_mv_pf1_lane1`（PF_THREAD=1 + lowlat）、`ds_dyn_colour_out`（输出 4K↔2K）、
+  `ds_dyn_mixed_pf1`、`ds_no_mv`、`ds_no_depth`、`ds_drop_mv_every`、`ds_mvdp_mismatch`、
+  `ds_dyn_mismatch`；PURGE 加入这些开关防串场。
+
+**复现台发现并修复的两个设备移除根因**
+1. `xm_consumer_transport_win.cpp` `decode_to_local`：scratch 纹理只在 nullptr 时创建一次
+   （首个几何 2227x1253）；producer 重排版到 3840x2160 后仍按旧尺寸解码 ⇒ UAV 写越界 +
+   scratch→dst 拷贝 box 越界 ⇒ `DXGI_ERROR_INVALID_CALL`（设备移除，1 秒复现）。已改为按
+   `(w,h,format)` 校验并重建 scratch。
+2. `host_pacing_win.cpp` `host_maybe_reinit_ring`：prefetch 槽尺寸 pool（`h.mv_pool/dep_pool`）
+   仍是旧槽尺寸；下一批用新槽尺寸 box 拷入 ⇒ 越界 `CopyTextureRegion`。已在重排版时重建
+   pool（`[host] prefetch pools rebuilt: ok (2 x WxH slot-size)`）。
+
+**复现台结果**（harness 30Hz/30 批·s⁻¹，WGC lane1，warmup 30s + 运行 20–24s）
+- `ds_dyn_mv_sizes`：尺寸循环 4K→2560x1440→2227x1253→4K 每 2s 一次，consumer
+  `ring re-init (producer re-layout)` + `prefetch pools rebuilt` 每次成功，**无 device removed /
+  Execute FAILED**，稳态窗 pair2 100%、marker ok=600/0；`out_real≈90`（re-layout 期间
+  producer 不发布 → 1X，属重排代价；稳态段 `out_decl≈120`）。
+- `ds_dyn_mv_pf1_lane1`（PF_THREAD=1 + lowlat）：同上，worker 线程重开 ring 与 presenter
+  互斥正常，0 设备移除。
+- `ds_dyn_colour_out`（输出 4K↔2K）：`[wgc] item size changed 2560x1440 ↔ 3840x2160:
+  recreate capture pool/session` + `[colour] source size ... (sink kept 3840x2160)` 各 8 次，
+  无设备移除；marker ok=295/fail=5（切换瞬态），pair2 93%。
+- 异常场景（同样 0 设备移除/0 Execute FAILED）：
+  - `ds_dyn_mixed_pf1`（输出 4K→2K + MV/DP 3840→2560→2227 同时变 + PF_THREAD=1）：ring/PF/WGC/颜色
+    重建同时发生仍稳定，pair2 100%、marker ok=295/fail=5。
+  - `ds_drop_mv_every`（每 7 帧无 MV）：无崩溃，pair2 100%、marker ok=300/0、out_real≈94.8。
+  - `ds_dyn_mismatch`（4K 匹配→2560/2227 不一致→恢复）：不一致段 producer 拒绝记录 → consumer
+    1X（`pub stall`），恢复后 ring re-init + FG 恢复；pair2 100%、marker ok=300/0。
+  - `ds_no_mv` / `ds_no_depth` / `ds_mvdp_mismatch`（始终无 MV/DP 或尺寸始终不一致）：producer
+    始终不布局 → consumer 打印 `xm producer not ready` 后 exit=9 干净退出（安全但不够友好）。
+- 完整结果表与观察见 58 文档 §9。
+
 ## 7. 仍未完成/风险
 
 - 1X 原子标志 + 全程 120Hz 上限目前仅复现台间接验证，**真机菜单必测**；

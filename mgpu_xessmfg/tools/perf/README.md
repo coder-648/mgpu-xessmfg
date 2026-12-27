@@ -141,7 +141,17 @@ python bench\perf\run_matrix_win.py --duration 44 --warmup 4
 |---|---|---|
 | `--hz N` | `HARNESS_HZ` | 固定原生帧率（原有 `--hz`；默认 60） |
 | `--hz-script "hz:ms,hz:ms,..."` | `HARNESS_HZ_SCRIPT` | 循环分段原生帧率，如 `40:3000,30:4000`；设置后覆盖 `--hz` |
-| `--hz-jitter PCT` | `HARNESS_HZ_JITTER` | 每帧周期 ±比例抖动（0.12=±12%，确定性种子） |
+| `--hz-rand "lo:hi:seg_ms"` | `HARNESS_HZ_RAND` | 剧烈随机波动输入：每 seg_ms 在 [lo,hi] 均匀取新目标帧率（如 `20:60:500`），确定性种子；与 script 互斥（script 优先） |
+| `--hz-jitter PCT` | `HARNESS_HZ_JITTER` | 每帧周期 ±比例抖动（0.12=±12%，确定性种子；可与 script/rand 叠加） |
+| `--w N --h N` | `HARNESS_W` / `HARNESS_H`（`prod_base.bat` 透传） | 改 harness 窗口/合成纹理分辨率；配合 `MGPU_HARNESS_NODATA=1` 降低生产端每帧开销（4K+FR 数据集约 44fps 上限） |
+
+### P0 埋点（docs/rewrite/65 §5.2；默认全关，`=1` 落 `MGPU_LOG_DIR`）
+
+| env | 产物 | 用途 |
+|---|---|---|
+| `MGPU_PACING_TRACE=1` | `pacing_trace.csv` | consumer 每批 trace（k_req/k_applied、in/ema、exec_ms(seq)、present/fs 翻转差分、计数增量） |
+| `MGPU_EVENT_TRACE=1` | `events_consumer.csv` | `k_sel_decision/k_apply_request/k_apply_effective/k_display_first/...`（QPC µs） |
+| `MGPU_LIM_TRACE=1` | `lim_trace.csv` + `events_producer.csv` | producer 每帧限帧器 trace（tick/next/allow/wait/resets/work）与 tick/dlk/pace 变化事件 |
 | `--seed N` | `HARNESS_HZ_SEED` | 抖动 PRNG 种子 |
 | `--gpu-copies N` | `HARNESS_GPU_LOAD_COPIES` | 每帧额外 N 次 4K 整帧 `CopyResource`（模拟游戏 render 占渲染卡） |
 | `--work-frac F` | `HARNESS_WORK_FRAC` | 每帧在 producer present 前 pad 到 `F×(1000/hz_cur)` ms（模拟游戏 render 耗时；场景默认 0.9，2077 真机 work≈帧周期） |

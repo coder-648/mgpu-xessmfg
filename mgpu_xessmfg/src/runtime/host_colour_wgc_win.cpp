@@ -8,6 +8,7 @@
 // ============================================================================
 #include "mgpu/runtime/host_ctx.h"
 #include "mgpu/runtime/colour_source.h"
+#include "mgpu/runtime/trace_sink.h"   // ★ 2026-12-22 WGC 验证：host_wgc_trace()
 #ifdef _WIN32
 #include <cstdio>
 #include <cstdlib>
@@ -115,6 +116,10 @@ public:
     void shutdown(HostCtx& /*h*/) override {}
 
     bool acquire(HostCtx& h) override {
+        // ★ 2026-12-19（1X/菜单延迟修复）：fg_enabled=0 / MV 环饿时生产端 marker 冻结
+        //   或缺失；让 WGC 抓取进入 onex 直通模式（跳过 marker 去重，每帧都是新颜色）。
+        h.cap.set_onex(h.fg1x.load(std::memory_order_relaxed) || h.mv_starve1x);
+        const bool onex_now = h.fg1x.load(std::memory_order_relaxed) || h.mv_starve1x;
         // 原 drain_game 的 WGC 分支（行为逐行不变，只从 host_common 移到这里）。
         bool any = false;
         mgpu::fg::FrameArrival fa{};
@@ -130,6 +135,9 @@ public:
             return e != nullptr && e[0] == '1';
         }();
         const double ta0 = exp_timing ? wgc_exp_now_ms() : 0.0;
+        // ★ 2026-12-19（颜色动态尺寸）：游戏窗口尺寸变化（4K<->2K）→ 重建 WGC 池/会话；
+        //   ColourBridge 会按新源尺寸重建 source（sink 保持输出尺寸）。
+        (void)h.cap.refresh_size();
         bool got1 = h.cap.next_queued(fa);
         const double ta1 = exp_timing ? wgc_exp_now_ms() : 0.0;
         int retry_n = 0;
@@ -138,7 +146,10 @@ public:
         // ★ 2026-12-19 P3（激进轮询 A/B）：MGPU_WGC_POLL=1 时先用短自旋轮询
         //   MGPU_WGC_POLL_MS（默认 1ms，SwitchToThread/Sleep(0)），再回落到事件等待；
         //   目的只是消除事件唤醒调度延迟，CPU 有界；无法突破 DWM/WGC 固有捕获延迟。
-        if (!got1) {
+        if (!got1 && !onex_now) {
+            // ★ 2026-12-19（菜单/1X 帧率）：onex（菜单/加载）下不做 poll/事件的 8ms 重试等待，
+            //   没新帧立即返回 false ⇒ worker 立刻走 repeat-last-frame，按面板 120Hz 重复
+            //   最近真帧（新 WGC 帧到达时自然替换），避免菜单期掉到 ~40Hz / Present 阻塞。
             static const bool retry_on = [] {
                 const char* e = std::getenv("MGPU_WGC_RETRY");
                 return (e == nullptr) || (e[0] != '0');
@@ -204,7 +215,38 @@ public:
             any = true;
             h.cap_fid    = fa.frame_id;      // marker：颜色这一帧的身份
             h.cap_qpc_ms = fa.qpc_ms;
+            // ★ 2026-12-22 WGC 验证：逐帧落盘（纯观测）——pickup QPC + 双时钟 + marker + SystemRelativeTime
+            {
+                mgpu::trace::TraceSink& wt = mgpu::trace::host_wgc_trace();
+                if (wt.on()) {
+                    wt.Row("%llu,%llu,%u,%llu,%llu,%llu,%u,%u,%u",
+                           static_cast<unsigned long long>(qpc_us()),
+                           static_cast<unsigned long long>(static_cast<uint64_t>(GetTickCount64())),
+                           fa.frame_id,
+                           static_cast<unsigned long long>(fa.qpc_ms & 0xFFFull),
+                           static_cast<unsigned long long>(fa.sysrel_us),
+                           static_cast<unsigned long long>(fa.arrive_ms),
+                           fa.width, fa.height,
+                           (fa.flags & 1u) ? 0u : 1u);
+                }
+            }
             ++h.cap_frames;
+            // ★ 2026-12-20（切档彻底重置）：颜色源尺寸变化（WGC 源窗口/游戏输出分辨率变化）
+            //   与 MV/DP 尺寸变化同等对待 —— 触发 layout epoch++ / 重建 presenter / 清理状态。
+            if (fa.width != 0u && fa.height != 0u) {
+                if (h.colour_w == 0u) { h.colour_w = fa.width; h.colour_h = fa.height; }
+                else if (fa.width != h.colour_w || fa.height != h.colour_h) {
+                    std::printf("[host] colour size changed %ux%u -> %ux%u -> layout reset (epoch=%u)\n",
+                                h.colour_w, h.colour_h, fa.width, fa.height,
+                                h.layout_epoch.load(std::memory_order_relaxed) + 1u);
+                    std::fflush(stdout);
+                    h.colour_w = fa.width; h.colour_h = fa.height;
+                    h.layout_epoch.fetch_add(1u, std::memory_order_relaxed);
+                    h.own_recreate.store(true, std::memory_order_relaxed);
+                    h.own_prev_invalid.store(true, std::memory_order_relaxed);
+                    h.k_reset_req.store(true, std::memory_order_relaxed);
+                }
+            }
             // ★ 验证实验：只在显式 MGPU_WGC_VERIFY=1 时采样指纹（每帧开销仅用于实验）
             {
                 static const bool v_on = [] {
@@ -251,6 +293,15 @@ public:
                 if (lag < 1500u) {
                     h.lat_cap_sum_ms += lag; ++h.lat_cap_n;
                     if (lag > h.lat_cap_max) { h.lat_cap_max = lag; }
+                }
+                // ★ 延迟深挖：marker(PresentStart) → WGC 帧到达 capture lane（与上面“worker 取走”分开）
+                if (fa.arrive_ms != 0ull) {
+                    const uint32_t alag = static_cast<uint32_t>(
+                        (fa.arrive_ms - (fa.qpc_ms & 0xFFFu)) & 0xFFFu);
+                    if (alag < 1500u) {
+                        h.lat_arr_sum_ms += alag; ++h.lat_arr_n;
+                        if (alag > h.lat_arr_max) { h.lat_arr_max = alag; }
+                    }
                 }
             }
         }

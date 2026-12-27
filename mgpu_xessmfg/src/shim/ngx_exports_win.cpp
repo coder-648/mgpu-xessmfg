@@ -27,6 +27,7 @@
 
 #include "mgpu/runtime/fg_api.h"
 #include "mgpu/shim/ngx_parameter.h"
+#include "mgpu/shim/shim_ini_win.h"   // cfg dump (env > mgpu_shim.ini > default)
 
 extern "C" bool MgpuSlArchInstall(void);            // src/producer/sl_arch_win.cpp
 extern "C" void mgpu_ngx_host_install(void);        // src/runtime/ngx_host_bridge_win.cpp
@@ -162,6 +163,20 @@ __declspec(dllexport) void NVSDK_CONV mgpu_shim_install_hooks_once(void) {
     std::snprintf(b, sizeof(b), "shim: sl_arch=%d (arch spoof for DLSS-G menu)",
                   arch ? 1 : 0);
     mgpu::fg::fg_log(b);
+    {
+        char c[256];
+        std::snprintf(c, sizeof(c),
+            "shim: cfg tag=%d strip=%d fake=%d snap=%d cp_uav=%d need_h=%d skip_eval=%d"
+            " (env>mgpu_shim.ini>default)",
+            mgpu::shimini::cfg_flag("MGPU_SL_TAG_LANE", 1),
+            mgpu::shimini::cfg_flag("MGPU_STRIP_DLSSG", 1),
+            mgpu::shimini::cfg_flag("MGPU_FAKE_SL_PLAYER", 1),
+            mgpu::shimini::cfg_flag("MGPU_SL_HUDLESS_SNAPSHOT", 1),
+            mgpu::shimini::cfg_flag("MGPU_SL_CP_HUDLESS_UAV", 1),
+            mgpu::shimini::cfg_flag("MGPU_SL_REQUIRE_HUDLESS", 0),
+            mgpu::shimini::cfg_flag("MGPU_SL_IGNORE_EVAL_TAGS", 0));
+        mgpu::fg::fg_log(c);
+    }
     // CP2077 从驱动 nvngx.dll 取入口 -> 必须装 GetProcAddress 路由 + FG host。
     mgpu_ngx_host_install();
 }

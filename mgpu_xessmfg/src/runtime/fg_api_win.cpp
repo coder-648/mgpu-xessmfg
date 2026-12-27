@@ -19,6 +19,7 @@
 #include <cwchar>
 
 #include "mgpu/runtime/fg_api.h"
+#include "mgpu/runtime/fg_governor.h"
 
 namespace mgpu::fg {
 namespace {
@@ -147,10 +148,14 @@ void fg_log(const char* line) {
 }
 
 void fg_publish(MgpuFgFrame& frame) {
+    // ★ 2026-12-23（76）：真实 FG 数据到达 = 游戏在出 FG 帧 → 通知 FgGovernor。
+    fg_governor_fg_evidence();
     frame.size = static_cast<uint32_t>(sizeof(MgpuFgFrame));
     frame.version = kFgRecordVersion;
     frame.mode = g_mode;
-    frame.generation = g_generation;
+    // 2026-12-20 diag: provider 用 frame.generation 携带来源 lane（1=SL 2=NGX 3=upscaler）；
+    //   0 时退回普通 generation。
+    frame.generation = (frame.generation != 0u) ? frame.generation : g_generation;
 
     AcquireSRWLockExclusive(&g_lock);
     frame.seq = ++g_seq;

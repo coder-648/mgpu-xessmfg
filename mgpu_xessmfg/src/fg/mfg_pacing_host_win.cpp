@@ -27,6 +27,49 @@
 
 namespace mgpu::fg::mfg_pacing_host {
 
+// ★ 2026-12-25（docs/rewrite/85 §4 / MFG-Unlocker xess_mod.cpp 的 retiredFg）：已 Unregister 的
+//   owner handle 记入 retired 表；之后迟到的 reset / begin_game_present / register 不再下传
+//   provider（provider context 已销毁，再进库会 UAF / 报引用计数错）。
+namespace {
+SRWLOCK g_retired_lock = SRWLOCK_INIT;
+void*   g_retired[32] = {};
+int     g_retired_n = 0;
+bool retired_has(void* h) noexcept {
+    if (h == nullptr) { return false; }
+    bool found = false;
+    AcquireSRWLockShared(&g_retired_lock);
+    for (int i = 0; i < g_retired_n; ++i) { if (g_retired[i] == h) { found = true; break; } }
+    ReleaseSRWLockShared(&g_retired_lock);
+    return found;
+}
+void retired_add(void* h) noexcept {
+    if (h == nullptr) { return; }
+    AcquireSRWLockExclusive(&g_retired_lock);
+    bool dup = false;
+    for (int i = 0; i < g_retired_n; ++i) { if (g_retired[i] == h) { dup = true; break; } }
+    if (!dup) {
+        if (g_retired_n >= 32) {
+            for (int i = 1; i < 32; ++i) { g_retired[i - 1] = g_retired[i]; }
+            g_retired_n = 31;
+        }
+        g_retired[g_retired_n++] = h;
+    }
+    ReleaseSRWLockExclusive(&g_retired_lock);
+}
+void retired_remove(void* h) noexcept {
+    if (h == nullptr) { return; }
+    AcquireSRWLockExclusive(&g_retired_lock);
+    for (int i = 0; i < g_retired_n; ++i) {
+        if (g_retired[i] == h) {
+            for (int j = i + 1; j < g_retired_n; ++j) { g_retired[j - 1] = g_retired[j]; }
+            --g_retired_n;
+            break;
+        }
+    }
+    ReleaseSRWLockExclusive(&g_retired_lock);
+}
+}  // namespace
+
 bool available() noexcept { return true; }
 
 const char* version() noexcept { return "MFG-Unlocker V1.7.3 (sdk_pacing)"; }
@@ -54,10 +97,17 @@ bool register_owner(void* handle, uint64_t generation, void* device, std::string
                 static_cast<unsigned long long>(generation), ok ? 1 : 0,
                 err.empty() ? "" : " err=", err.c_str());
     std::fflush(stdout);
+    if (ok) { retired_remove(handle); }   // 新 context 复用同一 handle 值 -> 撤销 retired 标记
     return ok;
 }
 
 void reset(void* handle, uint64_t generation) noexcept {
+    if (retired_has(handle)) {
+        std::printf("[mfg] reset ignored (retired handle=%p gen=%llu)\n", handle,
+                    static_cast<unsigned long long>(generation));
+        std::fflush(stdout);
+        return;
+    }
     std::printf("[mfg] reset gen=%llu (handle=%p)\n",
                 static_cast<unsigned long long>(generation), handle);
     std::fflush(stdout);
@@ -69,6 +119,7 @@ void unregister(void* handle, uint64_t generation) noexcept {
                 static_cast<unsigned long long>(generation));
     std::fflush(stdout);
     sdk_pacing::Unregister(handle, generation);
+    retired_add(handle);   // 之后迟到的调用一律不再下传（见上方 retired 表）
 }
 
 void set_flip_queue(bool on) noexcept {
@@ -92,7 +143,10 @@ void set_latency_pacing(uint32_t mode) noexcept {
 }
 
 void sleep_before_input(bool proven) noexcept { sdk_pacing::SleepBeforeInput(proven); }
-void begin_game_present(void* handle) noexcept { sdk_pacing::BeginGamePresent(handle); }
+void begin_game_present(void* handle) noexcept {
+    if (retired_has(handle)) { return; }
+    sdk_pacing::BeginGamePresent(handle);
+}
 void end_game_present() noexcept { sdk_pacing::EndGamePresent(); }
 
 LatencySnapshot read_latency_pacing() noexcept {
